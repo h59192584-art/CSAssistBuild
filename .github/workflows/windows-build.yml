@@ -99,10 +99,25 @@ jobs:
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build\Release\*" $stage -Recurse -Force
-          Write-Host "Copying OpenVINO runtime DLLs and plugin registration..."
-          Get-ChildItem -Path $env:OV_BIN_DIR -File |
-            Where-Object { $_.Extension -in @(".dll",".xml",".json",".bin",".dat") } |
-            Copy-Item -Destination $stage -Force
+          Write-Host "Copying ONLY required OpenVINO GPU/ONNX runtime components..."
+          $ovRequired=@(
+            "openvino.dll",
+            "openvino_intel_gpu_plugin.dll",
+            "openvino_onnx_frontend.dll",
+            "openvino_ir_frontend.dll",
+            "cache.json"
+          )
+          foreach($name in $ovRequired) {
+            $path=Join-Path $env:OV_BIN_DIR $name
+            if(-not (Test-Path $path)) {
+              if($name -eq "cache.json") { continue }
+              throw "Missing required OpenVINO file: $name"
+            }
+            Copy-Item $path $stage -Force
+          }
+          # CPU/NPU plugins and other unused frontends are intentionally omitted
+          # to keep the GPU-only download practical. DirectML remains a fallback.
+          Remove-Item (Join-Path $stage "*.lib") -ErrorAction SilentlyContinue
           foreach ($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
             if (Test-Path (Join-Path $stage $lib)) { continue }
             $found = Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse |
@@ -123,6 +138,8 @@ jobs:
           Double-click Run_DirectML.bat for the previous ONNX Runtime DirectML backend A/B comparison.
           If OpenVINO initialization fails, the app automatically prints the error and falls back to DirectML.
           Keep all DLL and XML files together; do not move only the EXE.
+          Run_OpenVINO_NoPreview.bat benchmarks inference while hiding the preview to avoid GDI interference.
+          Live PERF records are automatically saved to logs\perf_*.txt; no screenshots are required.
           This is a detection-only prototype; no mouse movement or firing.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
@@ -137,9 +154,15 @@ jobs:
           WGCMonitorROI.exe --backend directml --dml-queue normal
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --backend openvino --no-preview
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_NoPreview.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.12-OpenVINO-GPU
+          name: WGCMonitorROI-V1.12-OpenVINO-GPU-Compact
           path: package/*
           if-no-files-found: error
