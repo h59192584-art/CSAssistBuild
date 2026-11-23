@@ -404,7 +404,7 @@ class Engine {
                         done-inferenceSamples.front()>std::chrono::seconds(2))
                         inferenceSamples.pop_front();
                     while(!inferenceRunSamples.empty() &&
-                        done-inferenceRunSamples.front().first<done-std::chrono::seconds(2))
+                        inferenceRunSamples.front().first<done-std::chrono::seconds(2))
                         inferenceRunSamples.pop_front();
                     preprocessAvgMs=preprocessAvgMs==0?stats.preprocessMs:
                         0.15*stats.preprocessMs+0.85*preprocessAvgMs;
