@@ -131,38 +131,46 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.12 - Intel OpenVINO GPU backend
+          WGC Monitor ROI V1.13 - Intel OpenVINO 1-vs-2 requests
           Windows 11 x64. Extract all files to ONE folder.
           Copy your cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
-          Double-click Run_OpenVINO_GPU.bat for OpenVINO GPU inference (recommended first test).
-          Double-click Run_DirectML.bat for the previous ONNX Runtime DirectML backend A/B comparison.
-          If OpenVINO initialization fails, the app automatically prints the error and falls back to DirectML.
+          Run_OpenVINO_1Request.bat: baseline one-request low-latency OpenVINO.
+          Run_OpenVINO_2Requests.bat: experimental two-request throughput OpenVINO.
+          Run_OpenVINO_2Requests_NoPreview.bat: two requests without preview window.
+          Run_DirectML.bat: previous baseline provider.
+          If the game stutters with two requests, stop it and use one request instead.
           Keep all DLL and XML files together; do not move only the EXE.
-          Run_OpenVINO_NoPreview.bat benchmarks inference while hiding the preview to avoid GDI interference.
-          Live PERF records are automatically saved to logs\perf_*.txt; no screenshots are required.
+          Performance records are automatically saved to logs\perf_*.txt.
+          Model is NOT included; copy the existing file from V1.12.
           This is a detection-only prototype; no mouse movement or firing.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --backend openvino
+          WGCMonitorROI.exe --backend openvino --ov-requests 1
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_GPU.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_1Request.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --backend openvino --ov-requests 2
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_2Requests.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --backend openvino --ov-requests 2 --no-preview
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_2Requests_NoPreview.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
           WGCMonitorROI.exe --backend directml --dml-queue normal
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML.bat") -Encoding ASCII
-          @"
-          @echo off
-          cd /d "%~dp0"
-          WGCMonitorROI.exe --backend openvino --no-preview
-          pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_NoPreview.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.12-OpenVINO-GPU-Compact
+          name: WGCMonitorROI-V1.13-OpenVINO-1vs2-Requests
           path: package/*
           if-no-files-found: error
