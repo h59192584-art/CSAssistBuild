@@ -68,6 +68,8 @@ class Engine {
     winrt::event_token token{};
     bool subscribed=false;
     HWND wnd{};
+    bool previewEnabled=true;
+    int64_t previewIntervalNs=16666667; // 60 Hz default
     std::atomic<int> size{416};
     int offx=0,offy=0;
     UINT tw=0,th=0;
@@ -197,13 +199,12 @@ class Engine {
         tw=w;th=h;fmt=f;nextSlot=0;
     }
     void requestPreview() {
-        if(!wnd)return;
+        if(!wnd||!previewEnabled)return;
         using clock=std::chrono::steady_clock;
         const int64_t nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
             clock::now().time_since_epoch()).count();
-        constexpr int64_t minIntervalNs=8333333; // cap GDI preview at 120 Hz
         int64_t previous=lastPreviewInvalidateNs.load(std::memory_order_relaxed);
-        if(nowNs-previous<minIntervalNs)return;
+        if(nowNs-previous<previewIntervalNs)return;
         if(lastPreviewInvalidateNs.compare_exchange_strong(
             previous,nowNs,std::memory_order_relaxed))
             InvalidateRect(wnd,nullptr,FALSE);
@@ -550,7 +551,10 @@ class Engine {
     }
 
 public:
-    Engine(int s,int ox,int oy):size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
+    Engine(int s,int ox,int oy,bool showPreview,int previewHz)
+        :previewEnabled(showPreview),
+         previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
+         size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,
         bool forceCpu,bool highPriorityDmlQueue,bool preferOpenVino) {
@@ -742,7 +746,29 @@ public:
             const double runMax=maximum(runTimes);
             const double postP95=percentile(postTimes,0.95);
             const double postMax=maximum(postTimes);
-            std::cout<<"[PERF] WGCFrame/s="<<frameCount
+            static bool logInitialized=false;
+            static std::ofstream perfLog;
+            if(!logInitialized) {
+                logInitialized=true;
+                try {
+                    const auto folder=std::filesystem::absolute("logs");
+                    std::filesystem::create_directories(folder);
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    std::ostringstream fileName;
+                    fileName<<"perf_"<<std::setfill('0')<<std::setw(4)<<st.wYear
+                        <<std::setw(2)<<st.wMonth<<std::setw(2)<<st.wDay<<"_"
+                        <<std::setw(2)<<st.wHour<<std::setw(2)<<st.wMinute
+                        <<std::setw(2)<<st.wSecond<<".txt";
+                    const auto filePath=folder/fileName.str();
+                    perfLog.open(filePath,std::ios::out|std::ios::trunc);
+                    if(perfLog)std::cout<<"[LOG] Performance log: "<<filePath.string()<<std::endl;
+                } catch(const std::exception& e) {
+                    std::cerr<<"[LOG] Could not create log: "<<e.what()<<std::endl;
+                }
+            }
+            std::ostringstream perfLine;
+            perfLine<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | ConsumerTick/s="<<consumerCount
@@ -775,9 +801,10 @@ public:
                 <<" | WGCEventGapMax="<<cbmax<<"ms"
                 <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame");
-            if(inferenceFailed)std::cout<<" | ERROR="<<inferenceError;
-            if(readbackFailed)std::cout<<" | READBACK_ERROR";
-            std::cout<<std::endl;
+            if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
+            if(readbackFailed)perfLine<<" | READBACK_ERROR";
+            std::cout<<perfLine.str()<<std::endl;
+            if(perfLog)perfLog<<perfLine.str()<<std::endl;
         }
     }
     void paint(HDC dc,RECT const& rc) {
@@ -882,7 +909,8 @@ int wmain(int argc,wchar_t** argv) {
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false,cpu=false,highPriorityDmlQueue=false,preferOpenVino=true;
+        bool list=false,cpu=false,highPriorityDmlQueue=false,preferOpenVino=true,noPreview=false;
+        int previewHz=60;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -893,6 +921,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
             else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
             else if(a==L"--cpu")cpu=true;
+            else if(a==L"--no-preview")noPreview=true;
+            else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
                 if(backend==L"openvino")preferOpenVino=true;
@@ -916,11 +946,22 @@ int wmain(int argc,wchar_t** argv) {
         WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
         if(!RegisterClassW(&wc))throw std::runtime_error("RegisterClassW failed");
-        HWND window=CreateWindowW(cls,L"WGC Monitor ROI",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+        HWND window=CreateWindowW(cls,L"WGC Monitor ROI",
+            WS_OVERLAPPEDWINDOW|(noPreview?0:WS_VISIBLE),
             ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
             nullptr,nullptr,wc.hInstance,nullptr);
         if(!window)throw std::runtime_error("CreateWindowW failed");
-        Engine e(roi,ox,oy);engine=&e;
+        if(!noPreview) {
+            // Prevent the monitor capture feed from capturing its own preview.
+            // This is supported on Windows 10 2004+ for an owned top-level HWND.
+            if(SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE))
+                std::cout<<"[PREVIEW] Excluded own preview window from WGC monitor capture."<<std::endl;
+            else
+                std::cout<<"[PREVIEW] Display affinity unavailable; continuing normally."<<std::endl;
+        } else {
+            std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
+        }
+        Engine e(roi,ox,oy,!noPreview,previewHz);engine=&e;
         e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue,preferOpenVino);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
