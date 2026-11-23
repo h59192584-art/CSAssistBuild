@@ -186,8 +186,10 @@ class Engine {
             slot.pending=false;
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                pixels.swap(out);pw=static_cast<int>(tw);ph=static_cast<int>(th);
+                // Multiple readback slots can complete together. Never let an
+                // older slot overwrite a newer mailbox frame.
                 if(slot.capturedAt>=latestFrameTime) {
+                    pixels.swap(out);pw=static_cast<int>(tw);ph=static_cast<int>(th);
                     latestFrameTime=slot.capturedAt;
                     ++latestFrameSeq;
                 }
