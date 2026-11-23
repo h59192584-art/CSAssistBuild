@@ -13,7 +13,7 @@ endif()
 
 add_executable(WGCMonitorROI src/main.cpp src/yolo_detector.h)
 target_compile_features(WGCMonitorROI PRIVATE cxx_std_20)
-target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE)
 target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 target_include_directories(WGCMonitorROI PRIVATE "${ORT_INCLUDE_DIR}")
 target_link_libraries(WGCMonitorROI PRIVATE d3d11 dxgi windowsapp user32 gdi32 ole32 "${ORT_LIBRARY}")
