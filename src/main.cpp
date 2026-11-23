@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "yolo_detector.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -21,6 +22,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -68,6 +71,7 @@ class Engine {
     DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN;
     uint64_t callbackFrames=0;
     int refreshHz=0;
+    int adapterIndex=0;
     bool minIntervalSet=false;
     std::mutex mtx;
     std::vector<uint8_t> pixels;
@@ -88,7 +92,17 @@ class Engine {
     std::chrono::steady_clock::time_point latestFrameTime{};
     uint64_t latestFrameSeq=0;
     std::thread consumerThread;
-    static constexpr int ConsumerHz=120;
+    static constexpr int ConsumerHz=180;
+    std::unique_ptr<YoloDetector> detector;
+    std::string providerName="not initialized";
+    std::deque<std::chrono::steady_clock::time_point> inferenceSamples;
+    double preprocessAvgMs=0,inferenceAvgMs=0,postprocessAvgMs=0;
+    double inferenceMaxMs=0,inferenceFrameAgeMs=0;
+    float latestTopScore=0;
+    int latestDetectionCount=0;
+    bool inferenceFailed=false;
+    std::string inferenceError;
+    std::vector<YoloDetection> detections;
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
@@ -108,7 +122,7 @@ class Engine {
                 check_hresult(hr);
                 DXGI_OUTPUT_DESC d{};
                 check_hresult(output->GetDesc(&d));
-                if(d.Monitor==target){selected=adapter;break;}
+                if(d.Monitor==target){selected=adapter;adapterIndex=static_cast<int>(a);break;}
             }
         }
         D3D_FEATURE_LEVEL fl{};
@@ -184,30 +198,78 @@ class Engine {
         }
     }
     void consumerLoop() {
-        // This is a scheduler/mailbox test, not YOLO inference.
-        // It samples the newest completed ROI at a fixed cadence and never
-        // queues old frames. If no new frame arrived, it reuses the latest
-        // image and records that reuse explicitly.
+        // Run inference only when a newer completed ROI is available.
+        // The mailbox holds one latest image; intermediate frames are dropped.
+        using clock=std::chrono::steady_clock;
+        const auto period=std::chrono::duration_cast<clock::duration>(
+            std::chrono::duration<double>(1.0/static_cast<double>(ConsumerHz)));
         HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS);
-        LARGE_INTEGER due{};
-        due.QuadPart=-static_cast<LONGLONG>(10000000/ConsumerHz);
+        if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
         uint64_t seenSeq=0;
+        auto next=clock::now();
         while(!stopping.load()) {
-            const auto now=std::chrono::steady_clock::now();
+            next+=period;
+            const auto tickTime=clock::now();
+            std::vector<uint8_t> framePixels;
+            int frameW=0,frameH=0;
+            clock::time_point capturedAt{};
+            bool fresh=false;
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                const bool fresh=(latestFrameSeq>seenSeq);
-                if(fresh)seenSeq=latestFrameSeq;
-                consumerSamples.push_back({now,fresh});
+                fresh=(!pixels.empty() && latestFrameSeq>seenSeq);
+                if(fresh) {
+                    seenSeq=latestFrameSeq;
+                    framePixels=pixels;
+                    frameW=pw;frameH=ph;
+                    capturedAt=latestFrameTime;
+                }
+                consumerSamples.push_back({tickTime,fresh});
                 while(!consumerSamples.empty() &&
-                    now-consumerSamples.front().when>std::chrono::seconds(2))
+                    tickTime-consumerSamples.front().when>std::chrono::seconds(2))
                     consumerSamples.pop_front();
             }
-            if(timer) {
-                SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
-                WaitForSingleObject(timer,INFINITE);
-            } else {
-                std::this_thread::sleep_for(std::chrono::microseconds(1000000/ConsumerHz));
+
+            if(fresh && detector && !inferenceFailed) {
+                try {
+                    YoloRunStats stats{};
+                    stats.frameAgeMs=static_cast<float>(
+                        std::chrono::duration<double,std::milli>(clock::now()-capturedAt).count());
+                    auto results=detector->infer(framePixels,frameW,frameH,stats);
+                    const auto done=clock::now();
+                    std::lock_guard<std::mutex> lock(mtx);
+                    detections=std::move(results);
+                    inferenceSamples.push_back(done);
+                    while(!inferenceSamples.empty() &&
+                        done-inferenceSamples.front()>std::chrono::seconds(2))
+                        inferenceSamples.pop_front();
+                    preprocessAvgMs=preprocessAvgMs==0?stats.preprocessMs:
+                        0.15*stats.preprocessMs+0.85*preprocessAvgMs;
+                    inferenceAvgMs=inferenceAvgMs==0?stats.inferenceMs:
+                        0.15*stats.inferenceMs+0.85*inferenceAvgMs;
+                    postprocessAvgMs=postprocessAvgMs==0?stats.postprocessMs:
+                        0.15*stats.postprocessMs+0.85*postprocessAvgMs;
+                    inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
+                    inferenceFrameAgeMs=stats.frameAgeMs;
+                    latestTopScore=stats.topScore;
+                    latestDetectionCount=stats.detectionCount;
+                } catch(const std::exception& e) {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    inferenceFailed=true;
+                    inferenceError=e.what();
+                    std::cerr<<"[YOLO] inference stopped: "<<inferenceError<<std::endl;
+                }
+                if(wnd)InvalidateRect(wnd,nullptr,FALSE);
+            }
+
+            const auto after=clock::now();
+            if(timer && next>after) {
+                const auto remain=std::chrono::duration_cast<std::chrono::nanoseconds>(next-after).count()/100;
+                LARGE_INTEGER due{};
+                due.QuadPart=-std::max<int64_t>(1,remain);
+                if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE))
+                    WaitForSingleObject(timer,INFINITE);
+            } else if(after-next>period*3) {
+                next=after;
             }
         }
         if(timer)CloseHandle(timer);
@@ -309,10 +371,16 @@ class Engine {
 public:
     Engine(int s,int ox,int oy):size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
-    void start(HWND h,Monitor const& monitor) {
+    void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,bool forceCpu) {
         if(!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
+        detector=std::make_unique<YoloDetector>();
+        detector->initialize(modelPath,adapterIndex,forceCpu);
+        providerName=detector->provider();
+        std::cout<<"[YOLO] Model loaded: "<<modelPath.string()<<std::endl;
+        std::cout<<"[YOLO] Execution provider: "<<providerName<<std::endl;
+        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416; output: 1x300x6; confidence threshold: 0.25"<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
         auto sz=item.Size();
@@ -358,24 +426,24 @@ public:
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
-        int w,h,r;double m,work;
-        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0;
-        double compAvg=0,compP95=0,compMax=0,callbackMax=0,frameAge=-1;
-        int compOver12=0;
+        int w,h,r;
+        double m,prep,infer,post,age,cbmax,compAvg=0,compP95=0,compMax=0;
+        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0;
+        int compOver12=0,detCount=0;
+        float topScore=0;
         const auto now=std::chrono::steady_clock::now();
         const auto cutoff=now-std::chrono::seconds(1);
         {
             std::lock_guard<std::mutex> l(mtx);
-            w=fw;h=fh;r=pw;m=ms;work=callbackWorkMs;
+            w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
+            age=inferenceFrameAgeMs;cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
             for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
             for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
             for(const auto& t:consumerSamples)if(t.when>=cutoff) {
                 ++consumerCount;
                 if(t.fresh)++freshCount;else ++reuseCount;
             }
-            if(latestFrameTime.time_since_epoch().count())
-                frameAge=std::chrono::duration<double,std::milli>(now-latestFrameTime).count();
-
+            for(const auto& t:inferenceSamples)if(t>=cutoff)++inferCount;
             std::vector<double> compGaps;
             for(size_t i=0;i<timingSamples.size();++i) {
                 const auto& sample=timingSamples[i];
@@ -401,47 +469,42 @@ public:
                 if(callbackSamples[i]>=cutoff) {
                     const double gap=std::chrono::duration<double,std::milli>(
                         callbackSamples[i]-callbackSamples[i-1]).count();
-                    callbackMax=std::max(callbackMax,gap);
+                    cbmax=std::max(cbmax,gap);
                 }
             }
         }
         const bool diag=diagnosticOnly.load();
         std::wstringstream s;
-        s<<L"WGC ROI | "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
-         <<L" | NewFrame/s "<<frameCount
-         <<L" | Callbacks/s "<<callbackCount
-         <<L" | Consumer Tick/s "<<consumerCount
-         <<L" | Fresh/Reuse "<<freshCount<<L"/"<<reuseCount
-         <<L" | Frame Age "<<std::fixed<<std::setprecision(1)
-         <<(frameAge<0?L"--":std::to_wstring(frameAge))<<L"ms"
-         <<L" | Comp avg/P95/max "<<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
-         <<L" | >12ms "<<compOver12
-         <<L" | CB max "<<callbackMax<<L"ms"
-         <<(minIntervalSet?L" | Min 4ms":L" | Min default")
-         <<(diag?L" | DIAG":L" | Latest ROI mailbox")
-         <<(diag?L"":std::to_wstring(m)+L"ms");
+        s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
+         <<L" | New "<<frameCount<<L"/s | Infer "<<inferCount<<L"/s"
+         <<L" | Tick "<<consumerCount<<L"/s | Fresh/Reuse "<<freshCount<<L"/"<<reuseCount
+         <<L" | Age "<<std::fixed<<std::setprecision(1)<<age<<L"ms"
+         <<L" | Infer ms P/I/Post "<<prep<<L"/"<<infer<<L"/"<<post
+         <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
+         <<(inferenceFailed?L" | ERROR":L"");
         SetWindowTextW(wnd,s.str().c_str());
 
-        // Also emit the same live diagnostics to the console once per second,
-        // so the user can copy/paste results without taking title-bar screenshots.
         static auto lastConsoleReport=std::chrono::steady_clock::time_point{};
         if(lastConsoleReport.time_since_epoch().count()==0 ||
             now-lastConsoleReport>=std::chrono::seconds(1)) {
             lastConsoleReport=now;
-            std::wcout
-                <<L"[WGC] "
-                <<L"NewFrame/s="<<frameCount
-                <<L" | Callbacks/s="<<callbackCount
-                <<L" | ConsumerTick/s="<<consumerCount
-                <<L" | Fresh/Reuse="<<freshCount<<L"/"<<reuseCount
-                <<L" | FrameAge="<<std::fixed<<std::setprecision(2)
-                <<(frameAge<0?L"--":std::to_wstring(frameAge))<<L"ms"
-                <<L" | CompGap(avg/p95/max)="<<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
-                <<L" | Gaps>12ms="<<compOver12
-                <<L" | CallbackMax="<<callbackMax<<L"ms"
-                <<L" | MinInterval="<<(minIntervalSet?L"4ms":L"default")
-                <<L" | Mode="<<(diag?L"diagnostic":L"latest-frame")
-                <<std::endl;
+            std::cout<<"[PERF] NewFrame/s="<<frameCount
+                <<" | Inference/s="<<inferCount
+                <<" | ConsumerTick/s="<<consumerCount
+                <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
+                <<" | FrameAge="<<std::fixed<<std::setprecision(2)<<age<<"ms"
+                <<" | Preprocess="<<prep<<"ms"
+                <<" | Inference="<<infer<<"ms"
+                <<" | Postprocess="<<post<<"ms"
+                <<" | Detections="<<detCount
+                <<" | TopScore="<<topScore
+                <<" | Provider="<<providerName
+                <<" | CompGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
+                <<" | Gaps>12ms="<<compOver12
+                <<" | CallbackMax="<<cbmax<<"ms"
+                <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame");
+            if(inferenceFailed)std::cout<<" | ERROR="<<inferenceError;
+            std::cout<<std::endl;
         }
     }
     void paint(HDC dc,RECT const& rc) {
@@ -456,12 +519,28 @@ public:
         bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth=pw;bi.bmiHeader.biHeight=-ph;
         bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
+        const int viewW=rc.right-rc.left,viewH=rc.bottom-rc.top;
         SetStretchBltMode(dc,COLORONCOLOR);
-        StretchDIBits(dc,0,0,rc.right-rc.left,rc.bottom-rc.top,
-            0,0,pw,ph,pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,0));
-        RECT label{8,8,rc.right-8,40};
-        DrawTextW(dc,L"Latest-frame mailbox + 120Hz consumer scheduler (no YOLO yet) | 1/2/3 ROI | D diag | S save | ESC exit",-1,&label,DT_SINGLELINE);
+        StretchDIBits(dc,0,0,viewW,viewH,0,0,pw,ph,pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
+        HPEN pen=CreatePen(PS_SOLID,2,RGB(0,255,80));
+        HGDIOBJ oldPen=SelectObject(dc,pen);
+        HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+        SetBkMode(dc,TRANSPARENT);
+        for(const auto& det:detections) {
+            int x1=static_cast<int>(det.x1*viewW/416.0f);
+            int y1=static_cast<int>(det.y1*viewH/416.0f);
+            int x2=static_cast<int>(det.x2*viewW/416.0f);
+            int y2=static_cast<int>(det.y2*viewH/416.0f);
+            Rectangle(dc,x1,y1,x2,y2);
+            wchar_t label[80]{};
+            swprintf_s(label,L"ID %d  %.0f%%",det.classId,det.confidence*100.0f);
+            SetTextColor(dc,RGB(0,255,80));
+            TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
+        }
+        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+        SetTextColor(dc,RGB(255,255,0));
+        RECT label{8,8,viewW-8,40};
+        DrawTextW(dc,L"YOLO26s DirectML | 1/2/3 ROI | D diagnostic | S save | ESC exit",-1,&label,DT_SINGLELINE);
     }
     bool save() {
         std::lock_guard<std::mutex> l(mtx);
@@ -516,7 +595,8 @@ int wmain(int argc,wchar_t** argv) {
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false;
+        bool list=false,cpu=false;
+        std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
             if(a==L"--list-monitors")list=true;
@@ -524,6 +604,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--roi"&&i+1<argc)roi=std::stoi(argv[++i]);
             else if(a==L"--offset-x"&&i+1<argc)ox=std::stoi(argv[++i]);
             else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
+            else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
+            else if(a==L"--cpu")cpu=true;
             else throw std::runtime_error("Invalid command-line arguments");
         }
         for(size_t i=0;i<ms.size();++i)
@@ -539,7 +621,7 @@ int wmain(int argc,wchar_t** argv) {
             ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
             nullptr,nullptr,wc.hInstance,nullptr);
         if(!window)throw std::runtime_error("CreateWindowW failed");
-        Engine e(roi,ox,oy);engine=&e;e.start(window,ms[monitor]);
+        Engine e(roi,ox,oy);engine=&e;e.start(window,ms[monitor],modelPath,cpu);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
