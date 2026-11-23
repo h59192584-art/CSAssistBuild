@@ -1,0 +1,65 @@
+#include "preprocess.h"
+#include <immintrin.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+void preprocessBgraToNchwAvx2(
+    const uint8_t* bgra, int width,
+    const int* xMap, const int* yMap, float* output,
+    float& meanValue, float& maxValue) noexcept {
+    constexpr int inputSize = 416;
+    constexpr size_t plane = static_cast<size_t>(inputSize) * inputSize;
+    const __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
+    const __m256i channelMask = _mm256_set1_epi32(255);
+    __m256 sumVector = _mm256_setzero_ps();
+    __m256 maxVector = _mm256_setzero_ps();
+
+    for (int y = 0; y < inputSize; ++y) {
+        const uint8_t* rowBytes = bgra +
+            static_cast<size_t>(yMap[y]) * static_cast<size_t>(width) * 4;
+        const int* rowPixels = reinterpret_cast<const int*>(rowBytes);
+        const size_t dstRow = static_cast<size_t>(y) * inputSize;
+
+        for (int x = 0; x < inputSize; x += 8) {
+            const __m256i indices = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(xMap + x));
+            const __m256i packed = _mm256_i32gather_epi32(rowPixels, indices, 4);
+
+            const __m256i blueI = _mm256_and_si256(packed, channelMask);
+            const __m256i greenI = _mm256_and_si256(
+                _mm256_srli_epi32(packed, 8), channelMask);
+            const __m256i redI = _mm256_and_si256(
+                _mm256_srli_epi32(packed, 16), channelMask);
+
+            const __m256 red = _mm256_mul_ps(_mm256_cvtepi32_ps(redI), scale);
+            const __m256 green = _mm256_mul_ps(_mm256_cvtepi32_ps(greenI), scale);
+            const __m256 blue = _mm256_mul_ps(_mm256_cvtepi32_ps(blueI), scale);
+
+            const size_t dst = dstRow + static_cast<size_t>(x);
+            _mm256_storeu_ps(output + dst, red);
+            _mm256_storeu_ps(output + plane + dst, green);
+            _mm256_storeu_ps(output + plane * 2 + dst, blue);
+
+            const __m256 pixelSum = _mm256_add_ps(
+                _mm256_add_ps(red, green), blue);
+            sumVector = _mm256_add_ps(sumVector, pixelSum);
+            maxVector = _mm256_max_ps(
+                maxVector, _mm256_max_ps(red, _mm256_max_ps(green, blue)));
+        }
+    }
+
+    alignas(32) float sums[8];
+    alignas(32) float maxima[8];
+    _mm256_store_ps(sums, sumVector);
+    _mm256_store_ps(maxima, maxVector);
+
+    double total = 0.0;
+    float maximum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        total += sums[i];
+        maximum = (std::max)(maximum, maxima[i]);
+    }
+    meanValue = static_cast<float>(total / (static_cast<double>(plane) * 3.0));
+    maxValue = maximum;
+}
