@@ -90,6 +90,12 @@ class Engine {
         std::chrono::steady_clock::time_point when;
         bool fresh;
     };
+    struct InferenceRunSample {
+        std::chrono::steady_clock::time_point when;
+        double preprocessMs;
+        double inferenceMs;
+        double postprocessMs;
+    };
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
     uint64_t latestFrameSeq=0;
@@ -103,7 +109,7 @@ class Engine {
     int inferenceWidth=0,inferenceHeight=0;
     std::chrono::steady_clock::time_point inferenceCapturedAt{};
     std::atomic<uint64_t> inferenceFrameOverwrites{0};
-    std::deque<std::pair<std::chrono::steady_clock::time_point,double>> inferenceRunSamples;
+    std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
     std::deque<std::chrono::steady_clock::time_point> readbackSamples;
@@ -113,6 +119,7 @@ class Engine {
     static constexpr int ConsumerHz=180;
     std::unique_ptr<YoloDetector> detector;
     std::string providerName="not initialized";
+    std::string preprocessPathName="not initialized";
     std::deque<std::chrono::steady_clock::time_point> inferenceSamples;
     double preprocessAvgMs=0,inferenceAvgMs=0,postprocessAvgMs=0;
     double inferenceMaxMs=0,inferenceFrameAgeMs=0,inferenceEndAgeMs=0;
@@ -399,12 +406,13 @@ class Engine {
                     std::lock_guard<std::mutex> lock(mtx);
                     detections=std::move(results);
                     inferenceSamples.push_back(done);
-                    inferenceRunSamples.push_back({done,stats.inferenceMs});
+                    inferenceRunSamples.push_back(
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs});
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
                         inferenceSamples.pop_front();
                     while(!inferenceRunSamples.empty() &&
-                        inferenceRunSamples.front().first<done-std::chrono::seconds(2))
+                        inferenceRunSamples.front().when<done-std::chrono::seconds(2))
                         inferenceRunSamples.pop_front();
                     preprocessAvgMs=preprocessAvgMs==0?stats.preprocessMs:
                         0.15*stats.preprocessMs+0.85*preprocessAvgMs;
@@ -545,8 +553,10 @@ public:
         detector=std::make_unique<YoloDetector>();
         detector->initialize(modelPath,adapterIndex,forceCpu);
         providerName=detector->provider();
+        preprocessPathName=detector->preprocessPath();
         std::cout<<"[YOLO] Model loaded: "<<modelPath.string()<<std::endl;
         std::cout<<"[YOLO] Execution provider: "<<providerName<<std::endl;
+        std::cout<<"[YOLO] Preprocess backend: "<<preprocessPathName<<std::endl;
         std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416; output: 1x300x6; confidence threshold: 0.25"<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
@@ -674,19 +684,40 @@ public:
             const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
             const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
             previousOverwriteCount=overwriteTotal;
-            std::vector<double> recentRunMs;
+            std::vector<InferenceRunSample> recentSamples;
             {
                 std::lock_guard<std::mutex> lock(mtx);
                 for(const auto& sample:inferenceRunSamples)
-                    if(sample.first>=cutoff)recentRunMs.push_back(sample.second);
+                    if(sample.when>=cutoff)recentSamples.push_back(sample);
             }
-            double runP95=0.0,runMax=0.0;
-            if(!recentRunMs.empty()) {
-                std::sort(recentRunMs.begin(),recentRunMs.end());
-                runMax=recentRunMs.back();
-                runP95=recentRunMs[std::min(recentRunMs.size()-1,
-                    static_cast<size_t>(0.95*static_cast<double>(recentRunMs.size()-1)))];
+            std::vector<double> prepTimes,runTimes,postTimes;
+            prepTimes.reserve(recentSamples.size());
+            runTimes.reserve(recentSamples.size());
+            postTimes.reserve(recentSamples.size());
+            for(const auto& sample:recentSamples) {
+                prepTimes.push_back(sample.preprocessMs);
+                runTimes.push_back(sample.inferenceMs);
+                postTimes.push_back(sample.postprocessMs);
             }
+            auto percentile=[](std::vector<double> values,double q) {
+                if(values.empty())return 0.0;
+                std::sort(values.begin(),values.end());
+                const size_t index=std::min(values.size()-1,
+                    static_cast<size_t>(q*static_cast<double>(values.size()-1)));
+                return values[index];
+            };
+            auto maximum=[](const std::vector<double>& values) {
+                return values.empty()?0.0:*std::max_element(values.begin(),values.end());
+            };
+            const double prepP50=percentile(prepTimes,0.50);
+            const double prepP95=percentile(prepTimes,0.95);
+            const double prepMax=maximum(prepTimes);
+            const double runP50=percentile(runTimes,0.50);
+            const double runP95=percentile(runTimes,0.95);
+            const double runP99=percentile(runTimes,0.99);
+            const double runMax=maximum(runTimes);
+            const double postP95=percentile(postTimes,0.95);
+            const double postMax=maximum(postTimes);
             std::cout<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
@@ -699,9 +730,12 @@ public:
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
                 <<" | Preprocess="<<prep<<"ms"
+                <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
                 <<" | Inference="<<infer<<"ms"
-                <<" | InferenceP95/Max="<<runP95<<"/"<<runMax<<"ms"
+                <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
                 <<" | Postprocess="<<post<<"ms"
+                <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
+                <<" | PreprocessBackend="<<preprocessPathName
                 <<" | InputMean="<<inputMean
                 <<" | InputMax="<<inputMax
                 <<" | OutputAbsMax="<<outputAbsMax
