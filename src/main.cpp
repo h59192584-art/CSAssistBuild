@@ -29,6 +29,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -603,10 +604,6 @@ public:
         size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
         uint64_t skipped=readbackSkipped.load();
-        static uint64_t previousOverwriteCount=0;
-        const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
-        const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
-        previousOverwriteCount=overwriteTotal;
         float topScore=0;
         std::array<float,6> rawRow0{};
         const auto now=std::chrono::steady_clock::now();
@@ -673,6 +670,10 @@ public:
         if(lastConsoleReport.time_since_epoch().count()==0 ||
             now-lastConsoleReport>=std::chrono::seconds(1)) {
             lastConsoleReport=now;
+            static uint64_t previousOverwriteCount=0;
+            const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
+            const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
+            previousOverwriteCount=overwriteTotal;
             std::vector<double> recentRunMs;
             {
                 std::lock_guard<std::mutex> lock(mtx);
