@@ -10,6 +10,15 @@ endif()
 if(NOT DEFINED ORT_RUNTIME_DIR OR NOT EXISTS "${ORT_RUNTIME_DIR}/onnxruntime.dll")
   message(FATAL_ERROR "ORT_RUNTIME_DIR must point to the ONNX Runtime win-x64 native runtime folder")
 endif()
+if(NOT DEFINED DML_INCLUDE_DIR OR NOT EXISTS "${DML_INCLUDE_DIR}/DirectML.h")
+  message(FATAL_ERROR "DML_INCLUDE_DIR must point to the DirectML native include folder")
+endif()
+if(NOT DEFINED DML_LIBRARY OR NOT EXISTS "${DML_LIBRARY}")
+  message(FATAL_ERROR "DML_LIBRARY must point to DirectML.lib")
+endif()
+if(NOT DEFINED DML_RUNTIME_DLL OR NOT EXISTS "${DML_RUNTIME_DLL}")
+  message(FATAL_ERROR "DML_RUNTIME_DLL must point to DirectML.dll")
+endif()
 
 add_executable(WGCMonitorROI
   src/main.cpp
@@ -25,9 +34,12 @@ target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 # checks Windows CPU/OS support before calling it; older CPUs use scalar code.
 set_source_files_properties(src/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 
-target_include_directories(WGCMonitorROI PRIVATE "${ORT_INCLUDE_DIR}")
-target_link_libraries(WGCMonitorROI PRIVATE d3d11 dxgi windowsapp user32 gdi32 ole32 "${ORT_LIBRARY}")
+target_include_directories(WGCMonitorROI PRIVATE "${ORT_INCLUDE_DIR}" "${DML_INCLUDE_DIR}")
+target_link_libraries(WGCMonitorROI PRIVATE d3d11 d3d12 dxgi windowsapp user32 gdi32 ole32 "${ORT_LIBRARY}" "${DML_LIBRARY}")
 
 add_custom_command(TARGET WGCMonitorROI POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${ORT_RUNTIME_DIR}" "$<TARGET_FILE_DIR:WGCMonitorROI>")
+add_custom_command(TARGET WGCMonitorROI POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy
+    "${DML_RUNTIME_DLL}" "$<TARGET_FILE_DIR:WGCMonitorROI>/DirectML.dll")
