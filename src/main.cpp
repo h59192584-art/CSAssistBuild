@@ -7,6 +7,7 @@
 #include <Windows.Graphics.DirectX.Direct3D11.interop.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -64,6 +65,7 @@ class Engine {
     DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN;
     uint64_t callbackFrames=0;
     int refreshHz=0;
+    bool minIntervalSet=false;
     std::mutex mtx;
     std::vector<uint8_t> pixels;
     int pw=0,ph=0,fw=0,fh=0;
@@ -251,6 +253,24 @@ public:
         pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,3,sz);
         session=pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
+
+        // Windows 11 24H2+ exposes MinUpdateInterval. Without setting it,
+        // WGC may deliver frames at roughly 60 Hz even on high-refresh displays.
+        // 4 ms permits up to 250 updates/s; actual delivery remains bounded by
+        // the display/compositor and the source content's update cadence.
+        try {
+            if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval")) {
+                session.MinUpdateInterval(std::chrono::milliseconds(4));
+                minIntervalSet=true;
+                std::wcout<<L"WGC MinUpdateInterval set to 4 ms (250 Hz ceiling).\n";
+            } else {
+                std::wcout<<L"WGC MinUpdateInterval is not available on this Windows build.\n";
+            }
+        } catch(winrt::hresult_error const& e) {
+            std::wcerr<<L"Could not set MinUpdateInterval: "<<e.message().c_str()<<L"\n";
+        }
+
         token=pool.FrameArrived({this,&Engine::frame});
         subscribed=true;
         session.StartCapture();
@@ -274,6 +294,7 @@ public:
         s<<L"WGC Monitor ROI | "<<w<<L"x"<<h<<L" | ROI "<<r
          <<L" | Display "<<refreshHz<<L"Hz"
          <<L" | WGC FPS "<<std::fixed<<std::setprecision(1)<<f
+         <<(minIntervalSet?L" | MinInterval 4ms":L" | MinInterval default")
          <<L" | Callback "<<std::setprecision(2)<<work<<L" ms"
          <<(diag?L" | DIAGNOSTIC (D to resume)":L" | GPU copy submit ")
          <<(diag?L"":std::to_wstring(m)+L" ms");
