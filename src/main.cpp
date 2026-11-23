@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -70,6 +71,12 @@ class Engine {
     std::vector<uint8_t> pixels;
     int pw=0,ph=0,fw=0,fh=0;
     double fps=0,ms=0,callbackWorkMs=0;
+    struct TimingSample {
+        std::chrono::steady_clock::time_point callback;
+        int64_t compositorTicks{};
+    };
+    std::deque<TimingSample> timingSamples;
+    std::deque<std::chrono::steady_clock::time_point> callbackSamples;
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
@@ -163,12 +170,24 @@ class Engine {
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
         if(stopping.load())return;
+        const auto callbackNow=std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            callbackSamples.push_back(callbackNow);
+            while(!callbackSamples.empty() &&
+                callbackNow-callbackSamples.front()>std::chrono::seconds(2))
+                callbackSamples.pop_front();
+        }
         try {
             auto f=sender.TryGetNextFrame();
             if(!f)return;
-            const auto callbackNow=std::chrono::steady_clock::now();
+            const int64_t compositorTicks=f.SystemRelativeTime().count();
             {
                 std::lock_guard<std::mutex> lock(mtx);
+                timingSamples.push_back({callbackNow,compositorTicks});
+                while(!timingSamples.empty() &&
+                    callbackNow-timingSamples.front().callback>std::chrono::seconds(2))
+                    timingSamples.pop_front();
                 if(last.time_since_epoch().count()) {
                     double dt=std::chrono::duration<double>(callbackNow-last).count();
                     if(dt>0) {
@@ -287,17 +306,60 @@ public:
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
-        int w,h,r;double f,m,work;bool diag;
-        {std::lock_guard<std::mutex> l(mtx);w=fw;h=fh;r=pw;f=fps;m=ms;work=callbackWorkMs;}
-        diag=diagnosticOnly.load();
+        int w,h,r;double m,work;
+        size_t frameCount=0,callbackCount=0;
+        double compAvg=0,compP95=0,compMax=0,callbackMax=0;
+        int compOver12=0;
+        const auto now=std::chrono::steady_clock::now();
+        const auto cutoff=now-std::chrono::seconds(1);
+        {
+            std::lock_guard<std::mutex> l(mtx);
+            w=fw;h=fh;r=pw;m=ms;work=callbackWorkMs;
+            for(const auto& t:callbackSamples)
+                if(t>=cutoff)++callbackCount;
+            std::vector<double> compGaps;
+            for(size_t i=0;i<timingSamples.size();++i) {
+                const auto& sample=timingSamples[i];
+                if(sample.callback>=cutoff)++frameCount;
+                if(i>0 && sample.callback>=cutoff) {
+                    const int64_t delta=sample.compositorTicks-timingSamples[i-1].compositorTicks;
+                    if(delta>0) {
+                        const double gapMs=static_cast<double>(delta)/10000.0;
+                        compGaps.push_back(gapMs);
+                        if(gapMs>12.0)++compOver12;
+                    }
+                }
+            }
+            if(!compGaps.empty()) {
+                std::sort(compGaps.begin(),compGaps.end());
+                for(double v:compGaps)compAvg+=v;
+                compAvg/=static_cast<double>(compGaps.size());
+                compMax=compGaps.back();
+                const size_t p95=std::min(compGaps.size()-1,
+                    static_cast<size_t>(0.95*static_cast<double>(compGaps.size()-1)));
+                compP95=compGaps[p95];
+            }
+            for(size_t i=1;i<callbackSamples.size();++i) {
+                if(callbackSamples[i]>=cutoff) {
+                    const double gap=std::chrono::duration<double,std::milli>(
+                        callbackSamples[i]-callbackSamples[i-1]).count();
+                    callbackMax=std::max(callbackMax,gap);
+                }
+            }
+        }
+        const bool diag=diagnosticOnly.load();
         std::wstringstream s;
-        s<<L"WGC Monitor ROI | "<<w<<L"x"<<h<<L" | ROI "<<r
-         <<L" | Display "<<refreshHz<<L"Hz"
-         <<L" | WGC FPS "<<std::fixed<<std::setprecision(1)<<f
-         <<(minIntervalSet?L" | MinInterval 4ms":L" | MinInterval default")
-         <<L" | Callback "<<std::setprecision(2)<<work<<L" ms"
-         <<(diag?L" | DIAGNOSTIC (D to resume)":L" | GPU copy submit ")
-         <<(diag?L"":std::to_wstring(m)+L" ms");
+        s<<L"WGC | "<<w<<L"x"<<h<<L" | ROI "<<r
+         <<L" | "<<refreshHz<<L"Hz"
+         <<L" | Frames/s "<<frameCount
+         <<L" | Callbacks/s "<<callbackCount
+         <<L" | Comp gap avg/P95/max "<<std::fixed<<std::setprecision(1)
+         <<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
+         <<L" | >12ms "<<compOver12
+         <<L" | CB max "<<callbackMax<<L"ms"
+         <<(minIntervalSet?L" | Min 4ms":L" | Min default")
+         <<(diag?L" | DIAG":L" | Copy ")
+         <<(diag?L"":std::to_wstring(m)+L"ms");
         SetWindowTextW(wnd,s.str().c_str());
     }
     void paint(HDC dc,RECT const& rc) {
