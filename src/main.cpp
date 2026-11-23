@@ -421,6 +421,28 @@ public:
          <<(diag?L" | DIAG":L" | Latest ROI mailbox")
          <<(diag?L"":std::to_wstring(m)+L"ms");
         SetWindowTextW(wnd,s.str().c_str());
+
+        // Also emit the same live diagnostics to the console once per second,
+        // so the user can copy/paste results without taking title-bar screenshots.
+        static auto lastConsoleReport=std::chrono::steady_clock::time_point{};
+        if(lastConsoleReport.time_since_epoch().count()==0 ||
+            now-lastConsoleReport>=std::chrono::seconds(1)) {
+            lastConsoleReport=now;
+            std::wcout
+                <<L"[WGC] "
+                <<L"NewFrame/s="<<frameCount
+                <<L" | Callbacks/s="<<callbackCount
+                <<L" | ConsumerTick/s="<<consumerCount
+                <<L" | Fresh/Reuse="<<freshCount<<L"/"<<reuseCount
+                <<L" | FrameAge="<<std::fixed<<std::setprecision(2)
+                <<(frameAge<0?L"--":std::to_wstring(frameAge))<<L"ms"
+                <<L" | CompGap(avg/p95/max)="<<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
+                <<L" | Gaps>12ms="<<compOver12
+                <<L" | CallbackMax="<<callbackMax<<L"ms"
+                <<L" | MinInterval="<<(minIntervalSet?L"4ms":L"default")
+                <<L" | Mode="<<(diag?L"diagnostic":L"latest-frame")
+                <<std::endl;
+        }
     }
     void paint(HDC dc,RECT const& rc) {
         FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
