@@ -103,7 +103,9 @@ class Engine {
     std::chrono::steady_clock::time_point latestFrameTime{};
     uint64_t latestFrameSeq=0;
     std::thread schedulerThread;
-    std::thread inferenceThread;
+    std::vector<std::thread> inferenceThreads;
+    int inferenceWorkerCount=1;
+    std::atomic<uint64_t> supersededResults{0};
     std::thread readbackThread;
     std::mutex inferenceMtx;
     std::condition_variable inferenceCv;
@@ -373,10 +375,11 @@ class Engine {
         if(timer)CloseHandle(timer);
     }
 
-    void inferenceLoop() {
-        // A single serialized ORT worker keeps the DirectML session safe.
-        // The scheduler continues independently at 180 Hz while this worker
-        // runs the current frame; only the newest pending frame is retained.
+    void inferenceLoop(int workerId) {
+        // DirectML always uses one serialized worker.
+        // OpenVINO dual-request mode creates two independent InferRequest
+        // objects, each owned exclusively by one worker thread.
+        // The shared latest-frame mailbox has capacity one.
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         using clock=std::chrono::steady_clock;
         while(!stopping.load()) {
@@ -402,7 +405,7 @@ class Engine {
                 stats.frameAgeMs=static_cast<float>(
                     std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
                 auto results=ovDetector
-                    ? ovDetector->infer(framePixels,frameW,frameH,stats)
+                    ? ovDetector->infer(framePixels,frameW,frameH,stats,workerId)
                     : detector->infer(framePixels,frameW,frameH,stats);
                 const auto done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
@@ -410,8 +413,16 @@ class Engine {
 
                 {
                     std::lock_guard<std::mutex> lock(mtx);
-                    detections=std::move(results);
-                    lastDetectionFrameTime=capturedAt;
+                    // In dual-request mode, GPU requests can finish out of
+                    // order. Old results must never overwrite newer detection
+                    // boxes. Still count those calls in true inference rate.
+                    const bool isLatest=capturedAt>=lastDetectionFrameTime;
+                    if(isLatest) {
+                        detections=std::move(results);
+                        lastDetectionFrameTime=capturedAt;
+                    } else {
+                        ++supersededResults;
+                    }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
                         {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs});
@@ -429,13 +440,15 @@ class Engine {
                         0.15*stats.postprocessMs+0.85*postprocessAvgMs;
                     inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
                     inferenceFrameAgeMs=stats.frameAgeMs;
-                    latestTopScore=stats.topScore;
-                    latestInputMean=stats.inputMean;
-                    latestInputMax=stats.inputMax;
-                    latestOutputAbsMax=stats.outputAbsMax;
-                    latestRawRow0=stats.rawRow0;
-                    latestDetectionCount=stats.detectionCount;
-                    inferenceEndAgeMs=endAge;
+                    if(isLatest) {
+                        latestTopScore=stats.topScore;
+                        latestInputMean=stats.inputMean;
+                        latestInputMax=stats.inputMax;
+                        latestOutputAbsMax=stats.outputAbsMax;
+                        latestRawRow0=stats.rawRow0;
+                        latestDetectionCount=stats.detectionCount;
+                        inferenceEndAgeMs=endAge;
+                    }
                 }
                 requestPreview();
             } catch(const std::exception& e) {
@@ -444,7 +457,9 @@ class Engine {
                     inferenceFailed=true;
                     inferenceError=e.what();
                 }
-                std::cerr<<"[YOLO] inference stopped: "<<inferenceError<<std::endl;
+                std::cerr<<"[YOLO] inference worker "<<workerId
+                         <<" stopped: "<<inferenceError<<std::endl;
+                break;
             }
         }
     }
@@ -557,7 +572,7 @@ public:
          size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,
-        bool forceCpu,bool highPriorityDmlQueue,bool preferOpenVino) {
+        bool forceCpu,bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -566,10 +581,11 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                native->initialize(modelPath);
+                native->initialize(modelPath,ovWorkers);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 ovDetector=std::move(native);
+                inferenceWorkerCount=std::clamp(ovWorkers,1,2);
             } catch(const std::exception& e) {
                 std::cerr<<"[BACKEND] OpenVINO GPU unavailable: "<<e.what()<<std::endl;
                 std::cerr<<"[BACKEND] Falling back to DirectML legacy."<<std::endl;
@@ -577,6 +593,7 @@ public:
             }
         }
         if(!ovDetector) {
+            inferenceWorkerCount=1; // ORT DirectML Session::Run is serialized
             detector=std::make_unique<YoloDetector>();
             detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
             providerName=detector->provider();
@@ -585,6 +602,7 @@ public:
         std::cout<<"[YOLO] Model: "<<modelPath.string()<<std::endl;
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
+        std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
         std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416, output 1x300x6. Internal precision is backend-selected."<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
@@ -617,14 +635,17 @@ public:
         subscribed=true;
         session.StartCapture();
         readbackThread=std::thread([this]{readbackLoop();});
-        inferenceThread=std::thread([this]{inferenceLoop();});
+        for(int id=0;id<inferenceWorkerCount;++id)
+            inferenceThreads.emplace_back([this,id]{inferenceLoop(id);});
         schedulerThread=std::thread([this]{schedulerLoop();});
     }
     void stop() {
         if(stopping.exchange(true))return;
         inferenceCv.notify_all();
         if(schedulerThread.joinable())schedulerThread.join();
-        if(inferenceThread.joinable())inferenceThread.join();
+        for(auto& thread:inferenceThreads)
+            if(thread.joinable())thread.join();
+        inferenceThreads.clear();
         if(readbackThread.joinable())readbackThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
@@ -635,6 +656,25 @@ public:
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
+    static std::string foregroundProcessName() {
+        const HWND foreground=GetForegroundWindow();
+        if(!foreground)return "NONE";
+        DWORD pid=0;
+        GetWindowThreadProcessId(foreground,&pid);
+        if(!pid)return "UNKNOWN";
+        HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(!proc)return "PID:"+std::to_string(pid);
+        wchar_t filename[1024]{};
+        DWORD chars=static_cast<DWORD>(std::size(filename));
+        const BOOL ok=QueryFullProcessImageNameW(proc,0,filename,&chars);
+        CloseHandle(proc);
+        if(!ok)return "PID:"+std::to_string(pid);
+        try {
+            return std::filesystem::path(filename).filename().string();
+        } catch(...) {
+            return "PID:"+std::to_string(pid);
+        }
+    }
     void title() {
         int w,h,r;
         double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
@@ -712,6 +752,10 @@ public:
             const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
             const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
             previousOverwriteCount=overwriteTotal;
+            static uint64_t previousSupersededCount=0;
+            const uint64_t supersededTotal=supersededResults.load();
+            const uint64_t supersededPerSecond=supersededTotal-previousSupersededCount;
+            previousSupersededCount=supersededTotal;
             std::vector<InferenceRunSample> recentSamples;
             {
                 std::lock_guard<std::mutex> lock(mtx);
@@ -777,6 +821,8 @@ public:
                 <<" | InferEndAge="<<inferEndAge<<"ms"
                 <<" | SchedulerTick/s="<<consumerCount
                 <<" | PendingOverwrite/s="<<overwritePerSecond
+                <<" | SupersededResults/s="<<supersededPerSecond
+                <<" | ActiveWorkers="<<inferenceWorkerCount
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
                 <<" | Preprocess="<<prep<<"ms"
@@ -793,6 +839,7 @@ public:
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | ForegroundExe="<<foregroundProcessName()
                 <<" | Focus="<<(GetForegroundWindow()==wnd?"PREVIEW":"OTHER")
                 <<" | Provider="<<providerName
                 // Compositor/event gaps can grow when the source display is static;
@@ -910,7 +957,7 @@ int wmain(int argc,wchar_t** argv) {
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
         bool list=false,cpu=false,highPriorityDmlQueue=false,preferOpenVino=true,noPreview=false;
-        int previewHz=60;
+        int previewHz=60,ovWorkers=1;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -923,6 +970,11 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--cpu")cpu=true;
             else if(a==L"--no-preview")noPreview=true;
             else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
+            else if(a==L"--ov-requests"&&i+1<argc) {
+                ovWorkers=std::stoi(argv[++i]);
+                if(ovWorkers!=1&&ovWorkers!=2)
+                    throw std::runtime_error("--ov-requests must be 1 or 2");
+            }
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
                 if(backend==L"openvino")preferOpenVino=true;
@@ -962,7 +1014,7 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz);engine=&e;
-        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue,preferOpenVino);
+        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
