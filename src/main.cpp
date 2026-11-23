@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -91,8 +92,17 @@ class Engine {
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
     uint64_t latestFrameSeq=0;
-    std::thread consumerThread;
+    std::thread schedulerThread;
+    std::thread inferenceThread;
     std::thread readbackThread;
+    std::mutex inferenceMtx;
+    std::condition_variable inferenceCv;
+    bool pendingInference=false;
+    std::vector<uint8_t> inferencePixels;
+    int inferenceWidth=0,inferenceHeight=0;
+    std::chrono::steady_clock::time_point inferenceCapturedAt{};
+    std::atomic<uint64_t> inferenceFrameOverwrites{0};
+    std::deque<std::pair<std::chrono::steady_clock::time_point,double>> inferenceRunSamples;
     std::mutex gpuMtx;
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
     std::deque<std::chrono::steady_clock::time_point> readbackSamples;
@@ -104,12 +114,12 @@ class Engine {
     std::string providerName="not initialized";
     std::deque<std::chrono::steady_clock::time_point> inferenceSamples;
     double preprocessAvgMs=0,inferenceAvgMs=0,postprocessAvgMs=0;
-    double inferenceMaxMs=0,inferenceFrameAgeMs=0;
+    double inferenceMaxMs=0,inferenceFrameAgeMs=0,inferenceEndAgeMs=0;
     float latestTopScore=0;
     float latestInputMean=0,latestInputMax=0,latestOutputAbsMax=0;
     std::array<float,6> latestRawRow0{};
     int latestDetectionCount=0;
-    bool inferenceFailed=false;
+    std::atomic<bool> inferenceFailed{false};
     std::string inferenceError;
     std::vector<YoloDetection> detections;
     std::atomic<bool> diagnosticOnly{false};
@@ -190,6 +200,7 @@ class Engine {
 
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
             std::vector<uint8_t> out;
             clock::time_point capturedAt{};
@@ -288,9 +299,10 @@ class Engine {
         }
     }
 
-    void consumerLoop() {
-        // Run inference only when a newer completed ROI is available.
-        // The mailbox holds one latest image; intermediate frames are dropped.
+    void schedulerLoop() {
+        // This thread only samples the latest-frame mailbox and publishes a
+        // one-slot pending frame. It never calls ONNX Runtime.
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         using clock=std::chrono::steady_clock;
         const auto period=std::chrono::duration_cast<clock::duration>(
             std::chrono::duration<double>(1.0/static_cast<double>(ConsumerHz)));
@@ -320,40 +332,19 @@ class Engine {
                     consumerSamples.pop_front();
             }
 
-            if(fresh && detector && !inferenceFailed) {
-                try {
-                    YoloRunStats stats{};
-                    stats.frameAgeMs=static_cast<float>(
-                        std::chrono::duration<double,std::milli>(clock::now()-capturedAt).count());
-                    auto results=detector->infer(framePixels,frameW,frameH,stats);
-                    const auto done=clock::now();
-                    std::lock_guard<std::mutex> lock(mtx);
-                    detections=std::move(results);
-                    inferenceSamples.push_back(done);
-                    while(!inferenceSamples.empty() &&
-                        done-inferenceSamples.front()>std::chrono::seconds(2))
-                        inferenceSamples.pop_front();
-                    preprocessAvgMs=preprocessAvgMs==0?stats.preprocessMs:
-                        0.15*stats.preprocessMs+0.85*preprocessAvgMs;
-                    inferenceAvgMs=inferenceAvgMs==0?stats.inferenceMs:
-                        0.15*stats.inferenceMs+0.85*inferenceAvgMs;
-                    postprocessAvgMs=postprocessAvgMs==0?stats.postprocessMs:
-                        0.15*stats.postprocessMs+0.85*postprocessAvgMs;
-                    inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
-                    inferenceFrameAgeMs=stats.frameAgeMs;
-                    latestTopScore=stats.topScore;
-                    latestInputMean=stats.inputMean;
-                    latestInputMax=stats.inputMax;
-                    latestOutputAbsMax=stats.outputAbsMax;
-                    latestRawRow0=stats.rawRow0;
-                    latestDetectionCount=stats.detectionCount;
-                } catch(const std::exception& e) {
-                    std::lock_guard<std::mutex> lock(mtx);
-                    inferenceFailed=true;
-                    inferenceError=e.what();
-                    std::cerr<<"[YOLO] inference stopped: "<<inferenceError<<std::endl;
+            if(fresh) {
+                {
+                    std::lock_guard<std::mutex> lock(inferenceMtx);
+                    // If inference is still busy, overwrite the pending frame
+                    // with the newest one instead of queuing stale images.
+                    if(pendingInference)++inferenceFrameOverwrites;
+                    inferencePixels=std::move(framePixels);
+                    inferenceWidth=frameW;
+                    inferenceHeight=frameH;
+                    inferenceCapturedAt=capturedAt;
+                    pendingInference=true;
                 }
-                requestPreview();
+                inferenceCv.notify_one();
             }
 
             const auto after=clock::now();
@@ -369,6 +360,79 @@ class Engine {
         }
         if(timer)CloseHandle(timer);
     }
+
+    void inferenceLoop() {
+        // A single serialized ORT worker keeps the DirectML session safe.
+        // The scheduler continues independently at 180 Hz while this worker
+        // runs the current frame; only the newest pending frame is retained.
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        using clock=std::chrono::steady_clock;
+        while(!stopping.load()) {
+            std::vector<uint8_t> framePixels;
+            int frameW=0,frameH=0;
+            clock::time_point capturedAt{};
+            {
+                std::unique_lock<std::mutex> lock(inferenceMtx);
+                inferenceCv.wait(lock,[this] {
+                    return stopping.load() || pendingInference;
+                });
+                if(stopping.load())break;
+                framePixels.swap(inferencePixels);
+                frameW=inferenceWidth;
+                frameH=inferenceHeight;
+                capturedAt=inferenceCapturedAt;
+                pendingInference=false;
+            }
+
+            try {
+                YoloRunStats stats{};
+                const auto inferStart=clock::now();
+                stats.frameAgeMs=static_cast<float>(
+                    std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
+                auto results=detector->infer(framePixels,frameW,frameH,stats);
+                const auto done=clock::now();
+                const double endAge=std::chrono::duration<double,std::milli>(
+                    done-capturedAt).count();
+
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    detections=std::move(results);
+                    inferenceSamples.push_back(done);
+                    inferenceRunSamples.push_back({done,stats.inferenceMs});
+                    while(!inferenceSamples.empty() &&
+                        done-inferenceSamples.front()>std::chrono::seconds(2))
+                        inferenceSamples.pop_front();
+                    while(!inferenceRunSamples.empty() &&
+                        done-inferenceRunSamples.front().first<done-std::chrono::seconds(2))
+                        inferenceRunSamples.pop_front();
+                    preprocessAvgMs=preprocessAvgMs==0?stats.preprocessMs:
+                        0.15*stats.preprocessMs+0.85*preprocessAvgMs;
+                    inferenceAvgMs=inferenceAvgMs==0?stats.inferenceMs:
+                        0.15*stats.inferenceMs+0.85*inferenceAvgMs;
+                    postprocessAvgMs=postprocessAvgMs==0?stats.postprocessMs:
+                        0.15*stats.postprocessMs+0.85*postprocessAvgMs;
+                    inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
+                    inferenceFrameAgeMs=stats.frameAgeMs;
+                    latestTopScore=stats.topScore;
+                    latestInputMean=stats.inputMean;
+                    latestInputMax=stats.inputMax;
+                    latestOutputAbsMax=stats.outputAbsMax;
+                    latestRawRow0=stats.rawRow0;
+                    latestDetectionCount=stats.detectionCount;
+                    inferenceEndAgeMs=endAge;
+                }
+                requestPreview();
+            } catch(const std::exception& e) {
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    inferenceFailed=true;
+                    inferenceError=e.what();
+                }
+                std::cerr<<"[YOLO] inference stopped: "<<inferenceError<<std::endl;
+            }
+        }
+    }
+
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
         if(stopping.load())return;
@@ -514,11 +578,14 @@ public:
         subscribed=true;
         session.StartCapture();
         readbackThread=std::thread([this]{readbackLoop();});
-        consumerThread=std::thread([this]{consumerLoop();});
+        inferenceThread=std::thread([this]{inferenceLoop();});
+        schedulerThread=std::thread([this]{schedulerLoop();});
     }
     void stop() {
         if(stopping.exchange(true))return;
-        if(consumerThread.joinable())consumerThread.join();
+        inferenceCv.notify_all();
+        if(schedulerThread.joinable())schedulerThread.join();
+        if(inferenceThread.joinable())inferenceThread.join();
         if(readbackThread.joinable())readbackThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
@@ -531,11 +598,15 @@ public:
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
         int w,h,r;
-        double m,prep,infer,post,inferAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
+        double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
         double inputMean,inputMax,outputAbsMax;
         size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
         uint64_t skipped=readbackSkipped.load();
+        static uint64_t previousOverwriteCount=0;
+        const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
+        const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
+        previousOverwriteCount=overwriteTotal;
         float topScore=0;
         std::array<float,6> rawRow0{};
         const auto now=std::chrono::steady_clock::now();
@@ -544,6 +615,7 @@ public:
             std::lock_guard<std::mutex> l(mtx);
             w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
             inferAge=inferenceFrameAgeMs;
+            inferEndAge=inferenceEndAgeMs;
             mailboxAge=latestFrameTime.time_since_epoch().count()
                 ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
             readbackAge=readbackAgeMs;
@@ -601,16 +673,33 @@ public:
         if(lastConsoleReport.time_since_epoch().count()==0 ||
             now-lastConsoleReport>=std::chrono::seconds(1)) {
             lastConsoleReport=now;
+            std::vector<double> recentRunMs;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for(const auto& sample:inferenceRunSamples)
+                    if(sample.first>=cutoff)recentRunMs.push_back(sample.second);
+            }
+            double runP95=0.0,runMax=0.0;
+            if(!recentRunMs.empty()) {
+                std::sort(recentRunMs.begin(),recentRunMs.end());
+                runMax=recentRunMs.back();
+                runP95=recentRunMs[std::min(recentRunMs.size()-1,
+                    static_cast<size_t>(0.95*static_cast<double>(recentRunMs.size()-1)))];
+            }
             std::cout<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | ConsumerTick/s="<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
                 <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
+                <<" | InferEndAge="<<inferEndAge<<"ms"
+                <<" | SchedulerTick/s="<<consumerCount
+                <<" | PendingOverwrite/s="<<overwritePerSecond
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
                 <<" | Preprocess="<<prep<<"ms"
                 <<" | Inference="<<infer<<"ms"
+                <<" | InferenceP95/Max="<<runP95<<"/"<<runMax<<"ms"
                 <<" | Postprocess="<<post<<"ms"
                 <<" | InputMean="<<inputMean
                 <<" | InputMax="<<inputMax
