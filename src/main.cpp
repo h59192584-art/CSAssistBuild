@@ -180,7 +180,7 @@ class Engine {
         using clock=std::chrono::steady_clock;
         const int64_t nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
             clock::now().time_since_epoch()).count();
-        constexpr int64_t minIntervalNs=16666667; // cap GDI preview at 60 Hz
+        constexpr int64_t minIntervalNs=8333333; // cap GDI preview at 120 Hz
         int64_t previous=lastPreviewInvalidateNs.load(std::memory_order_relaxed);
         if(nowNs-previous<minIntervalNs)return;
         if(lastPreviewInvalidateNs.compare_exchange_strong(
@@ -193,6 +193,7 @@ class Engine {
         while(!stopping.load()) {
             std::vector<uint8_t> out;
             clock::time_point capturedAt{};
+            UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
             try {
                 {
@@ -237,6 +238,7 @@ class Engine {
                                 static_cast<size_t>(tw)*4);
                         ctx->Unmap(slots[newest].texture.get(),0);
                         capturedAt=slots[newest].capturedAt;
+                        completedWidth=tw;completedHeight=th;
                         slots[newest].pending=false;
                         gotFrame=true;
                     }
@@ -251,8 +253,8 @@ class Engine {
                         std::lock_guard<std::mutex> lock(mtx);
                         if(capturedAt>=latestFrameTime) {
                             pixels.swap(out);
-                            pw=static_cast<int>(tw);
-                            ph=static_cast<int>(th);
+                            pw=static_cast<int>(completedWidth);
+                            ph=static_cast<int>(completedHeight);
                             latestFrameTime=capturedAt;
                             ++latestFrameSeq;
                             readbackSamples.push_back(completedAt);
