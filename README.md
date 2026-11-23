@@ -1,56 +1,68 @@
-# WGC Monitor ROI + YOLO26s V1.7
+# WGC Monitor ROI + YOLO26s V1.8
 
 Windows 11 x64 application: Windows Graphics Capture + D3D11 ROI copy + ONNX Runtime DirectML inference.
 
 ## Model file
 
-The model is intentionally not stored in this repository. Put the user's model file in the same folder as `WGCMonitorROI.exe` and the ONNX Runtime DLLs, with this exact filename:
+Put `cs1.6-26s-416-fp16.onnx` beside `WGCMonitorROI.exe` and the ONNX Runtime DLLs.
 
-`cs1.6-26s-416-fp16.onnx`
-
-The app validates the model input/output at startup:
+Expected model signature:
 - Input: FP32 NCHW `[1,3,416,416]`
 - Output: FP32 `[1,300,6]`
 - YOLO26 end-to-end output rows: `[x1,y1,x2,y2,score,class]`
 - Default confidence threshold: 0.25
 
-The program automatically selects the DXGI adapter driving the selected monitor and passes that adapter index to ONNX Runtime DirectML. Use `--cpu` only as a diagnostic fallback.
+The app selects the DXGI adapter driving the chosen monitor and initializes ONNX Runtime DirectML on that adapter. `--cpu` is only a diagnostic fallback.
+
+## V1.8 changes
+
+- WGC callback now only submits a GPU ROI copy; it no longer maps staging textures or copies pixels back to CPU.
+- A separate readback worker polls D3D11 event queries every 1 ms and maps only the newest completed ROI.
+- Explicit asynchronous `ID3D11DeviceContext::Flush()` submits copy/query work so DONOTFLUSH polling does not wait for an incidental driver flush.
+- D3D11 immediate-context and staging-slot access is serialized between capture and readback threads.
+- Preview invalidation is capped at 120 Hz.
+- Preview takes a short snapshot under the mailbox lock and performs GDI drawing after releasing the lock.
+- Console output distinguishes WGC frame arrival, completed readbacks, and inference throughput.
+- Added input brightness and raw output diagnostics to investigate empty detections.
 
 ## Run
 
-1. Extract the complete GitHub Actions artifact into one folder.
-2. Copy `cs1.6-26s-416-fp16.onnx` into that same folder.
+1. Extract the complete ZIP to one folder.
+2. Keep the ONNX model beside the EXE and runtime DLLs.
 3. Double-click `WGCMonitorROI.exe`.
 
-The app defaults to the primary monitor and a centered 416x416 ROI.
+Defaults to the primary monitor and centered 416x416 ROI.
 
 Hotkeys:
 - `1`: 256x256 ROI
 - `2`: 320x320 ROI
 - `3`: 416x416 ROI
 - `+` / `-`: change ROI size
-- `D`: toggle capture diagnostic mode (turns inference off while enabled)
-- `S`: save current ROI bitmap
+- `D`: toggle diagnostic mode (inference and ROI submission pause)
+- `S`: save current ROI bitmap to `captures`
 - `Esc`: quit
 
 Optional command line:
-- `--model <path>`: use another ONNX model path
-- `--monitor <index>`: select monitor index
-- `--roi <pixels>`: initial ROI size
-- `--offset-x <pixels>`, `--offset-y <pixels>`: shift ROI center
-- `--cpu`: CPU-only diagnostic mode (not recommended for performance testing)
+- `--model <path>`
+- `--monitor <index>`
+- `--roi <pixels>`
+- `--offset-x <pixels>`, `--offset-y <pixels>`
+- `--cpu`
 
 ## Console metrics
 
-One line per second:
-- `NewFrame/s`: WGC frames delivered
-- `Inference/s`: completed inferences on fresh ROI frames only
+- `WGCFrame/s`: WGC frame callbacks that delivered a frame
+- `Readback/s`: newest completed ROI frames published to the CPU mailbox
+- `Inference/s`: completed inference runs on fresh ROI frames
 - `ConsumerTick/s`: latest-frame consumer loop cadence
-- `Fresh/Reuse`: fresh frames consumed / consumer ticks with no new frame
-- `FrameAge`: age of the input frame when inference began
-- `Preprocess`, `Inference`, `Postprocess`: average stage times
-- `Detections`, `TopScore`, `Provider`
+- `InferInputAge`: age of the selected capture frame when inference began
+- `MailboxAgeNow`: current age of the newest published ROI
+- `ReadbackAge`: capture callback to completed CPU readback duration
+- `Preprocess`, `Inference`, `Postprocess`: stage durations
+- `InputMean`, `InputMax`: normalized pixel brightness diagnostics
+- `OutputAbsMax`, `TopScore`, `RawRow0`: raw ONNX output diagnostics
+- `ReadbackSkipped`: capture frames skipped because all staging slots were occupied
 
-The consumer uses a one-frame latest-value mailbox. It drops intermediate stale frames instead of building a queue. It does not run inference repeatedly on an unchanged image. Therefore unique-frame inference FPS cannot exceed the rate of new ROI frames actually delivered by WGC.
+Compositor/event gaps can grow when the source display is static; they are not equivalent to GPU inference time or readback latency. Compare WGCFrame/s, Readback/s, InferInputAge, and ReadbackAge when diagnosing pipeline delay.
 
-This V1.7 build is detection-only. It draws class IDs and confidence scores. It does not move the mouse, fire, read game memory, or bypass anti-cheat.
+This version is detection-only. It draws class IDs and confidence scores. It does not move the mouse, fire, read game memory, or bypass anti-cheat.
