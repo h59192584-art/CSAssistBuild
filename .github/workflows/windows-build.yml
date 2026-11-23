@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows YOLO26s EXE
 on:
   push:
     branches: [main]
@@ -8,13 +8,34 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Download ONNX Runtime DirectML NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "ort-directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "ort-directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.22.0/microsoft.ml.onnxruntime.directml.1.22.0.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime_cxx_api.h" -Recurse | Select-Object -First 1
+          $lib = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime.lib" -Recurse | Select-Object -First 1
+          $dll = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime.dll" -Recurse | Select-Object -First 1
+          if (-not $inc) { throw "onnxruntime_cxx_api.h not found in NuGet package" }
+          if (-not $lib) { throw "onnxruntime.lib not found in NuGet package" }
+          if (-not $dll) { throw "onnxruntime.dll not found in NuGet package" }
+          "ORT_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_RUNTIME_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "ORT include: $($inc.DirectoryName)"
+          Write-Host "ORT library: $($lib.FullName)"
+          Write-Host "ORT runtime: $($dll.DirectoryName)"
+          Get-ChildItem $dll.DirectoryName -Filter "*.dll" | ForEach-Object { Write-Host $_.Name }
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Upload EXE
+      - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-Windows-x64
-          path: build/Release/WGCMonitorROI.exe
+          name: WGCMonitorROI-YOLO26s-DirectML-V1.7
+          path: build/Release/*
           if-no-files-found: error
