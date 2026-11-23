@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(WGCMonitorROI LANGUAGES CXX)
+add_executable(WGCMonitorROI src/main.cpp)
+target_compile_features(WGCMonitorROI PRIVATE cxx_std_20)
+target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(WGCMonitorROI PRIVATE d3d11 dxgi windowsapp user32 gdi32 ole32)
