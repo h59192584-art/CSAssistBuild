@@ -188,12 +188,11 @@ class Engine {
         // It samples the newest completed ROI at a fixed cadence and never
         // queues old frames. If no new frame arrived, it reuses the latest
         // image and records that reuse explicitly.
-        const auto period=std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(1.0/static_cast<double>(ConsumerHz)));
-        auto next=std::chrono::steady_clock::now();
+        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS);
+        LARGE_INTEGER due{};
+        due.QuadPart=-static_cast<LONGLONG>(10000000/ConsumerHz);
         uint64_t seenSeq=0;
         while(!stopping.load()) {
-            next+=period;
             const auto now=std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> lock(mtx);
@@ -204,11 +203,14 @@ class Engine {
                     now-consumerSamples.front().when>std::chrono::seconds(2))
                     consumerSamples.pop_front();
             }
-            std::this_thread::sleep_until(next);
-            const auto after=std::chrono::steady_clock::now();
-            // Avoid burst catch-up after a delayed OS scheduling interval.
-            if(after-next>period*3)next=after;
+            if(timer) {
+                SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);
+                WaitForSingleObject(timer,INFINITE);
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(1000000/ConsumerHz));
+            }
         }
+        if(timer)CloseHandle(timer);
     }
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
