@@ -50,39 +50,96 @@ jobs:
           Write-Host "DirectML include: $($inc.DirectoryName)"
           Write-Host "DirectML library: $($lib.FullName)"
           Write-Host "DirectML runtime: $($dll.FullName)"
+      - name: Download official OpenVINO 2026.4.1 native Windows C++ runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          Write-Host "Downloading official OpenVINO Windows C++ archive..."
+          & curl.exe -fL --retry 3 --connect-timeout 30 --output $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive download failed" }
+          Write-Host "Extracting OpenVINO archive..."
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive extract failed" }
+          $config = Get-ChildItem $folder -Filter "OpenVINOConfig.cmake" -File -Recurse |
+            Select-Object -First 1
+          $runtime = Get-ChildItem $folder -Filter "openvino.dll" -File -Recurse |
+            Where-Object { $_.DirectoryName -match "Release" } |
+            Select-Object -First 1
+          if (-not $config) { throw "OpenVINOConfig.cmake not found in official archive" }
+          if (-not $runtime) { throw "openvino.dll Release not found in official archive" }
+          "OpenVINO_DIR=$($config.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_BIN_DIR=$($runtime.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_ARCHIVE_ROOT=$folder" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "OpenVINO CMake: $($config.DirectoryName)"
+          Write-Host "OpenVINO runtime: $($runtime.DirectoryName)"
+          Get-ChildItem $runtime.DirectoryName -File | Select-Object Name,Length
+
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL"
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: Verify OpenVINO GPU and ONNX plugin binaries
+        shell: pwsh
+        run: |
+          $gpu=Get-ChildItem $env:OV_BIN_DIR -Filter "openvino_intel_gpu_plugin.dll" -Recurse |
+            Select-Object -First 1
+          $onnx=Get-ChildItem $env:OV_BIN_DIR -Filter "openvino_onnx_frontend.dll" -Recurse |
+            Select-Object -First 1
+          if (-not $gpu) { throw "OpenVINO GPU plugin missing from official runtime" }
+          if (-not $onnx) { throw "OpenVINO ONNX frontend missing from official runtime" }
+          Write-Host "GPU plugin: $($gpu.FullName)"
+          Write-Host "ONNX frontend: $($onnx.FullName)"
       - name: Stage application package
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build\Release\*" $stage -Recurse -Force
+          Write-Host "Copying OpenVINO runtime DLLs and plugin registration..."
+          Get-ChildItem -Path $env:OV_BIN_DIR -File |
+            Where-Object { $_.Extension -in @(".dll",".xml",".json",".bin",".dat") } |
+            Copy-Item -Destination $stage -Force
+          foreach ($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
+            if (Test-Path (Join-Path $stage $lib)) { continue }
+            $found = Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse |
+              Where-Object { $_.DirectoryName -notmatch "Debug" } | Select-Object -First 1
+            if ($found) { Copy-Item $found.FullName $stage -Force }
+          }
+          if (-not (Test-Path (Join-Path $stage "openvino_intel_gpu_plugin.dll"))) {
+            throw "GPU plugin missing from staged application"
+          }
+          if (-not (Test-Path (Join-Path $stage "openvino_onnx_frontend.dll"))) {
+            throw "ONNX frontend missing from staged application"
+          }
           @"
-          WGC Monitor ROI V1.11
-          Windows 11 x64. Extract all files into one folder.
-          Copy your existing cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
-          Default launch uses an experimental HIGH-priority D3D12 compute queue through ONNX Runtime DML1.
-          Run_NormalQueue.bat launches the legacy DirectML provider for A/B comparison.
-          The app falls back to the legacy DirectML provider if DML1 setup fails.
-          AVX2 preprocessing is selected automatically when supported; older CPUs use scalar fallback.
-          The model file is not included in this build artifact.
+          WGC Monitor ROI V1.12 - Intel OpenVINO GPU backend
+          Windows 11 x64. Extract all files to ONE folder.
+          Copy your cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
+          Double-click Run_OpenVINO_GPU.bat for OpenVINO GPU inference (recommended first test).
+          Double-click Run_DirectML.bat for the previous ONNX Runtime DirectML backend A/B comparison.
+          If OpenVINO initialization fails, the app automatically prints the error and falls back to DirectML.
+          Keep all DLL and XML files together; do not move only the EXE.
+          This is a detection-only prototype; no mouse movement or firing.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --dml-queue normal
-          "@ | Set-Content -Path (Join-Path $stage "Run_NormalQueue.bat") -Encoding ASCII
+          WGCMonitorROI.exe --backend openvino
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_GPU.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --dml-queue high
-          "@ | Set-Content -Path (Join-Path $stage "Run_HighPriorityQueue.bat") -Encoding ASCII
+          WGCMonitorROI.exe --backend directml --dml-queue normal
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.11-DML1-HighPriorityQueue
+          name: WGCMonitorROI-V1.12-OpenVINO-GPU
           path: package/*
           if-no-files-found: error
