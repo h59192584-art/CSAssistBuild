@@ -2,6 +2,10 @@
 #define NOMINMAX
 #include <onnxruntime_cxx_api.h>
 #include <onnxruntime_c_api.h>
+#include <d3d12.h>
+#include <dxgi1_2.h>
+#include <DirectML.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -17,6 +21,17 @@
 extern "C" {
 ORT_API_STATUS(OrtSessionOptionsAppendExecutionProvider_DML, _In_ OrtSessionOptions* options, int device_id);
 }
+
+// The first two entries of the DML provider API table in ONNX Runtime 1.22.
+// Access the table through GetExecutionProviderApi rather than importing
+// private provider symbols directly.
+struct OrtDmlApiV1 {
+    OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML)(
+        OrtSessionOptions* options, int device_id);
+    OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML1)(
+        OrtSessionOptions* options, IDMLDevice* dml_device,
+        ID3D12CommandQueue* command_queue);
+};
 
 struct YoloDetection {
     float x1=0, y1=0, x2=0, y2=0;
@@ -40,6 +55,9 @@ class YoloDetector {
     std::unique_ptr<Ort::Env> env_;
     std::unique_ptr<Ort::Session> session_;
     std::unique_ptr<Ort::MemoryInfo> memory_;
+    Microsoft::WRL::ComPtr<ID3D12Device> d3d12Device_;
+    Microsoft::WRL::ComPtr<IDMLDevice> dmlDevice_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> dmlQueue_;
     std::string inputName_, outputName_;
     std::string provider_="not initialized";
     std::vector<int64_t> inputShape_{1,3,416,416};
@@ -72,7 +90,8 @@ class YoloDetector {
     }
 
 public:
-    void initialize(const std::filesystem::path& modelPath,int dmlDeviceId,bool forceCpu=false) {
+    void initialize(const std::filesystem::path& modelPath,int dmlDeviceId,
+        bool forceCpu=false,bool highPriorityDmlQueue=false) {
         if(!std::filesystem::exists(modelPath))
             throw std::runtime_error("Model file not found: "+modelPath.string()+
                 ". Put cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.");
@@ -85,8 +104,62 @@ public:
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
         if(!forceCpu) {
-            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
-            provider_="DirectML (DXGI adapter "+std::to_string(dmlDeviceId)+")";
+            if(highPriorityDmlQueue) {
+                try {
+                    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+                    HRESULT hr=CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
+                    if(FAILED(hr))throw std::runtime_error("CreateDXGIFactory1 failed for DML1.");
+
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+                    hr=factory->EnumAdapters1(static_cast<UINT>(dmlDeviceId),adapter.GetAddressOf());
+                    if(FAILED(hr))throw std::runtime_error("Could not find the DirectML DXGI adapter.");
+
+                    hr=D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,
+                        IID_PPV_ARGS(d3d12Device_.GetAddressOf()));
+                    if(FAILED(hr))throw std::runtime_error("D3D12CreateDevice failed for DML1.");
+
+                    hr=DMLCreateDevice1(d3d12Device_.Get(),DML_CREATE_DEVICE_FLAG_NONE,
+                        DML_FEATURE_LEVEL_5_0,IID_PPV_ARGS(dmlDevice_.GetAddressOf()));
+                    if(FAILED(hr))throw std::runtime_error("DMLCreateDevice1 failed.");
+
+                    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+                    queueDesc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+                    queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+                    queueDesc.Flags=D3D12_COMMAND_QUEUE_FLAG_NONE;
+                    queueDesc.NodeMask=0;
+                    hr=d3d12Device_->CreateCommandQueue(
+                        &queueDesc,IID_PPV_ARGS(dmlQueue_.GetAddressOf()));
+                    std::string queuePriority="HIGH";
+                    if(FAILED(hr)) {
+                        dmlQueue_.Reset();
+                        queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+                        hr=d3d12Device_->CreateCommandQueue(
+                            &queueDesc,IID_PPV_ARGS(dmlQueue_.GetAddressOf()));
+                        queuePriority="NORMAL (HIGH unsupported)";
+                    }
+                    if(FAILED(hr))throw std::runtime_error("Could not create a DML1 command queue.");
+
+                    const OrtDmlApiV1* dmlApi=nullptr;
+                    Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
+                        "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi)));
+                    if(!dmlApi||!dmlApi->SessionOptionsAppendExecutionProvider_DML1)
+                        throw std::runtime_error("ONNX Runtime DML1 API is unavailable.");
+                    Ort::ThrowOnError(dmlApi->SessionOptionsAppendExecutionProvider_DML1(
+                        options,dmlDevice_.Get(),dmlQueue_.Get()));
+                    provider_="DirectML DML1 (DXGI adapter "+std::to_string(dmlDeviceId)+
+                        ", compute queue "+queuePriority+")";
+                } catch(const std::exception& e) {
+                    dmlQueue_.Reset();
+                    dmlDevice_.Reset();
+                    d3d12Device_.Reset();
+                    Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
+                    provider_="DirectML legacy fallback (DML1 unavailable: "+
+                        std::string(e.what())+")";
+                }
+            } else {
+                Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
+                provider_="DirectML legacy (DXGI adapter "+std::to_string(dmlDeviceId)+")";
+            }
         } else {
             provider_="CPU (diagnostic)";
         }
