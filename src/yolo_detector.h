@@ -28,6 +28,10 @@ struct YoloRunStats {
     double postprocessMs=0;
     float frameAgeMs=0;
     float topScore=0;
+    float inputMean=0;
+    float inputMax=0;
+    float outputAbsMax=0;
+    std::array<float,6> rawRow0{};
     int detectionCount=0;
 };
 
@@ -42,10 +46,13 @@ class YoloDetector {
     static constexpr size_t Plane=static_cast<size_t>(InputSize)*InputSize;
     float confidenceThreshold_=0.25f;
 
-    std::vector<float> makeInput(const std::vector<uint8_t>& bgra,int width,int height) const {
+    std::vector<float> makeInput(const std::vector<uint8_t>& bgra,int width,int height,
+        float& meanValue,float& maxValue) const {
         if(width<=0||height<=0||bgra.size()<static_cast<size_t>(width)*height*4)
             throw std::runtime_error("Invalid ROI image buffer");
         std::vector<float> input(Plane*3);
+        double sum=0.0;
+        float maximum=0.0f;
         for(int y=0;y<InputSize;++y) {
             const int sy=std::min(height-1,(y*height)/InputSize);
             for(int x=0;x<InputSize;++x) {
@@ -53,11 +60,18 @@ class YoloDetector {
                 const size_t src=(static_cast<size_t>(sy)*width+sx)*4;
                 const size_t dst=static_cast<size_t>(y)*InputSize+x;
                 // WGC staging buffer is BGRA; Ultralytics models expect RGB NCHW.
-                input[dst]=static_cast<float>(bgra[src+2])*(1.0f/255.0f);
-                input[Plane+dst]=static_cast<float>(bgra[src+1])*(1.0f/255.0f);
-                input[Plane*2+dst]=static_cast<float>(bgra[src])*(1.0f/255.0f);
+                const float red=static_cast<float>(bgra[src+2])*(1.0f/255.0f);
+                const float green=static_cast<float>(bgra[src+1])*(1.0f/255.0f);
+                const float blue=static_cast<float>(bgra[src])*(1.0f/255.0f);
+                input[dst]=red;
+                input[Plane+dst]=green;
+                input[Plane*2+dst]=blue;
+                sum+=static_cast<double>(red+green+blue);
+                maximum=std::max({maximum,red,green,blue});
             }
         }
+        meanValue=static_cast<float>(sum/static_cast<double>(Plane*3));
+        maxValue=maximum;
         return input;
     }
 
@@ -120,7 +134,7 @@ public:
         if(!session_||!memory_)throw std::runtime_error("YOLO model is not initialized.");
         using clock=std::chrono::steady_clock;
         auto t0=clock::now();
-        auto input=makeInput(bgra,width,height);
+        auto input=makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
         auto t1=clock::now();
         auto tensor=Ort::Value::CreateTensor<float>(
             *memory_,input.data(),input.size(),inputShape_.data(),inputShape_.size());
@@ -139,12 +153,19 @@ public:
         const int count=static_cast<int>(shape[1]);
         const float* values=outputs[0].GetTensorData<float>();
         float maxAbs=0.0f;
+        float outputAbsMax=0.0f;
+        for(int i=0;i<count*6;++i) {
+            const float v=values[i];
+            if(std::isfinite(v))outputAbsMax=std::max(outputAbsMax,std::abs(v));
+        }
         for(int i=0;i<count;++i) {
             for(int j=0;j<4;++j) {
                 const float v=values[static_cast<size_t>(i)*6+j];
                 if(std::isfinite(v))maxAbs=std::max(maxAbs,std::abs(v));
             }
         }
+        std::copy_n(values,6,stats.rawRow0.begin());
+        stats.outputAbsMax=outputAbsMax;
         const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(InputSize):1.0f;
         float topScore=0.0f;
         detections.reserve(32);
