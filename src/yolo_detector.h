@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "preprocess.h"
 
 extern "C" {
 ORT_API_STATUS(OrtSessionOptionsAppendExecutionProvider_DML, _In_ OrtSessionOptions* options, int device_id);
@@ -45,34 +46,29 @@ class YoloDetector {
     static constexpr int InputSize=416;
     static constexpr size_t Plane=static_cast<size_t>(InputSize)*InputSize;
     float confidenceThreshold_=0.25f;
+    std::vector<float> inputBuffer_;
+    std::vector<int> xMap_,yMap_;
+    int mapWidth_=0,mapHeight_=0;
+    std::string preprocessPath_="not initialized";
 
-    std::vector<float> makeInput(const std::vector<uint8_t>& bgra,int width,int height,
-        float& meanValue,float& maxValue) const {
+    void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
+        float& meanValue,float& maxValue) {
         if(width<=0||height<=0||bgra.size()<static_cast<size_t>(width)*height*4)
             throw std::runtime_error("Invalid ROI image buffer");
-        std::vector<float> input(Plane*3);
-        double sum=0.0;
-        float maximum=0.0f;
-        for(int y=0;y<InputSize;++y) {
-            const int sy=std::min(height-1,(y*height)/InputSize);
-            for(int x=0;x<InputSize;++x) {
-                const int sx=std::min(width-1,(x*width)/InputSize);
-                const size_t src=(static_cast<size_t>(sy)*width+sx)*4;
-                const size_t dst=static_cast<size_t>(y)*InputSize+x;
-                // WGC staging buffer is BGRA; Ultralytics models expect RGB NCHW.
-                const float red=static_cast<float>(bgra[src+2])*(1.0f/255.0f);
-                const float green=static_cast<float>(bgra[src+1])*(1.0f/255.0f);
-                const float blue=static_cast<float>(bgra[src])*(1.0f/255.0f);
-                input[dst]=red;
-                input[Plane+dst]=green;
-                input[Plane*2+dst]=blue;
-                sum+=static_cast<double>(red+green+blue);
-                maximum=std::max({maximum,red,green,blue});
-            }
+        if(width!=mapWidth_||height!=mapHeight_) {
+            xMap_.resize(InputSize);
+            yMap_.resize(InputSize);
+            for(int x=0;x<InputSize;++x)
+                xMap_[x]=std::min(width-1,static_cast<int>(
+                    (static_cast<int64_t>(x)*width)/InputSize));
+            for(int y=0;y<InputSize;++y)
+                yMap_[y]=std::min(height-1,static_cast<int>(
+                    (static_cast<int64_t>(y)*height)/InputSize));
+            mapWidth_=width;
+            mapHeight_=height;
         }
-        meanValue=static_cast<float>(sum/static_cast<double>(Plane*3));
-        maxValue=maximum;
-        return input;
+        preprocessBgraToNchw(bgra.data(),width,height,xMap_.data(),yMap_.data(),
+            inputBuffer_.data(),meanValue,maxValue);
     }
 
 public:
@@ -116,28 +112,33 @@ public:
 
         memory_=std::make_unique<Ort::MemoryInfo>(
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault));
+        inputBuffer_.assign(Plane*3,0.0f);
+        preprocessPath_=preprocessBackendName();
 
-        // One warm-up run absorbs DirectML graph compilation and initial allocation.
-        std::vector<float> warm(Plane*3,0.0f);
+        // Multiple warm-up runs absorb DirectML graph compilation and first-use
+        // allocations before live frames enter the inference worker.
         auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,warm.data(),warm.size(),inputShape_.data(),inputShape_.size());
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
-        auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
-        if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
+        for(int warmup=0;warmup<5;++warmup) {
+            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
+            if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
+        }
     }
 
     const std::string& provider() const { return provider_; }
+    const std::string& preprocessPath() const { return preprocessPath_; }
 
     std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,
         YoloRunStats& stats) {
         if(!session_||!memory_)throw std::runtime_error("YOLO model is not initialized.");
         using clock=std::chrono::steady_clock;
         auto t0=clock::now();
-        auto input=makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
+        makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
         auto t1=clock::now();
         auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,input.data(),input.size(),inputShape_.data(),inputShape_.size());
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         auto outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
