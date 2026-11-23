@@ -17,17 +17,23 @@
 class OpenVinoDetector {
     ov::Core core_;
     ov::CompiledModel compiled_;
-    ov::InferRequest request_;
+    std::vector<ov::InferRequest> requests_;
+    struct WorkerState {
+        std::array<int,416> xMap{};
+        std::array<int,416> yMap{};
+        std::vector<float> outputFloat;
+        int mapWidth=0,mapHeight=0;
+    };
+    std::vector<WorkerState> workers_;
     std::string provider_="OpenVINO uninitialized";
     std::string preprocessPath_=preprocessBackendName();
-    std::vector<int> xMap_, yMap_;
-    std::vector<float> outputFloat_;
-    int mapWidth_=0, mapHeight_=0;
+    int activeRequests_=1;
     float confidenceThreshold_=0.25f;
     static constexpr int InputSize=416;
     static constexpr size_t Plane=416u*416u;
 public:
-    void initialize(const std::filesystem::path& modelPath) {
+    void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1) {
+        activeRequests_=std::clamp(requestedWorkers,1,2);
         if(!std::filesystem::exists(modelPath))
             throw std::runtime_error("Model file not found: "+modelPath.string());
         std::cout << "[OpenVINO] Available devices:";
@@ -60,26 +66,41 @@ public:
         if(model->input().get_element_type()!=ov::element::f32)
             throw std::runtime_error("Model input is not FP32; do not reinterpret it");
 
-        // LATENCY hint prioritizes request completion over parallel throughput.
-        // GPU plugin chooses its own internal precision; there is no accidental
-        // reinterpret cast from FP32 input to FP16/INT8.
-        std::cout<<"[OpenVINO] Compiling model for GPU in LATENCY mode..."<<std::endl;
-        compiled_=core_.compile_model(
-            model,"GPU",ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
-        request_=compiled_.create_infer_request();
-        if(request_.get_input_tensor().get_element_type()!=ov::element::f32)
-            throw std::runtime_error("Compiled model input is not FP32");
-        auto outShape=request_.get_output_tensor().get_shape();
-        if(outShape!=ov::Shape{1,300,6})
-            throw std::runtime_error("Compiled output tensor does not match [1,300,6]");
-        provider_="OpenVINO GPU LATENCY ("+core_.get_property("GPU",ov::device::full_name)+")";
-        xMap_.resize(InputSize);
-        yMap_.resize(InputSize);
-        outputFloat_.resize(300*6);
-        // A bounded warmup absorbs one-time kernel initialization.
-        auto input=request_.get_input_tensor();
-        std::fill_n(input.data<float>(),Plane*3,0.0f);
-        for(int i=0;i<3;++i) request_.infer();
+        // Single request: choose low single-image latency.
+        // Two independent requests: choose throughput mode with two inflight frames.
+        // This is A/B testable because parallel work can compete with game graphics.
+        const auto mode=activeRequests_==2
+            ?ov::hint::PerformanceMode::THROUGHPUT
+            :ov::hint::PerformanceMode::LATENCY;
+        std::cout<<"[OpenVINO] Compiling GPU model with "<<activeRequests_
+            <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
+            <<" hint..."<<std::endl;
+        if(activeRequests_==2) {
+            compiled_=core_.compile_model(model,"GPU",
+                ov::hint::performance_mode(mode),
+                ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+        } else {
+            compiled_=core_.compile_model(model,"GPU",ov::hint::performance_mode(mode));
+        }
+        requests_.reserve(static_cast<size_t>(activeRequests_));
+        workers_.resize(static_cast<size_t>(activeRequests_));
+        for(int i=0;i<activeRequests_;++i) {
+            requests_.push_back(compiled_.create_infer_request());
+            auto& request=requests_.back();
+            if(request.get_input_tensor().get_element_type()!=ov::element::f32)
+                throw std::runtime_error("Compiled model input is not FP32");
+            if(request.get_output_tensor().get_shape()!=ov::Shape{1,300,6})
+                throw std::runtime_error("Compiled output tensor does not match [1,300,6]");
+            workers_[static_cast<size_t>(i)].outputFloat.resize(300*6);
+        }
+        provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
+            " ("+std::to_string(activeRequests_)+" req, "+
+            core_.get_property("GPU",ov::device::full_name)+")";
+        for(int i=0;i<activeRequests_;++i) {
+            auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
+            std::fill_n(input.data<float>(),Plane*3,0.0f);
+            for(int warm=0;warm<3;++warm)requests_[static_cast<size_t>(i)].infer();
+        }
         std::cout<<"[OpenVINO] GPU model compiled; input FP32, internal precision auto."<<std::endl;
     }
 
@@ -87,36 +108,44 @@ public:
     const std::string& preprocessPath() const { return preprocessPath_; }
 
     std::vector<YoloDetection> infer(
-        const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats) {
+        const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {
         using clock=std::chrono::steady_clock;
         if(bgra.size()<static_cast<size_t>(width)*height*4||width<=0||height<=0)
             throw std::runtime_error("Invalid ROI for OpenVINO");
-        if(mapWidth_!=width||mapHeight_!=height) {
+        if(workerId<0||workerId>=activeRequests_)
+            throw std::runtime_error("OpenVINO worker ID out of range");
+        // Each worker owns its own InferRequest, coordinate maps and output
+        // conversion buffer. Concurrent workers never share mutable tensors.
+        auto& worker=workers_[static_cast<size_t>(workerId)];
+        auto& request=requests_[static_cast<size_t>(workerId)];
+        if(worker.mapWidth!=width||worker.mapHeight!=height) {
             for(int i=0;i<InputSize;++i) {
-                xMap_[i]=std::min(width-1,static_cast<int>(static_cast<int64_t>(i)*width/InputSize));
-                yMap_[i]=std::min(height-1,static_cast<int>(static_cast<int64_t>(i)*height/InputSize));
+                worker.xMap[static_cast<size_t>(i)]=std::min(width-1,
+                    static_cast<int>(static_cast<int64_t>(i)*width/InputSize));
+                worker.yMap[static_cast<size_t>(i)]=std::min(height-1,
+                    static_cast<int>(static_cast<int64_t>(i)*height/InputSize));
             }
-            mapWidth_=width;mapHeight_=height;
+            worker.mapWidth=width;worker.mapHeight=height;
         }
         const auto t0=clock::now();
-        auto input=request_.get_input_tensor();
+        auto input=request.get_input_tensor();
         preprocessBgraToNchw(
-            bgra.data(),width,height,xMap_.data(),yMap_.data(),
+            bgra.data(),width,height,worker.xMap.data(),worker.yMap.data(),
             input.data<float>(),stats.inputMean,stats.inputMax);
         const auto t1=clock::now();
 
-        request_.infer();
+        request.infer();
         const auto t2=clock::now();
-        const auto out=request_.get_output_tensor();
+        const auto out=request.get_output_tensor();
         const auto type=out.get_element_type();
         const float* values=nullptr;
         if(type==ov::element::f32) {
             values=out.data<const float>();
         } else if(type==ov::element::f16) {
             const auto* src=out.data<const ov::float16>();
-            for(size_t i=0;i<outputFloat_.size();++i)
-                outputFloat_[i]=static_cast<float>(src[i]);
-            values=outputFloat_.data();
+            for(size_t i=0;i<worker.outputFloat.size();++i)
+                worker.outputFloat[i]=static_cast<float>(src[i]);
+            values=worker.outputFloat.data();
         } else {
             throw std::runtime_error("Unsupported OpenVINO output type");
         }
