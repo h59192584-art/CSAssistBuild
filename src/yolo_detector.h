@@ -139,8 +139,11 @@ public:
         const int count=static_cast<int>(shape[1]);
         const float* values=outputs[0].GetTensorData<float>();
         float maxAbs=0.0f;
-        for(int i=0;i<count*6;++i) {
-            if(std::isfinite(values[i]))maxAbs=std::max(maxAbs,std::abs(values[i]));
+        for(int i=0;i<count;++i) {
+            for(int j=0;j<4;++j) {
+                const float v=values[static_cast<size_t>(i)*6+j];
+                if(std::isfinite(v))maxAbs=std::max(maxAbs,std::abs(v));
+            }
         }
         const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(InputSize):1.0f;
         float topScore=0.0f;
