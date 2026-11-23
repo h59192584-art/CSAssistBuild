@@ -92,6 +92,13 @@ class Engine {
     std::chrono::steady_clock::time_point latestFrameTime{};
     uint64_t latestFrameSeq=0;
     std::thread consumerThread;
+    std::thread readbackThread;
+    std::mutex gpuMtx;
+    std::atomic<int64_t> lastPreviewInvalidateNs{0};
+    std::deque<std::chrono::steady_clock::time_point> readbackSamples;
+    double readbackAgeMs=0;
+    std::atomic<uint64_t> readbackSkipped{0};
+    bool readbackFailed=false;
     static constexpr int ConsumerHz=180;
     std::unique_ptr<YoloDetector> detector;
     std::string providerName="not initialized";
@@ -99,6 +106,8 @@ class Engine {
     double preprocessAvgMs=0,inferenceAvgMs=0,postprocessAvgMs=0;
     double inferenceMaxMs=0,inferenceFrameAgeMs=0;
     float latestTopScore=0;
+    float latestInputMean=0,latestInputMax=0,latestOutputAbsMax=0;
+    std::array<float,6> latestRawRow0{};
     int latestDetectionCount=0;
     bool inferenceFailed=false;
     std::string inferenceError;
@@ -166,39 +175,117 @@ class Engine {
         }
         tw=w;th=h;fmt=f;nextSlot=0;
     }
-    void collectCompletedSlots() {
-        // Poll event queries without waiting. Map only after the GPU has finished
-        // the corresponding ROI copy, so the capture callback never blocks on GPU.
-        for(auto& slot:slots) {
-            if(!slot.pending)continue;
-            BOOL complete=FALSE;
-            HRESULT hr=ctx->GetData(slot.query.get(),&complete,sizeof(complete),D3D11_ASYNC_GETDATA_DONOTFLUSH);
-            if(hr==S_FALSE||!complete)continue;
-            check_hresult(hr);
-            D3D11_MAPPED_SUBRESOURCE map{};
-            check_hresult(ctx->Map(slot.texture.get(),0,D3D11_MAP_READ,0,&map));
-            std::vector<uint8_t> out(static_cast<size_t>(tw)*th*4);
-            for(UINT row=0;row<th;++row)
-                std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
-                    static_cast<const uint8_t*>(map.pData)+static_cast<size_t>(row)*map.RowPitch,
-                    static_cast<size_t>(tw)*4);
-            ctx->Unmap(slot.texture.get(),0);
-            slot.pending=false;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                // Multiple readback slots can complete together. Never let an
-                // older slot overwrite a newer mailbox frame.
-                if(slot.capturedAt>=latestFrameTime) {
-                    pixels.swap(out);pw=static_cast<int>(tw);ph=static_cast<int>(th);
-                    latestFrameTime=slot.capturedAt;
-                    ++latestFrameSeq;
+    void requestPreview() {
+        if(!wnd)return;
+        using clock=std::chrono::steady_clock;
+        const int64_t nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            clock::now().time_since_epoch()).count();
+        constexpr int64_t minIntervalNs=16666667; // cap GDI preview at 60 Hz
+        int64_t previous=lastPreviewInvalidateNs.load(std::memory_order_relaxed);
+        if(nowNs-previous<minIntervalNs)return;
+        if(lastPreviewInvalidateNs.compare_exchange_strong(
+            previous,nowNs,std::memory_order_relaxed))
+            InvalidateRect(wnd,nullptr,FALSE);
+    }
+
+    void readbackLoop() {
+        using clock=std::chrono::steady_clock;
+        while(!stopping.load()) {
+            std::vector<uint8_t> out;
+            clock::time_point capturedAt{};
+            bool gotFrame=false;
+            try {
+                {
+                    // The D3D11 immediate context is shared by WGC submission and
+                    // this polling thread. Keep all context/slot access serialized.
+                    std::lock_guard<std::mutex> gpuLock(gpuMtx);
+                    std::array<bool,SlotCount> ready{};
+                    size_t newest=SlotCount;
+                    for(size_t i=0;i<SlotCount;++i) {
+                        if(!slots[i].pending)continue;
+                        BOOL complete=FALSE;
+                        const HRESULT hr=ctx->GetData(
+                            slots[i].query.get(),&complete,sizeof(complete),
+                            D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                        if(hr==S_OK && complete) {
+                            ready[i]=true;
+                            if(newest==SlotCount ||
+                               slots[i].capturedAt>slots[newest].capturedAt)
+                                newest=i;
+                        } else if(FAILED(hr)) {
+                            check_hresult(hr);
+                        }
+                    }
+                    if(newest!=SlotCount) {
+                        // Intermediate completed frames are stale by definition;
+                        // keep only the newest completed ROI.
+                        for(size_t i=0;i<SlotCount;++i)
+                            if(ready[i] && i!=newest)slots[i].pending=false;
+
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        const HRESULT mapHr=ctx->Map(
+                            slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
+                        if(FAILED(mapHr)) {
+                            slots[newest].pending=false;
+                            check_hresult(mapHr);
+                        }
+                        out.resize(static_cast<size_t>(tw)*th*4);
+                        for(UINT row=0;row<th;++row)
+                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
+                                static_cast<const uint8_t*>(map.pData)+
+                                    static_cast<size_t>(row)*map.RowPitch,
+                                static_cast<size_t>(tw)*4);
+                        ctx->Unmap(slots[newest].texture.get(),0);
+                        capturedAt=slots[newest].capturedAt;
+                        slots[newest].pending=false;
+                        gotFrame=true;
+                    }
                 }
+
+                if(gotFrame) {
+                    const auto completedAt=clock::now();
+                    const double age=std::chrono::duration<double,std::milli>(
+                        completedAt-capturedAt).count();
+                    bool published=false;
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        if(capturedAt>=latestFrameTime) {
+                            pixels.swap(out);
+                            pw=static_cast<int>(tw);
+                            ph=static_cast<int>(th);
+                            latestFrameTime=capturedAt;
+                            ++latestFrameSeq;
+                            readbackSamples.push_back(completedAt);
+                            while(!readbackSamples.empty() &&
+                                completedAt-readbackSamples.front()>std::chrono::seconds(2))
+                                readbackSamples.pop_front();
+                            readbackAgeMs=age;
+                            published=true;
+                        }
+                    }
+                    if(published)requestPreview();
+                }
+            } catch(winrt::hresult_error const& e) {
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    readbackFailed=true;
+                }
+                std::wcerr<<L"[READBACK] D3D11 error: "<<e.message().c_str()<<L"\n";
+                stopping=true;
+                break;
+            } catch(std::exception const& e) {
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    readbackFailed=true;
+                }
+                std::cerr<<"[READBACK] error: "<<e.what()<<std::endl;
+                stopping=true;
+                break;
             }
-            // Preview is deliberately throttled. Capture and GPU copy continue
-            // independently of GDI painting.
-            if(wnd && (++callbackFrames % 3)==0)InvalidateRect(wnd,nullptr,FALSE);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+
     void consumerLoop() {
         // Run inference only when a newer completed ROI is available.
         // The mailbox holds one latest image; intermediate frames are dropped.
@@ -253,6 +340,10 @@ class Engine {
                     inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
                     inferenceFrameAgeMs=stats.frameAgeMs;
                     latestTopScore=stats.topScore;
+                    latestInputMean=stats.inputMean;
+                    latestInputMax=stats.inputMax;
+                    latestOutputAbsMax=stats.outputAbsMax;
+                    latestRawRow0=stats.rawRow0;
                     latestDetectionCount=stats.detectionCount;
                 } catch(const std::exception& e) {
                     std::lock_guard<std::mutex> lock(mtx);
@@ -260,7 +351,7 @@ class Engine {
                     inferenceError=e.what();
                     std::cerr<<"[YOLO] inference stopped: "<<inferenceError<<std::endl;
                 }
-                if(wnd)InvalidateRect(wnd,nullptr,FALSE);
+                requestPreview();
             }
 
             const auto after=clock::now();
@@ -320,9 +411,6 @@ class Engine {
                 return;
             }
 
-            // Drain completed asynchronous ROI readbacks from earlier frames.
-            collectCompletedSlots();
-
             auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::com_ptr<ID3D11Texture2D> src;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
@@ -334,25 +422,35 @@ class Engine {
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
-            ensureSlots(w,h,d.Format);
-
-            // Find a free staging slot. If all are busy, skip this frame rather
-            // than stall the capture callback.
+            // Submit the ROI GPU copy quickly. A separate worker polls and maps
+            // completed staging slots, so WGC's callback never performs CPU readback.
             size_t chosen=SlotCount;
-            for(size_t n=0;n<SlotCount;++n) {
-                size_t idx=(nextSlot+n)%SlotCount;
-                if(!slots[idx].pending){chosen=idx;break;}
-            }
-            if(chosen==SlotCount)return;
-
-            D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,
-                static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
             auto start=std::chrono::steady_clock::now();
-            ctx->CopySubresourceRegion(slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
-            ctx->End(slots[chosen].query.get());
-            slots[chosen].pending=true;
-            slots[chosen].capturedAt=callbackNow;
-            nextSlot=(chosen+1)%SlotCount;
+            {
+                std::lock_guard<std::mutex> gpuLock(gpuMtx);
+                ensureSlots(w,h,d.Format);
+                for(size_t n=0;n<SlotCount;++n) {
+                    const size_t idx=(nextSlot+n)%SlotCount;
+                    if(!slots[idx].pending){chosen=idx;break;}
+                }
+                if(chosen!=SlotCount) {
+                    D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,
+                        static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
+                    ctx->CopySubresourceRegion(
+                        slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
+                    ctx->End(slots[chosen].query.get());
+                    slots[chosen].pending=true;
+                    slots[chosen].capturedAt=callbackNow;
+                    nextSlot=(chosen+1)%SlotCount;
+                    // DONOTFLUSH polling below must have submitted GPU commands.
+                    // Flush is asynchronous; it does not wait for the GPU to finish.
+                    ctx->Flush();
+                }
+            }
+            if(chosen==SlotCount) {
+                ++readbackSkipped;
+                return;
+            }
             auto end=std::chrono::steady_clock::now();
             double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
             {
@@ -413,11 +511,13 @@ public:
         token=pool.FrameArrived({this,&Engine::frame});
         subscribed=true;
         session.StartCapture();
+        readbackThread=std::thread([this]{readbackLoop();});
         consumerThread=std::thread([this]{consumerLoop();});
     }
     void stop() {
         if(stopping.exchange(true))return;
         if(consumerThread.joinable())consumerThread.join();
+        if(readbackThread.joinable())readbackThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
             if(session)session.Close();
@@ -429,18 +529,28 @@ public:
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
         int w,h,r;
-        double m,prep,infer,post,age,cbmax,compAvg=0,compP95=0,compMax=0;
-        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0;
+        double m,prep,infer,post,inferAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
+        double inputMean,inputMax,outputAbsMax;
+        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
+        uint64_t skipped=readbackSkipped.load();
         float topScore=0;
+        std::array<float,6> rawRow0{};
         const auto now=std::chrono::steady_clock::now();
         const auto cutoff=now-std::chrono::seconds(1);
         {
             std::lock_guard<std::mutex> l(mtx);
             w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
-            age=inferenceFrameAgeMs;cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
+            inferAge=inferenceFrameAgeMs;
+            mailboxAge=latestFrameTime.time_since_epoch().count()
+                ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
+            readbackAge=readbackAgeMs;
+            inputMean=latestInputMean;inputMax=latestInputMax;outputAbsMax=latestOutputAbsMax;
+            rawRow0=latestRawRow0;
+            cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
             for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
             for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
+            for(const auto& t:readbackSamples)if(t>=cutoff)++readbackCount;
             for(const auto& t:consumerSamples)if(t.when>=cutoff) {
                 ++consumerCount;
                 if(t.fresh)++freshCount;else ++reuseCount;
@@ -478,10 +588,9 @@ public:
         const bool diag=diagnosticOnly.load();
         std::wstringstream s;
         s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
-         <<L" | New "<<frameCount<<L"/s | Infer "<<inferCount<<L"/s"
-         <<L" | Tick "<<consumerCount<<L"/s | Fresh/Reuse "<<freshCount<<L"/"<<reuseCount
-         <<L" | Age "<<std::fixed<<std::setprecision(1)<<age<<L"ms"
-         <<L" | Infer ms P/I/Post "<<prep<<L"/"<<infer<<L"/"<<post
+         <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
+         <<L" | Infer "<<inferCount<<L"/s | Tick "<<consumerCount<<L"/s"
+         <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
          <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
          <<(inferenceFailed?L" | ERROR":L"");
         SetWindowTextW(wnd,s.str().c_str());
@@ -490,45 +599,67 @@ public:
         if(lastConsoleReport.time_since_epoch().count()==0 ||
             now-lastConsoleReport>=std::chrono::seconds(1)) {
             lastConsoleReport=now;
-            std::cout<<"[PERF] NewFrame/s="<<frameCount
+            std::cout<<"[PERF] WGCFrame/s="<<frameCount
+                <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | ConsumerTick/s="<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
-                <<" | FrameAge="<<std::fixed<<std::setprecision(2)<<age<<"ms"
+                <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
+                <<" | MailboxAgeNow="<<mailboxAge<<"ms"
+                <<" | ReadbackAge="<<readbackAge<<"ms"
                 <<" | Preprocess="<<prep<<"ms"
                 <<" | Inference="<<infer<<"ms"
                 <<" | Postprocess="<<post<<"ms"
+                <<" | InputMean="<<inputMean
+                <<" | InputMax="<<inputMax
+                <<" | OutputAbsMax="<<outputAbsMax
                 <<" | Detections="<<detCount
-                <<" | TopScore="<<topScore
+                <<" | TopScore="<<std::setprecision(5)<<topScore
+                <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
+                    <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
                 <<" | Provider="<<providerName
-                <<" | CompGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
-                <<" | Gaps>12ms="<<compOver12
-                <<" | CallbackMax="<<cbmax<<"ms"
+                // Compositor/event gaps can grow when the source display is static;
+                // they are not equivalent to the GPU inference duration.
+                <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
+                <<" | WGCEventGapMax="<<cbmax<<"ms"
+                <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame");
             if(inferenceFailed)std::cout<<" | ERROR="<<inferenceError;
+            if(readbackFailed)std::cout<<" | READBACK_ERROR";
             std::cout<<std::endl;
         }
     }
     void paint(HDC dc,RECT const& rc) {
         FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        std::lock_guard<std::mutex> l(mtx);
-        if(pixels.empty()) {
+        std::vector<uint8_t> framePixels;
+        std::vector<YoloDetection> frameDetections;
+        int imageW=0,imageH=0;
+        {
+            // Copy a coherent preview snapshot quickly; never hold the capture
+            // mailbox lock during StretchDIBits, Rectangle or text rendering.
+            std::lock_guard<std::mutex> l(mtx);
+            framePixels=pixels;
+            frameDetections=detections;
+            imageW=pw;imageH=ph;
+        }
+        if(framePixels.empty()||imageW<=0||imageH<=0) {
             SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
             RECT r=rc;DrawTextW(dc,L"Waiting for capture frame...",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
             return;
         }
         BITMAPINFO bi{};
         bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth=pw;bi.bmiHeader.biHeight=-ph;
+        bi.bmiHeader.biWidth=imageW;bi.bmiHeader.biHeight=-imageH;
         bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
         const int viewW=rc.right-rc.left,viewH=rc.bottom-rc.top;
         SetStretchBltMode(dc,COLORONCOLOR);
-        StretchDIBits(dc,0,0,viewW,viewH,0,0,pw,ph,pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
+        StretchDIBits(dc,0,0,viewW,viewH,0,0,imageW,imageH,
+            framePixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
         HPEN pen=CreatePen(PS_SOLID,2,RGB(0,255,80));
         HGDIOBJ oldPen=SelectObject(dc,pen);
         HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
         SetBkMode(dc,TRANSPARENT);
-        for(const auto& det:detections) {
+        for(const auto& det:frameDetections) {
             int x1=static_cast<int>(det.x1*viewW/416.0f);
             int y1=static_cast<int>(det.y1*viewH/416.0f);
             int x2=static_cast<int>(det.x2*viewW/416.0f);
