@@ -43,7 +43,14 @@ std::vector<Monitor> monitors() {
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
-    winrt::com_ptr<ID3D11Texture2D> stage;
+    struct ReadbackSlot {
+        winrt::com_ptr<ID3D11Texture2D> texture;
+        winrt::com_ptr<ID3D11Query> query;
+        bool pending = false;
+    };
+    static constexpr size_t SlotCount = 3;
+    ReadbackSlot slots[SlotCount];
+    size_t nextSlot = 0;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice rtdev{nullptr};
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -55,6 +62,8 @@ class Engine {
     int offx=0,offy=0;
     UINT tw=0,th=0;
     DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN;
+    uint64_t callbackFrames=0;
+    int refreshHz=0;
     std::mutex mtx;
     std::vector<uint8_t> pixels;
     int pw=0,ph=0,fw=0,fh=0;
@@ -101,15 +110,52 @@ class Engine {
         check_hresult(actual->GetDesc(&d));
         std::wcout<<L"Graphics adapter: "<<d.Description<<L"\n";
     }
-    void ensure(UINT w,UINT h,DXGI_FORMAT f) {
-        if(stage&&tw==w&&th==h&&fmt==f)return;
-        stage=nullptr;
-        D3D11_TEXTURE2D_DESC d{};
-        d.Width=w;d.Height=h;d.MipLevels=1;d.ArraySize=1;
-        d.Format=f;d.SampleDesc.Count=1;
-        d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        check_hresult(dev->CreateTexture2D(&d,nullptr,stage.put()));
-        tw=w;th=h;fmt=f;
+    void ensureSlots(UINT w,UINT h,DXGI_FORMAT f) {
+        if(tw==w&&th==h&&fmt==f&&slots[0].texture&&slots[0].query)return;
+        // Recreate the small ROI staging ring only when ROI dimensions/format change.
+        for(auto& slot:slots) {
+            slot.texture=nullptr;
+            slot.query=nullptr;
+            slot.pending=false;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;
+        td.Format=f;td.SampleDesc.Count=1;
+        td.Usage=D3D11_USAGE_STAGING;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        D3D11_QUERY_DESC qd{};
+        qd.Query=D3D11_QUERY_EVENT;
+        for(auto& slot:slots) {
+            check_hresult(dev->CreateTexture2D(&td,nullptr,slot.texture.put()));
+            check_hresult(dev->CreateQuery(&qd,slot.query.put()));
+        }
+        tw=w;th=h;fmt=f;nextSlot=0;
+    }
+    void collectCompletedSlots() {
+        // Poll event queries without waiting. Map only after the GPU has finished
+        // the corresponding ROI copy, so the capture callback never blocks on GPU.
+        for(auto& slot:slots) {
+            if(!slot.pending)continue;
+            BOOL complete=FALSE;
+            HRESULT hr=ctx->GetData(slot.query.get(),&complete,sizeof(complete),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if(hr==S_FALSE||!complete)continue;
+            check_hresult(hr);
+            D3D11_MAPPED_SUBRESOURCE map{};
+            check_hresult(ctx->Map(slot.texture.get(),0,D3D11_MAP_READ,0,&map));
+            std::vector<uint8_t> out(static_cast<size_t>(tw)*th*4);
+            for(UINT row=0;row<th;++row)
+                std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
+                    static_cast<const uint8_t*>(map.pData)+static_cast<size_t>(row)*map.RowPitch,
+                    static_cast<size_t>(tw)*4);
+            ctx->Unmap(slot.texture.get(),0);
+            slot.pending=false;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                pixels.swap(out);pw=static_cast<int>(tw);ph=static_cast<int>(th);
+            }
+            // Preview is deliberately throttled. Capture and GPU copy continue
+            // independently of GDI painting.
+            if(wnd && (++callbackFrames % 3)==0)InvalidateRect(wnd,nullptr,FALSE);
+        }
     }
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
@@ -117,45 +163,65 @@ class Engine {
         try {
             auto f=sender.TryGetNextFrame();
             if(!f)return;
+            const auto callbackNow=std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                if(last.time_since_epoch().count()) {
+                    double dt=std::chrono::duration<double>(callbackNow-last).count();
+                    if(dt>0) {
+                        double current=1.0/dt;
+                        fps=fps==0?current:0.15*current+0.85*fps;
+                    }
+                }
+                last=callbackNow;
+            }
+
+            // Drain completed asynchronous ROI readbacks from earlier frames.
+            collectCompletedSlots();
+
             auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::com_ptr<ID3D11Texture2D> src;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
             D3D11_TEXTURE2D_DESC d{};
             src->GetDesc(&d);
             if(!d.Width||!d.Height||d.SampleDesc.Count!=1)return;
+
             UINT w=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Width)));
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
-            ensure(w,h,d.Format);
+            ensureSlots(w,h,d.Format);
+
+            // Find a free staging slot. If all are busy, skip this frame rather
+            // than stall the capture callback.
+            size_t chosen=SlotCount;
+            for(size_t n=0;n<SlotCount;++n) {
+                size_t idx=(nextSlot+n)%SlotCount;
+                if(!slots[idx].pending){chosen=idx;break;}
+            }
+            if(chosen==SlotCount)return;
+
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,
                 static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
-            auto a=std::chrono::steady_clock::now();
-            ctx->CopySubresourceRegion(stage.get(),0,0,0,0,src.get(),0,&box);
-            D3D11_MAPPED_SUBRESOURCE map{};
-            check_hresult(ctx->Map(stage.get(),0,D3D11_MAP_READ,0,&map));
-            std::vector<uint8_t> out(static_cast<size_t>(w)*h*4);
-            for(UINT row=0;row<h;++row)
-                std::memcpy(out.data()+static_cast<size_t>(row)*w*4,
-                    static_cast<const uint8_t*>(map.pData)+static_cast<size_t>(row)*map.RowPitch,w*4);
-            ctx->Unmap(stage.get(),0);
-            auto b=std::chrono::steady_clock::now();
-            double elapsed=std::chrono::duration<double,std::milli>(b-a).count();
-            std::lock_guard<std::mutex> lock(mtx);
-            pixels.swap(out);pw=w;ph=h;fw=d.Width;fh=d.Height;
-            ms=ms==0?elapsed:(0.1*elapsed+0.9*ms);
-            if(last.time_since_epoch().count()) {
-                double dt=std::chrono::duration<double>(b-last).count();
-                if(dt>0) {double current=1.0/dt;fps=fps==0?current:0.1*current+0.9*fps;}
+            auto start=std::chrono::steady_clock::now();
+            ctx->CopySubresourceRegion(slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
+            ctx->End(slots[chosen].query.get());
+            slots[chosen].pending=true;
+            nextSlot=(chosen+1)%SlotCount;
+            auto end=std::chrono::steady_clock::now();
+            double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
+                ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
             }
-            last=b;
-            if(wnd)InvalidateRect(wnd,nullptr,FALSE);
         } catch(winrt::hresult_error const& e) {
             std::wcerr<<L"WGC frame error: "<<e.message().c_str()<<L"\n";
         } catch(...) {
             std::wcerr<<L"WGC frame error\n";
         }
     }
+
 public:
     Engine(int s,int ox,int oy):size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
@@ -166,7 +232,10 @@ public:
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
         auto sz=item.Size();
-        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,sz);
+        DEVMODEW dm{}; dm.dmSize=sizeof(dm);
+        if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
+            refreshHz=static_cast<int>(dm.dmDisplayFrequency);
+        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,3,sz);
         session=pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
         token=pool.FrameArrived({this,&Engine::frame});
@@ -188,8 +257,9 @@ public:
         {std::lock_guard<std::mutex> l(mtx);w=fw;h=fh;r=pw;f=fps;m=ms;}
         std::wstringstream s;
         s<<L"WGC Monitor ROI | "<<w<<L"x"<<h<<L" | ROI "<<r
-         <<L" | FPS "<<std::fixed<<std::setprecision(1)<<f
-         <<L" | copy+readback "<<std::setprecision(2)<<m<<L" ms";
+         <<L" | Display "<<refreshHz<<L"Hz"
+         <<L" | WGC FPS "<<std::fixed<<std::setprecision(1)<<f
+         <<L" | GPU copy submit "<<std::setprecision(3)<<m<<L" ms";
         SetWindowTextW(wnd,s.str().c_str());
     }
     void paint(HDC dc,RECT const& rc) {
