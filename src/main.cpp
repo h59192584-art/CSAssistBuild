@@ -24,6 +24,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -49,6 +50,7 @@ class Engine {
         winrt::com_ptr<ID3D11Texture2D> texture;
         winrt::com_ptr<ID3D11Query> query;
         bool pending = false;
+        std::chrono::steady_clock::time_point capturedAt{};
     };
     static constexpr size_t SlotCount = 3;
     ReadbackSlot slots[SlotCount];
@@ -77,6 +79,16 @@ class Engine {
     };
     std::deque<TimingSample> timingSamples;
     std::deque<std::chrono::steady_clock::time_point> callbackSamples;
+    std::deque<std::chrono::steady_clock::time_point> newFrameSamples;
+    struct ConsumerSample {
+        std::chrono::steady_clock::time_point when;
+        bool fresh;
+    };
+    std::deque<ConsumerSample> consumerSamples;
+    std::chrono::steady_clock::time_point latestFrameTime{};
+    uint64_t latestFrameSeq=0;
+    std::thread consumerThread;
+    static constexpr int ConsumerHz=120;
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
@@ -161,10 +173,41 @@ class Engine {
             {
                 std::lock_guard<std::mutex> lock(mtx);
                 pixels.swap(out);pw=static_cast<int>(tw);ph=static_cast<int>(th);
+                if(slot.capturedAt>=latestFrameTime) {
+                    latestFrameTime=slot.capturedAt;
+                    ++latestFrameSeq;
+                }
             }
             // Preview is deliberately throttled. Capture and GPU copy continue
             // independently of GDI painting.
             if(wnd && (++callbackFrames % 3)==0)InvalidateRect(wnd,nullptr,FALSE);
+        }
+    }
+    void consumerLoop() {
+        // This is a scheduler/mailbox test, not YOLO inference.
+        // It samples the newest completed ROI at a fixed cadence and never
+        // queues old frames. If no new frame arrived, it reuses the latest
+        // image and records that reuse explicitly.
+        const auto period=std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0/static_cast<double>(ConsumerHz)));
+        auto next=std::chrono::steady_clock::now();
+        uint64_t seenSeq=0;
+        while(!stopping.load()) {
+            next+=period;
+            const auto now=std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                const bool fresh=(latestFrameSeq>seenSeq);
+                if(fresh)seenSeq=latestFrameSeq;
+                consumerSamples.push_back({now,fresh});
+                while(!consumerSamples.empty() &&
+                    now-consumerSamples.front().when>std::chrono::seconds(2))
+                    consumerSamples.pop_front();
+            }
+            std::this_thread::sleep_until(next);
+            const auto after=std::chrono::steady_clock::now();
+            // Avoid burst catch-up after a delayed OS scheduling interval.
+            if(after-next>period*3)next=after;
         }
     }
     void frame(Direct3D11CaptureFramePool const& sender,
@@ -184,6 +227,10 @@ class Engine {
             const int64_t compositorTicks=f.SystemRelativeTime().count();
             {
                 std::lock_guard<std::mutex> lock(mtx);
+                newFrameSamples.push_back(callbackNow);
+                while(!newFrameSamples.empty() &&
+                    callbackNow-newFrameSamples.front()>std::chrono::seconds(2))
+                    newFrameSamples.pop_front();
                 timingSamples.push_back({callbackNow,compositorTicks});
                 while(!timingSamples.empty() &&
                     callbackNow-timingSamples.front().callback>std::chrono::seconds(2))
@@ -238,6 +285,7 @@ class Engine {
             ctx->CopySubresourceRegion(slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
             ctx->End(slots[chosen].query.get());
             slots[chosen].pending=true;
+            slots[chosen].capturedAt=callbackNow;
             nextSlot=(chosen+1)%SlotCount;
             auto end=std::chrono::steady_clock::now();
             double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
@@ -293,9 +341,11 @@ public:
         token=pool.FrameArrived({this,&Engine::frame});
         subscribed=true;
         session.StartCapture();
+        consumerThread=std::thread([this]{consumerLoop();});
     }
     void stop() {
         if(stopping.exchange(true))return;
+        if(consumerThread.joinable())consumerThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
             if(session)session.Close();
@@ -307,20 +357,26 @@ public:
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
         int w,h,r;double m,work;
-        size_t frameCount=0,callbackCount=0;
-        double compAvg=0,compP95=0,compMax=0,callbackMax=0;
+        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0;
+        double compAvg=0,compP95=0,compMax=0,callbackMax=0,frameAge=-1;
         int compOver12=0;
         const auto now=std::chrono::steady_clock::now();
         const auto cutoff=now-std::chrono::seconds(1);
         {
             std::lock_guard<std::mutex> l(mtx);
             w=fw;h=fh;r=pw;m=ms;work=callbackWorkMs;
-            for(const auto& t:callbackSamples)
-                if(t>=cutoff)++callbackCount;
+            for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
+            for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
+            for(const auto& t:consumerSamples)if(t.when>=cutoff) {
+                ++consumerCount;
+                if(t.fresh)++freshCount;else ++reuseCount;
+            }
+            if(latestFrameTime.time_since_epoch().count())
+                frameAge=std::chrono::duration<double,std::milli>(now-latestFrameTime).count();
+
             std::vector<double> compGaps;
             for(size_t i=0;i<timingSamples.size();++i) {
                 const auto& sample=timingSamples[i];
-                if(sample.callback>=cutoff)++frameCount;
                 if(i>0 && sample.callback>=cutoff) {
                     const int64_t delta=sample.compositorTicks-timingSamples[i-1].compositorTicks;
                     if(delta>0) {
@@ -349,16 +405,18 @@ public:
         }
         const bool diag=diagnosticOnly.load();
         std::wstringstream s;
-        s<<L"WGC | "<<w<<L"x"<<h<<L" | ROI "<<r
-         <<L" | "<<refreshHz<<L"Hz"
-         <<L" | Frames/s "<<frameCount
+        s<<L"WGC ROI | "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
+         <<L" | NewFrame/s "<<frameCount
          <<L" | Callbacks/s "<<callbackCount
-         <<L" | Comp gap avg/P95/max "<<std::fixed<<std::setprecision(1)
-         <<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
+         <<L" | Consumer Tick/s "<<consumerCount
+         <<L" | Fresh/Reuse "<<freshCount<<L"/"<<reuseCount
+         <<L" | Frame Age "<<std::fixed<<std::setprecision(1)
+         <<(frameAge<0?L"--":std::to_wstring(frameAge))<<L"ms"
+         <<L" | Comp avg/P95/max "<<compAvg<<L"/"<<compP95<<L"/"<<compMax<<L"ms"
          <<L" | >12ms "<<compOver12
          <<L" | CB max "<<callbackMax<<L"ms"
          <<(minIntervalSet?L" | Min 4ms":L" | Min default")
-         <<(diag?L" | DIAG":L" | Copy ")
+         <<(diag?L" | DIAG":L" | Latest ROI mailbox")
          <<(diag?L"":std::to_wstring(m)+L"ms");
         SetWindowTextW(wnd,s.str().c_str());
     }
@@ -379,7 +437,7 @@ public:
             0,0,pw,ph,pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
         SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,0));
         RECT label{8,8,rc.right-8,40};
-        DrawTextW(dc,L"1=256  2=320  3=416  +/- size  D=diagnostic toggle  S=save  ESC=exit",-1,&label,DT_SINGLELINE);
+        DrawTextW(dc,L"Latest-frame mailbox + 120Hz consumer scheduler (no YOLO yet) | 1/2/3 ROI | D diag | S save | ESC exit",-1,&label,DT_SINGLELINE);
     }
     bool save() {
         std::lock_guard<std::mutex> l(mtx);
