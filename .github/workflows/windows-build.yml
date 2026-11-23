@@ -30,8 +30,28 @@ jobs:
           Write-Host "ORT library: $($lib.FullName)"
           Write-Host "ORT runtime: $($dll.DirectoryName)"
           Get-ChildItem $dll.DirectoryName -Filter "*.dll" | ForEach-Object { Write-Host $_.Name }
+      - name: Download DirectML redistributable NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "DirectML.h" -Recurse | Select-Object -First 1
+          $lib = Get-ChildItem -Path $pkgRoot -Filter "DirectML.lib" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          $dll = Get-ChildItem -Path $pkgRoot -Filter "DirectML.dll" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $inc) { throw "DirectML.h not found in NuGet package" }
+          if (-not $lib) { throw "x64 DirectML.lib not found in NuGet package" }
+          if (-not $dll) { throw "x64 DirectML.dll not found in NuGet package" }
+          "DML_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_RUNTIME_DLL=$($dll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "DirectML include: $($inc.DirectoryName)"
+          Write-Host "DirectML library: $($lib.FullName)"
+          Write-Host "DirectML runtime: $($dll.FullName)"
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR"
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL"
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Stage application package
@@ -41,15 +61,28 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build\Release\*" $stage -Recurse -Force
           @"
-          WGC Monitor ROI V1.10
+          WGC Monitor ROI V1.11
           Windows 11 x64. Extract all files into one folder.
           Copy your existing cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
-          Run WGCMonitorROI.exe. The program selects AVX2 preprocessing automatically when supported;
-          older CPUs use the scalar fallback. The model file is not included in this build artifact.
+          Default launch uses an experimental HIGH-priority D3D12 compute queue through ONNX Runtime DML1.
+          Run_NormalQueue.bat launches the legacy DirectML provider for A/B comparison.
+          The app falls back to the legacy DirectML provider if DML1 setup fails.
+          AVX2 preprocessing is selected automatically when supported; older CPUs use scalar fallback.
+          The model file is not included in this build artifact.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --dml-queue normal
+          "@ | Set-Content -Path (Join-Path $stage "Run_NormalQueue.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --dml-queue high
+          "@ | Set-Content -Path (Join-Path $stage "Run_HighPriorityQueue.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.10-AVX2-Preprocess
+          name: WGCMonitorROI-V1.11-DML1-HighPriorityQueue
           path: package/*
           if-no-files-found: error
