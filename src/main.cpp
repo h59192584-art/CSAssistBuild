@@ -67,7 +67,8 @@ class Engine {
     std::mutex mtx;
     std::vector<uint8_t> pixels;
     int pw=0,ph=0,fw=0,fh=0;
-    double fps=0,ms=0;
+    double fps=0,ms=0,callbackWorkMs=0;
+    std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
     void setupDevice(HMONITOR target) {
@@ -176,6 +177,15 @@ class Engine {
                 last=callbackNow;
             }
 
+            const auto callbackWorkStart=std::chrono::steady_clock::now();
+            if(diagnosticOnly.load()) {
+                const double work=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-callbackWorkStart).count();
+                std::lock_guard<std::mutex> lock(mtx);
+                callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
+                return;
+            }
+
             // Drain completed asynchronous ROI readbacks from earlier frames.
             collectCompletedSlots();
 
@@ -214,6 +224,9 @@ class Engine {
                 std::lock_guard<std::mutex> lock(mtx);
                 fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
                 ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
+                const double work=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-callbackWorkStart).count();
+                callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
             }
         } catch(winrt::hresult_error const& e) {
             std::wcerr<<L"WGC frame error: "<<e.message().c_str()<<L"\n";
@@ -252,14 +265,18 @@ public:
     }
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
+    void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void title() {
-        int w,h,r;double f,m;
-        {std::lock_guard<std::mutex> l(mtx);w=fw;h=fh;r=pw;f=fps;m=ms;}
+        int w,h,r;double f,m,work;bool diag;
+        {std::lock_guard<std::mutex> l(mtx);w=fw;h=fh;r=pw;f=fps;m=ms;work=callbackWorkMs;}
+        diag=diagnosticOnly.load();
         std::wstringstream s;
         s<<L"WGC Monitor ROI | "<<w<<L"x"<<h<<L" | ROI "<<r
          <<L" | Display "<<refreshHz<<L"Hz"
          <<L" | WGC FPS "<<std::fixed<<std::setprecision(1)<<f
-         <<L" | GPU copy submit "<<std::setprecision(3)<<m<<L" ms";
+         <<L" | Callback "<<std::setprecision(2)<<work<<L" ms"
+         <<(diag?L" | DIAGNOSTIC (D to resume)":L" | GPU copy submit ")
+         <<(diag?L"":std::to_wstring(m)+L" ms");
         SetWindowTextW(wnd,s.str().c_str());
     }
     void paint(HDC dc,RECT const& rc) {
@@ -279,7 +296,7 @@ public:
             0,0,pw,ph,pixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
         SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,0));
         RECT label{8,8,rc.right-8,40};
-        DrawTextW(dc,L"1=256  2=320  3=416  +/- size  S=save  ESC=exit",-1,&label,DT_SINGLELINE);
+        DrawTextW(dc,L"1=256  2=320  3=416  +/- size  D=diagnostic toggle  S=save  ESC=exit",-1,&label,DT_SINGLELINE);
     }
     bool save() {
         std::lock_guard<std::mutex> l(mtx);
@@ -319,6 +336,7 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
             else if(p==VK_OEM_PLUS||p==VK_ADD)engine->resize(engine->roi()+32);
             else if(p==VK_OEM_MINUS||p==VK_SUBTRACT)engine->resize(engine->roi()-32);
             else if(p=='S')MessageBoxW(w,engine->save()?L"Saved ROI BMP in captures folder.":L"No frame to save.",L"Capture",MB_OK);
+            else if(p=='D')engine->toggleDiagnostic();
             else if(p==VK_ESCAPE)DestroyWindow(w);
         }
         return 0;
