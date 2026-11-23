@@ -2,7 +2,6 @@
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
 #include <openvino/runtime/properties.hpp>
-#include <openvino/runtime/intel_gpu/properties.hpp>
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
