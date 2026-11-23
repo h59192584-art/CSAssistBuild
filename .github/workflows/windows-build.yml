@@ -34,9 +34,22 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: Stage application package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "package"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build\Release\*" $stage -Recurse -Force
+          @"
+          WGC Monitor ROI V1.10
+          Windows 11 x64. Extract all files into one folder.
+          Copy your existing cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
+          Run WGCMonitorROI.exe. The program selects AVX2 preprocessing automatically when supported;
+          older CPUs use the scalar fallback. The model file is not included in this build artifact.
+          "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-YOLO26s-DirectML-V1.9
-          path: build/Release/*
+          name: WGCMonitorROI-V1.10-AVX2-Preprocess
+          path: package/*
           if-no-files-found: error
