@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "yolo_detector.h"
+#include "openvino_detector.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -118,6 +119,8 @@ class Engine {
     bool readbackFailed=false;
     static constexpr int ConsumerHz=180;
     std::unique_ptr<YoloDetector> detector;
+    std::unique_ptr<OpenVinoDetector> ovDetector;
+    std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
     std::string preprocessPathName="not initialized";
     std::deque<std::chrono::steady_clock::time_point> inferenceSamples;
@@ -397,7 +400,9 @@ class Engine {
                 const auto inferStart=clock::now();
                 stats.frameAgeMs=static_cast<float>(
                     std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
-                auto results=detector->infer(framePixels,frameW,frameH,stats);
+                auto results=ovDetector
+                    ? ovDetector->infer(framePixels,frameW,frameH,stats)
+                    : detector->infer(framePixels,frameW,frameH,stats);
                 const auto done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
@@ -405,6 +410,7 @@ class Engine {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     detections=std::move(results);
+                    lastDetectionFrameTime=capturedAt;
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
                         {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs});
@@ -547,18 +553,35 @@ public:
     Engine(int s,int ox,int oy):size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,
-        bool forceCpu,bool highPriorityDmlQueue) {
-        if(!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture unavailable");
+        bool forceCpu,bool highPriorityDmlQueue,bool preferOpenVino) {
+        if(!GraphicsCaptureSession::IsSupported())
+            throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
-        detector=std::make_unique<YoloDetector>();
-        detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
-        providerName=detector->provider();
-        preprocessPathName=detector->preprocessPath();
-        std::cout<<"[YOLO] Model loaded: "<<modelPath.string()<<std::endl;
-        std::cout<<"[YOLO] Execution provider: "<<providerName<<std::endl;
-        std::cout<<"[YOLO] Preprocess backend: "<<preprocessPathName<<std::endl;
-        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416; output: 1x300x6; confidence threshold: 0.25"<<std::endl;
+        if(preferOpenVino&&!forceCpu) {
+            try {
+                std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
+                auto native=std::make_unique<OpenVinoDetector>();
+                native->initialize(modelPath);
+                providerName=native->provider();
+                preprocessPathName=native->preprocessPath();
+                ovDetector=std::move(native);
+            } catch(const std::exception& e) {
+                std::cerr<<"[BACKEND] OpenVINO GPU unavailable: "<<e.what()<<std::endl;
+                std::cerr<<"[BACKEND] Falling back to DirectML legacy."<<std::endl;
+                ovDetector.reset();
+            }
+        }
+        if(!ovDetector) {
+            detector=std::make_unique<YoloDetector>();
+            detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
+            providerName=detector->provider();
+            preprocessPathName=detector->preprocessPath();
+        }
+        std::cout<<"[YOLO] Model: "<<modelPath.string()<<std::endl;
+        std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
+        std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
+        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416, output 1x300x6. Internal precision is backend-selected."<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
         auto sz=item.Size();
@@ -744,6 +767,7 @@ public:
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | Focus="<<(GetForegroundWindow()==wnd?"PREVIEW":"OTHER")
                 <<" | Provider="<<providerName
                 // Compositor/event gaps can grow when the source display is static;
                 // they are not equivalent to the GPU inference duration.
@@ -767,6 +791,9 @@ public:
             std::lock_guard<std::mutex> l(mtx);
             framePixels=pixels;
             frameDetections=detections;
+            if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
+               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90))
+                frameDetections.clear();
             imageW=pw;imageH=ph;
         }
         if(framePixels.empty()||imageW<=0||imageH<=0) {
@@ -855,7 +882,7 @@ int wmain(int argc,wchar_t** argv) {
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false,cpu=false,highPriorityDmlQueue=true;
+        bool list=false,cpu=false,highPriorityDmlQueue=false,preferOpenVino=true;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -866,6 +893,12 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
             else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
             else if(a==L"--cpu")cpu=true;
+            else if(a==L"--backend"&&i+1<argc) {
+                std::wstring backend=argv[++i];
+                if(backend==L"openvino")preferOpenVino=true;
+                else if(backend==L"directml")preferOpenVino=false;
+                else throw std::runtime_error("--backend must be openvino or directml");
+            }
             else if(a==L"--dml-queue"&&i+1<argc) {
                 std::wstring mode=argv[++i];
                 if(mode==L"high")highPriorityDmlQueue=true;
@@ -888,7 +921,7 @@ int wmain(int argc,wchar_t** argv) {
             nullptr,nullptr,wc.hInstance,nullptr);
         if(!window)throw std::runtime_error("CreateWindowW failed");
         Engine e(roi,ox,oy);engine=&e;
-        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue);
+        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue,preferOpenVino);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
