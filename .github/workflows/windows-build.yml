@@ -17,11 +17,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
           Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
           $inc = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime_cxx_api.h" -Recurse | Select-Object -First 1
-          $lib = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime.lib" -Recurse | Select-Object -First 1
-          $dll = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime.dll" -Recurse | Select-Object -First 1
+          $lib = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.lib") -ErrorAction SilentlyContinue
+          if (-not $lib) { $lib = Get-Item (Join-Path $pkgRoot "build\native\lib\win-x64\onnxruntime.lib") -ErrorAction SilentlyContinue }
+          $dll = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.dll") -ErrorAction SilentlyContinue
           if (-not $inc) { throw "onnxruntime_cxx_api.h not found in NuGet package" }
           if (-not $lib) { throw "onnxruntime.lib not found in NuGet package" }
-          if (-not $dll) { throw "onnxruntime.dll not found in NuGet package" }
+          if (-not $dll) { throw "x64 onnxruntime.dll not found in NuGet package" }
           "ORT_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ORT_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "ORT_RUNTIME_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
