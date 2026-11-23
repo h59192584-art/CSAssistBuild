@@ -546,12 +546,13 @@ class Engine {
 public:
     Engine(int s,int ox,int oy):size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
-    void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,bool forceCpu) {
+    void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,
+        bool forceCpu,bool highPriorityDmlQueue) {
         if(!GraphicsCaptureSession::IsSupported())throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
         detector=std::make_unique<YoloDetector>();
-        detector->initialize(modelPath,adapterIndex,forceCpu);
+        detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
         providerName=detector->provider();
         preprocessPathName=detector->preprocessPath();
         std::cout<<"[YOLO] Model loaded: "<<modelPath.string()<<std::endl;
@@ -854,7 +855,7 @@ int wmain(int argc,wchar_t** argv) {
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false,cpu=false;
+        bool list=false,cpu=false,highPriorityDmlQueue=true;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -865,6 +866,12 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
             else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
             else if(a==L"--cpu")cpu=true;
+            else if(a==L"--dml-queue"&&i+1<argc) {
+                std::wstring mode=argv[++i];
+                if(mode==L"high")highPriorityDmlQueue=true;
+                else if(mode==L"normal")highPriorityDmlQueue=false;
+                else throw std::runtime_error("--dml-queue must be high or normal");
+            }
             else throw std::runtime_error("Invalid command-line arguments");
         }
         for(size_t i=0;i<ms.size();++i)
@@ -880,7 +887,8 @@ int wmain(int argc,wchar_t** argv) {
             ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
             nullptr,nullptr,wc.hInstance,nullptr);
         if(!window)throw std::runtime_error("CreateWindowW failed");
-        Engine e(roi,ox,oy);engine=&e;e.start(window,ms[monitor],modelPath,cpu);
+        Engine e(roi,ox,oy);engine=&e;
+        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
