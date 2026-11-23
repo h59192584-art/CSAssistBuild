@@ -75,7 +75,7 @@ public:
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
         if(!forceCpu) {
-            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options.Get(),dmlDeviceId));
+            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
             provider_="DirectML (DXGI adapter "+std::to_string(dmlDeviceId)+")";
         } else {
             provider_="CPU (diagnostic)";
