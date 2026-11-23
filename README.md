@@ -1,67 +1,83 @@
-# WGC Monitor ROI + YOLO26s V1.12
+# CS 1.6 WGC + YOLO26s V1.13 — Intel Arc B580 A/B test
 
-Windows 11 x64 prototype for Intel Arc: Windows Graphics Capture, GPU ROI copy, YOLO26s detection, and automatic performance logging.
+Windows 11 x64 executable: Windows Graphics Capture, D3D11 416×416 GPU ROI copy,
+AVX2 preprocessing, OpenVINO GPU inference, and automatic performance logging.
 
-## What changed
+## Why V1.13?
 
-Previous real-world tests showed that AVX2 preprocessing is about 0.2–0.4 ms, but DirectML inference sometimes jumps from 3–5 ms to 50–80+ ms when the CS 1.6 game is in the foreground. High-priority DirectML compute queues did not reliably fix the long-tail latency.
+V1.12 user tests reported real inference throughput of about **35/s when the CS 1.6 window was focused**
+and about **50/s when unfocused**. In the same run, the independent scheduler remained near 180 Hz.
+OpenVINO GPU per-inference latency sometimes spiked beyond 50–100 ms despite low AVX2 preprocessing costs.
+This indicates long-tail GPU execution/scheduling contention, not an issue resolved by a CPU thread
+frequency number. **V1.13 is an experiment; dual-request mode is not guaranteed faster.**
 
-V1.12 adds:
-- **Native OpenVINO GPU** as the default backend. OpenVINO chooses its own internal compute precision; the existing ONNX model's FP32 input is preserved exactly.
-- **LATENCY performance hint** for a single low-latency inference request.
-- **DirectML legacy A/B fallback** using the same capture, preprocessing, and model.
-- **OpenVINO GPU model caching** under the model folder's `ov_cache` directory to reduce compilation work on later launches.
-- **Preview exclusion** from WGC monitor capture via the standard Windows display-affinity API where supported, preventing screen-capture recursion.
-- **Lower preview refresh** (60 Hz by default, configurable up to 240 Hz) without limiting GPU capture.
-- **Headless benchmarking** (`--no-preview`) to measure inference without GDI drawing or preview focus.
-- **Automatic performance logs**, stored as `logs/perf_YYYYMMDD_HHMMSS.txt`, so the user doesn't need to take screenshots.
-- **Stale detection suppression**: old detection boxes disappear if their originating capture frame is older than 90 ms.
-- Retains: latest-frame mailbox, independent 180 Hz scheduler, asynchronous D3D11 ROI readback, AVX2 BGRA-to-RGB preprocessing.
+## Main changes
 
-**Important:** Neither OpenVINO nor a 180 Hz scheduler guarantees 180 *distinct new* inferences per second. Real throughput is bounded by WGC new-frame delivery, GPU work, OS scheduling, and your model.
+- **OpenVINO 1-request baseline:** uses one compiled InferRequest and a LATENCY performance hint,
+  matching the previous V1.12 single-request arrangement.
+- **OpenVINO 2-request mode:** OpenVINO compiles with the THROUGHPUT performance hint and
+  `ov::hint::num_requests(2)`; two independent, preallocated InferRequest objects are owned by
+  separate inference workers. They may overlap GPU work instead of blocking each other on each inference.
+- **Latest-frame mailbox:** capacity one, no growing queue. Intermediate frames are dropped when
+  the workers cannot keep up.
+- **Out-of-order result protection:** if a slower request finishes after a newer request, its
+  detection boxes are not published over the newer detection result.
+- **Per-second diagnostics:** `ActiveWorkers`, `SupersededResults/s`, true completed
+  `Inference/s`, latency P50/P95/P99/Max, `PendingOverwrite/s`.
+- **ForegroundExe** is now printed using the foreground window's process name, distinguishing
+  a focused game from the preview or another application.
+- Keeps V1.12 WGC, 4ms capture update hint, GPU readback worker, AVX2 preprocessing,
+  optional no-preview mode, stale box suppression, and timestamped logs.
 
-## Run (no Python, compilation, or drivers beyond the normal Intel GPU driver)
+## Installation
 
-1. Download the Windows x64 GitHub Actions artifact and extract the entire ZIP into one folder.
-2. Copy your existing `cs1.6-26s-416-fp16.onnx` model file from the previous version into the same folder as `WGCMonitorROI.exe`. The private model is intentionally not in the public source/release artifact.
-3. Double-click `Run_OpenVINO_GPU.bat`.
-4. For an identical DirectML comparison, close it and double-click `Run_DirectML.bat`.
-5. For a performance test that removes preview drawing, double-click `Run_OpenVINO_NoPreview.bat`, return focus to the game, then close its console when finished.
-6. Share the relevant text file from `logs` for analysis.
+1. Download the V1.13 ZIP and extract **all files** into one folder.
+2. Copy your existing `cs1.6-26s-416-fp16.onnx` from V1.12 next to
+   `WGCMonitorROI.exe`. The user model is not bundled.
+3. Keep all DLLs/XML files beside the EXE.
+4. Start either `Run_OpenVINO_1Request.bat` or `Run_OpenVINO_2Requests.bat`.
+5. Run in the same game scene, focused, for a comparable 30–45 second interval.
+6. Send the automatically saved `logs/perf_*.txt` files.
+7. If two requests cause game stutter or worse P95 latency, close it and return to 1-request mode.
 
-The OpenVINO GPU backend initializes only when OpenVINO's GPU plugin is available and the model compiles. Otherwise, a clearly logged error explains the failure, then the app attempts to fall back to standard DirectML.
+The executable still supports the original `Run_DirectML.bat` baseline.
+OpenVINO will try to use the Intel GPU; if GPU initialization fails, the app falls back
+to DirectML in single-thread mode and logs that fact.
 
-Model input remains FP32 NCHW `[1,3,416,416]`; output remains `[1,300,6]`. The model's FP16 weights are not automatically the same thing as FP16 inputs. No unsafe reinterpreting of float data takes place.
+## Startup scripts
 
-## Controls
+- `Run_OpenVINO_1Request.bat` — default low-latency mode, one GPU request
+- `Run_OpenVINO_2Requests.bat` — experimental two-request/throughput mode
+- `Run_OpenVINO_2Requests_NoPreview.bat` — two-request mode without GPU/GDI preview window
+- `Run_DirectML.bat` — previous single-request DirectML baseline
 
-- `1`, `2`, `3`: 256, 320, 416 px ROI
-- `+`, `-`: adjust ROI size
-- `D`: capture-only diagnostic mode
-- `S`: save ROI BMP to `captures`
-- `Esc`: close preview
-- In `--no-preview` mode, close its console window to exit.
+## Advanced command line
 
-## Optional arguments
-
-```
-WGCMonitorROI.exe --backend openvino
+```text
+WGCMonitorROI.exe --backend openvino --ov-requests 1
+WGCMonitorROI.exe --backend openvino --ov-requests 2
+WGCMonitorROI.exe --backend openvino --ov-requests 2 --no-preview
 WGCMonitorROI.exe --backend directml --dml-queue normal
-WGCMonitorROI.exe --backend openvino --no-preview
 WGCMonitorROI.exe --preview-fps 30
 WGCMonitorROI.exe --roi 416 --monitor 0
 WGCMonitorROI.exe --model "C:\\path\\model.onnx"
 ```
 
-## Console metrics
+## Reading the log
 
-The program prints one `[PERF]` line per second and saves the same lines to a timestamped log:
-- `WGCFrame/s`, `Readback/s`, `Inference/s`, `ConsumerTick/s`
-- `PendingOverwrite/s` (dropped stale pending frames)
-- `InferInputAge`, `InferEndAge`, `ReadbackAge`, `MailboxAgeNow`
-- `PreprocessP50/P95/Max`, `InferenceP50/P95/P99/Max`
-- `Focus=PREVIEW/OTHER` and `Provider=OpenVINO GPU/DirectML`
+- `Inference/s`: completed inference runs, including results that arrived out of order
+- `SupersededResults/s`: completed but discarded *older* detection results
+- `ActiveWorkers`: one or two; DirectML always one
+- `InferenceP50/P95/P99/Max`: recent per-request wall-clock inference time
+- `InferEndAge`: age of the frame of the latest displayed detection when inference completed
+- `WGCFrame/s` and `Readback/s`: fresh images delivered by the capture pipeline
+- `ForegroundExe`: foreground process, for example `hl.exe`; do not assume OTHER means game
+- `Focus`: whether the preview window has focus (PREVIEW/OTHER)
+- `Provider`: which GPU backend actually started
 
-Run high-motion tests with the actual CS 1.6 game in the foreground. Static WGC source content may produce few new frames even with an 180 Hz screen.
+Using two requests can increase throughput but may worsen game rendering or end-to-end latency.
+The overall goal is stable low-latency detection under a *focused game*, not simply increasing
+the number printed for the scheduler.
 
-This is detection-only accessibility research software. It does not move the mouse, shoot, read game memory, or bypass anti-cheat.
+This is detection-only accessibility software. No mouse movement, automatic firing, reading game memory,
+or anti-cheat bypass.
