@@ -2,12 +2,14 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include "../src/pid_udp.h"
+
+static void check(bool ok,const char* message) { if(!ok){std::cerr<<"FAILED: "<<message<<"\n";std::exit(10);} }
 
 static bool hasPacket(SOCKET s,int timeoutMs) {
     fd_set readSet;
@@ -58,31 +60,31 @@ int main() {
 
         // Centered target must be suppressed and must not emit a zero packet.
         const auto noMove=sender.send(208.0,208.0,416,416);
-        assert(noMove==UdpSendResult::NoMovement);
-        assert(sender.lastDx()==0 && sender.lastDy()==0);
-        assert(!hasPacket(receiver,80));
+        check(noMove==UdpSendResult::NoMovement,"centered target must be suppressed");
+        check(sender.lastDx()==0 && sender.lastDy()==0,"zero output expected");
+        check(!hasPacket(receiver,80),"no zero datagram must be emitted");
 
         // With maxMove=0, a 92 px error and Kp=0.5 produces 46 px,
         // exceeding the previous arbitrary +/-30 receiver restriction.
         const auto moved=sender.send(300.0,208.0,416,416);
-        assert(moved==UdpSendResult::Sent);
-        assert(sender.lastDx()==46 && sender.lastDy()==0);
-        assert(hasPacket(receiver,200));
+        check(moved==UdpSendResult::Sent,"nonzero target should send");
+        check(sender.lastDx()==46 && sender.lastDy()==0,"unlimited max-step should allow 46 px");
+        check(hasPacket(receiver,200),"nonzero datagram should arrive");
         char buffer[256]{};
         const int n=recv(receiver,buffer,sizeof(buffer)-1,0);
-        assert(n>0);
+        check(n>0,"datagram should be readable");
         buffer[n]='\0';
-        assert(std::strstr(buffer,"CSCTRL2|1|46|0|")!=nullptr);
+        check(std::strstr(buffer,"CSCTRL2|1|46|0|")!=nullptr,"wire packet should contain nonzero dx");
 
         // An explicit user max-step remains available when non-zero.
         settings.maxMove=5.0;
         UdpPidSender limited("127.0.0.1",ntohs(local.sin_port),settings);
-        assert(limited.send(300.0,208.0,416,416)==UdpSendResult::Sent);
-        assert(limited.lastDx()==5);
+        check(limited.send(300.0,208.0,416,416)==UdpSendResult::Sent,"optional clamp should send");
+        check(limited.lastDx()==5,"configured max-step should clamp to five");
         assert(hasPacket(receiver,200));
         char limitedPacket[256]{};
         const int m=recv(receiver,limitedPacket,sizeof(limitedPacket)-1,0);
-        assert(m>0);
+        check(m>0,"clamped datagram should be readable");
     }
 
     closesocket(receiver);
