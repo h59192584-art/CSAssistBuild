@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include "pid_udp.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include <d3d11.h>
@@ -26,6 +29,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <sstream>
@@ -200,6 +204,21 @@ class Engine {
     bool eventDispatch=true;
     std::unique_ptr<YoloDetector> detector;
     std::unique_ptr<OpenVinoDetector> ovDetector;
+
+    // Global RMB accessibility control. Deliberately no foreground-window or
+    // game-process gate: RMB works regardless of which application is active.
+    std::unique_ptr<UdpPidSender> controlSender;
+    std::mutex controlMtx;
+    std::optional<std::pair<double,double>> latestAimPoint;
+    int latestAimClass=-1;
+    std::atomic<bool> assistHotkeyDown{false};
+    std::atomic<bool> assistTargetFound{false};
+    std::atomic<int> assistTargetClass{-1};
+    std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
+    std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
+    std::atomic<uint64_t> assistNoTargetPackets{0},assistSendFailures{0};
+    std::atomic<bool> assistConfigured{false};
+
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
     std::string preprocessPathName="not initialized";
@@ -518,14 +537,46 @@ class Engine {
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
 
+                // Nearest body/head candidate; all non-target classes are ignored.
+                std::optional<std::pair<double,double>> aim;
+                std::optional<std::pair<double,double>> previewAim;
+                int aimClass=-1;
+                double aimErrorX=0.0,aimErrorY=0.0;
+                float aimConfidence=-1.0f;
+                double bestDistance=std::numeric_limits<double>::infinity();
+                if(controlSender) {
+                    const auto& cfg=controlSender->settings();
+                    for(const auto& det:results) {
+                        if(det.classId!=0&&det.classId!=1)continue;
+                        if(det.confidence<cfg.minConfidence)continue;
+                        const double centerX=(det.x1+det.x2)*0.5;
+                        const double targetY=det.y1+(det.y2-det.y1)*
+                            (det.classId==1?cfg.headY:cfg.bodyY);
+                        const double dx=centerX-208.0,dy=targetY-208.0;
+                        const double distance=dx*dx+dy*dy;
+                        const bool closer=distance<bestDistance-1e-9;
+                        const bool tied=std::abs(distance-bestDistance)<=1e-9;
+                        if(closer||(tied&&det.confidence>aimConfidence)) {
+                            bestDistance=distance;
+                            aimConfidence=det.confidence;
+                            aimClass=det.classId;
+                            aimErrorX=dx;
+                            aimErrorY=dy;
+                            previewAim=std::make_pair(centerX,targetY);
+                            aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
+                        }
+                    }
+                }
+
+                bool isLatest=false;
                 {
                     std::lock_guard<std::mutex> lock(mtx);
-                    // In dual-request mode, GPU requests can finish out of
-                    // order. Old results must never overwrite newer detection
-                    // boxes. Still count those calls in true inference rate.
-                    const bool isLatest=capturedAt>=lastDetectionFrameTime;
+                    // Preserve V1.15 latest-frame ordering and statistics.
+                    isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
                         detections=std::move(results);
+                        latestAimPoint=previewAim;
+                        latestAimClass=aim?aimClass:-1;
                         lastDetectionFrameTime=capturedAt;
                     } else {
                         ++supersededResults;
@@ -555,6 +606,37 @@ class Engine {
                         latestRawRow0=stats.rawRow0;
                         latestDetectionCount=stats.detectionCount;
                         inferenceEndAgeMs=endAge;
+                    }
+                }
+
+                // Global RMB: deliberately no GetForegroundWindow/process-name check.
+                if(controlSender && isLatest) {
+                    const bool keyHeld=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
+                    assistHotkeyDown.store(keyHeld,std::memory_order_relaxed);
+                    assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
+                    assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
+                    assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
+                    assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> controlLock(controlMtx);
+                    if(keyHeld) {
+                        bool sent=false;
+                        if(aim) {
+                            sent=controlSender->send(aim->first,aim->second,frameW,frameH);
+                        } else {
+                            controlSender->reset();
+                            sent=controlSender->send(frameW*0.5,frameH*0.5,frameW,frameH);
+                            if(sent)assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
+                        }
+                        if(!sent) {
+                            assistSendFailures.fetch_add(1,std::memory_order_relaxed);
+                            std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
+                        } else {
+                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                            if(controlSender->lastDx()==0&&controlSender->lastDy()==0)
+                                assistZeroPackets.fetch_add(1,std::memory_order_relaxed);
+                        }
+                    } else {
+                        controlSender->reset();
                     }
                 }
                 requestPreview();
@@ -791,6 +873,15 @@ public:
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
+    void configureUdp(const std::string& ip,int port,const std::string& token,
+                      const PidSettings& settings) {
+        controlSender=std::make_unique<UdpPidSender>(ip,port,token,settings);
+        assistConfigured.store(true,std::memory_order_relaxed);
+        std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
+                 <<" | no foreground/process gate"
+                 <<" | destination="<<ip<<":"<<port
+                 <<" | output clamp="<<settings.maxMove<<std::endl;
+    }
     static std::string foregroundProcessName() {
         const HWND foreground=GetForegroundWindow();
         if(!foreground)return "NONE";
@@ -873,7 +964,7 @@ public:
         std::wstringstream s;
         s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
          <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
-         <<L" | Infer "<<inferCount<<L"/s | Tick "<<consumerCount<<L"/s"
+         <<L" | Infer "<<inferCount<<L"/s | "<<(eventDispatch?L"EventFrame ":L"PollTick ")<<consumerCount<<L"/s"
          <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
          <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
          <<(inferenceFailed?L" | ERROR":L"");
@@ -986,15 +1077,22 @@ public:
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
                 <<" | CaptureMode="<<captureModeName
                 <<" | CaptureTarget="<<captureTargetName
-                <<" | ForegroundExe="<<foregroundProcessName()
-                <<" | Focus="<<(GetForegroundWindow()==wnd?"PREVIEW":"OTHER")
                 <<" | Provider="<<providerName
                 // Compositor/event gaps can grow when the source display is static;
                 // they are not equivalent to the GPU inference duration.
                 <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
                 <<" | WGCEventGapMax="<<cbmax<<"ms"
                 <<" | ReadbackSkipped="<<skipped
-                <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame");
+                <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
+                <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
+                <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
+                <<" | TargetFound="<<(assistTargetFound.load()?1:0)
+                <<" | TargetClass="<<assistTargetClass.load()
+                <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
+                <<" | UDPPacketsSent="<<assistUpdates.load()
+                <<" | UDPZeroPackets="<<assistZeroPackets.load()
+                <<" | UDPNoTargetHeartbeat="<<assistNoTargetPackets.load()
+                <<" | UDPSendErrors="<<assistSendFailures.load();
             if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
             if(readbackFailed)perfLine<<" | READBACK_ERROR";
             std::cout<<perfLine.str()<<std::endl;
@@ -1005,6 +1103,8 @@ public:
         FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         std::shared_ptr<const std::vector<uint8_t>> framePixels;
         std::vector<YoloDetection> frameDetections;
+        std::optional<std::pair<double,double>> frameAim;
+        int frameAimClass=-1;
         int imageW=0,imageH=0;
         {
             // Copy a coherent preview snapshot quickly; never hold the capture
@@ -1012,9 +1112,14 @@ public:
             std::lock_guard<std::mutex> l(mtx);
             framePixels=pixels;
             frameDetections=detections;
+            frameAim=latestAimPoint;
+            frameAimClass=latestAimClass;
             if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
-               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90))
+               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
                 frameDetections.clear();
+                frameAim.reset();
+                frameAimClass=-1;
+            }
             imageW=pw;imageH=ph;
         }
         if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
@@ -1046,6 +1151,22 @@ public:
             TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
         }
         SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+        if(frameAim) {
+            const int ax=static_cast<int>(frameAim->first*viewW/416.0);
+            const int ay=static_cast<int>(frameAim->second*viewH/416.0);
+            HPEN aimPen=CreatePen(PS_SOLID,3,RGB(255,64,64));
+            HGDIOBJ oldAimPen=SelectObject(dc,aimPen);
+            HGDIOBJ oldAimBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+            MoveToEx(dc,ax-12,ay,nullptr);LineTo(dc,ax+13,ay);
+            MoveToEx(dc,ax,ay-12,nullptr);LineTo(dc,ax,ay+13);
+            Ellipse(dc,ax-6,ay-6,ax+7,ay+7);
+            wchar_t aimLabel[64]{};
+            swprintf_s(aimLabel,L"NEAREST %s",frameAimClass==1?L"HEAD":L"BODY");
+            SetTextColor(dc,RGB(255,80,80));
+            TextOutW(dc,std::min(viewW-120,ax+10),std::max(0,ay-24),
+                aimLabel,static_cast<int>(wcslen(aimLabel)));
+            SelectObject(dc,oldAimBrush);SelectObject(dc,oldAimPen);DeleteObject(aimPen);
+        }
         SetTextColor(dc,RGB(255,255,0));
         RECT label{8,8,viewW-8,40};
         DrawTextW(dc,L"YOLO26s DirectML | 1/2/3 ROI | D diagnostic | S save | ESC exit",-1,&label,DT_SINGLELINE);
@@ -1112,8 +1233,11 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=3;
-        bool eventDispatch=false;
+        int previewHz=60,ovWorkers=1,wgcBuffers=2;
+        bool eventDispatch=true,assistArm=false;
+        int udpPort=46792;
+        std::string udpIp="192.168.77.2",udpToken;
+        PidSettings pidSettings;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -1146,6 +1270,22 @@ int wmain(int argc,wchar_t** argv) {
                 else if(mode==L"poll")eventDispatch=false;
                 else throw std::runtime_error("--dispatch must be event or poll");
             }
+            else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
+            else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
+            else if(a==L"--udp-token"&&i+1<argc)udpToken=wideToUtf8(argv[++i]);
+            else if(a==L"--assist-arm")assistArm=true;
+            else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-x"&&i+1<argc)pidSettings.kiX=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-x"&&i+1<argc)pidSettings.kdX=std::stod(argv[++i]);
+            else if(a==L"--pid-kp-y"&&i+1<argc)pidSettings.kpY=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-y"&&i+1<argc)pidSettings.kiY=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-y"&&i+1<argc)pidSettings.kdY=std::stod(argv[++i]);
+            else if(a==L"--pid-deadzone"&&i+1<argc)pidSettings.deadzone=std::stod(argv[++i]);
+            else if(a==L"--pid-max"&&i+1<argc)pidSettings.maxMove=std::stod(argv[++i]);
+            else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
+            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
+            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
+            else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -1228,10 +1368,14 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        if(assistArm)e.configureUdp(udpIp,udpPort,udpToken,pidSettings);
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.15] Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
-            <<" | WGC buffers="<<wgcBuffers<<" | OpenVINO requests="<<ovWorkers<<std::endl;
+        std::cout<<"[V1.18] Capture base=V1.15"
+            <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | WGC buffers="<<wgcBuffers
+            <<" | OpenVINO requests="<<ovWorkers
+            <<" | Global RMB tracking="<<(assistArm?"ARMED":"DISABLED")<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}

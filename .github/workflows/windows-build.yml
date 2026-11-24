@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main]
+    branches: [main, v1.18-v115-event-rmb-global]
   workflow_dispatch:
 jobs:
   build:
@@ -131,7 +131,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.15 - Event-driven dispatch and WGC buffer A/B
+          WGC Monitor ROI V1.18 - V1.15 EVENT capture base + global RMB UDP control
           Windows 11 x64. Extract all files to ONE folder.
           This complete user package includes cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.
           Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
@@ -146,7 +146,7 @@ jobs:
           Keep the game FPS cap at 120 for every comparison. Start with the four one-request monitor tests.
           Logs automatically save to logs\perf_*.txt and include DispatchMode, WGCBufferCount and DispatchWaitP50/P95/Max.
           All tests use the same 416x416 ROI and the same ONNX model. No compile or Python install required.
-          Detection-only accessibility prototype; no mouse movement or automatic firing.
+          Global right-button accessibility tracking with bounded relative mouse movement over UDP. No auto-fire, game-memory reading, or anti-cheat bypass.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
@@ -205,6 +205,6 @@ jobs:
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.15-Event-Dispatch-WGC-Buffers
+          name: WGCMonitorROI-V1.18-V115-EVENT2-GlobalRMB
           path: package/*
           if-no-files-found: error
