@@ -1,4 +1,4 @@
-# WGC Monitor ROI V1.15 — Event dispatch and WGC frame-pool A/B
+# CSAssist V1.24 — Stable global input, target selection and zero-suppressed UDP
 
 Windows 11 x64 detection prototype for Intel Arc: Windows Graphics Capture (WGC), D3D11 ROI crop,
 AVX2 preprocessing, OpenVINO GPU inference, and automatic per-second performance logs.
@@ -86,4 +86,29 @@ Interpretation:
 - If 3 buffers gives highest Readback/s but older frames, the optimal choice depends on end-to-end age.
 - Compare Inference/s together with P95/P99 and InferEndAge; do not select by throughput alone.
 
-This remains detection-only accessibility research software. It does not move the mouse, fire, read game memory, or bypass anti-cheat.
+## V1.24 changes
+
+1. Global right-button state now comes from one authoritative source at a time. WH_MOUSE_LL runs on
+   a dedicated message-loop thread; its callback only stores an atomic button state and immediately
+   calls CallNextHookEx. Raw Input (RIDEV_INPUTSINK) is the fallback only when the hook cannot be
+   installed or the hook thread exits. The previous 2 ms GetAsyncKeyState control poll is removed.
+2. The control sender no longer emits zero-delta heartbeat packets. It sends only when the right
+   button is held, a fresh enabled body/head target exists, and the quantized PID output is non-zero.
+   Missing, stale, or zero movement conditions reset the controller and suppress the datagram.
+3. PID max-step is optional: 0 means no user-configured step clamp. The wire format remains signed
+   16-bit bounded (±32767) to keep the receiver and device command range well-defined.
+4. Independent head (class 1) and body (class 0) toggles and priorities are available. Lower priority
+   number wins; within the same class/priority, the selector prefers the previous spatial track for
+   up to 180 ms to reduce target switching.
+5. PID fractional residual accumulation prevents sub-pixel outputs from being lost forever; output
+   smoothing remains adjustable.
+6. Receiver validation no longer applies the old ±30 movement cap. Zero datagrams are counted but
+   never written to the serial device.
+7. Windows CI runs a loopback regression test verifying zero-packet suppression, non-zero CSCTRL2
+   delivery, and optional max-step behavior. It also syntax-checks both PowerShell GUI scripts.
+
+The host and receiver GUI scripts, default configuration, C++ sources, tests and workflow are all
+tracked in this repository. The ONNX model remains private and is not committed.
+
+This remains local accessibility software for the user's own offline/BOT test environment. It does
+not auto-fire, inspect game memory, or bypass anti-cheat.
