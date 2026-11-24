@@ -131,46 +131,65 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.14 - Monitor vs Game Window WGC
+          WGC Monitor ROI V1.15 - Event-driven dispatch and WGC buffer A/B
           Windows 11 x64. Extract all files to ONE folder.
-          Copy your cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
-          Run_Monitor_1Request.bat: capture the whole monitor, one OpenVINO request (baseline).
-          Run_Window_1Request.bat: capture the CS 1.6 hl.exe window directly, one request.
-          Run_Monitor_2Requests.bat: monitor capture, experimental two requests.
-          Run_Window_2Requests.bat: game-window capture, experimental two requests.
-          Run_ListWindows.bat: list visible window process names if hl.exe is not detected.
-          Run_DirectML_Monitor.bat: monitor capture using DirectML.
-          Window mode auto-selects the largest visible non-minimized hl.exe window.
-          If your game process name differs, edit the BAT and replace hl.exe with the name shown by Run_ListWindows.bat.
-          Compare monitor and window modes with the same game scene and one request first.
-          Performance records are automatically saved to logs\perf_*.txt.
-          Model is NOT included; copy the existing file from V1.13.
-          This is a detection-only prototype; no mouse movement or firing.
+          This complete user package includes cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.
+          Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
+          Run_Monitor_Event3_1Req.bat: event-driven dispatch, 3 WGC buffers (main test).
+          Run_Monitor_Event2_1Req.bat: event-driven dispatch, 2 WGC buffers.
+          Run_Monitor_Event1_1Req.bat: event-driven dispatch, 1 WGC buffer.
+          Run_Monitor_Event3_NoPreview_1Req.bat: event-driven, 3 buffers, hidden preview.
+          Run_Monitor_Event3_2Req.bat: optional event-driven, 3 buffers, two OpenVINO requests.
+          Run_Window_Event3_1Req.bat: WGC game-window capture using DeltaForceClient-Win64-Shipping.exe.
+          Run_ListWindows.bat: list visible window process names and titles.
+          Run_DirectML_Monitor_Poll3.bat: DirectML baseline with 180 Hz polling and 3 WGC buffers.
+          Keep the game FPS cap at 120 for every comparison. Start with the four one-request monitor tests.
+          Logs automatically save to logs\perf_*.txt and include DispatchMode, WGCBufferCount and DispatchWaitP50/P95/Max.
+          All tests use the same 416x416 ROI and the same ONNX model. No compile or Python install required.
+          Detection-only accessibility prototype; no mouse movement or automatic firing.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch poll --wgc-buffers 3
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_1Request.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Poll3_1Req.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --capture window --window-process hl.exe --backend openvino --ov-requests 1
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_Window_1Request.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_1Req.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 2
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_2Requests.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event2_1Req.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --capture window --window-process hl.exe --backend openvino --ov-requests 2
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 1
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_Window_2Requests.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event1_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3 --no-preview
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_NoPreview_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 2 --dispatch event --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_2Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture window --window-process DeltaForceClient-Win64-Shipping.exe --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Window_Event3_1Req.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
@@ -180,12 +199,12 @@ jobs:
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal
+          WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.14-Monitor-vs-Window-WGC
+          name: WGCMonitorROI-V1.15-Event-Dispatch-WGC-Buffers
           path: package/*
           if-no-files-found: error
