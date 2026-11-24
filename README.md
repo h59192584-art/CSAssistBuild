@@ -1,83 +1,81 @@
-# CS 1.6 WGC + YOLO26s V1.13 — Intel Arc B580 A/B test
+# CS 1.6 WGC + YOLO26s V1.14 — Monitor vs Game Window capture test
 
-Windows 11 x64 executable: Windows Graphics Capture, D3D11 416×416 GPU ROI copy,
-AVX2 preprocessing, OpenVINO GPU inference, and automatic performance logging.
+Windows 11 x64 prototype: Windows Graphics Capture (WGC), D3D11 GPU ROI copy,
+AVX2 preprocessing, OpenVINO GPU inference, and timestamped performance logs.
 
-## Why V1.13?
+## Purpose of V1.14
 
-V1.12 user tests reported real inference throughput of about **35/s when the CS 1.6 window was focused**
-and about **50/s when unfocused**. In the same run, the independent scheduler remained near 180 Hz.
-OpenVINO GPU per-inference latency sometimes spiked beyond 50–100 ms despite low AVX2 preprocessing costs.
-This indicates long-tail GPU execution/scheduling contention, not an issue resolved by a CPU thread
-frequency number. **V1.13 is an experiment; dual-request mode is not guaranteed faster.**
+The user observed that inference throughput changes from about 50/s to about 35/s when the game window is focused, even though game FPS remains similar. Two possible causes are being tested separately:
 
-## Main changes
+1. GPU/driver feature contention (for example, a real active XeSS or other scaling feature).
+2. Capturing the whole monitor with WGC rather than capturing the CS 1.6 window directly.
 
-- **OpenVINO 1-request baseline:** uses one compiled InferRequest and a LATENCY performance hint,
-  matching the previous V1.12 single-request arrangement.
-- **OpenVINO 2-request mode:** OpenVINO compiles with the THROUGHPUT performance hint and
-  `ov::hint::num_requests(2)`; two independent, preallocated InferRequest objects are owned by
-  separate inference workers. They may overlap GPU work instead of blocking each other on each inference.
-- **Latest-frame mailbox:** capacity one, no growing queue. Intermediate frames are dropped when
-  the workers cannot keep up.
-- **Out-of-order result protection:** if a slower request finishes after a newer request, its
-  detection boxes are not published over the newer detection result.
-- **Per-second diagnostics:** `ActiveWorkers`, `SupersededResults/s`, true completed
-  `Inference/s`, latency P50/P95/P99/Max, `PendingOverwrite/s`.
-- **ForegroundExe** is now printed using the foreground window's process name, distinguishing
-  a focused game from the preview or another application.
-- Keeps V1.12 WGC, 4ms capture update hint, GPU readback worker, AVX2 preprocessing,
-  optional no-preview mode, stale box suppression, and timestamped logs.
+V1.14 adds a true WGC source selector:
+- `--capture monitor`: the previous `CreateForMonitor` path.
+- `--capture window --window-process hl.exe`: a new `CreateForWindow` path that captures the largest visible, non-minimized top-level window owned by the named process.
+- Optional `--window-title <substring>` further filters candidate windows.
+- `--list-windows` lists visible window process names, titles and client sizes to help identify the correct game process.
+- The selected window's monitor is used to create the D3D11 device on the corresponding adapter.
+- Both source modes use the same centered ROI size (416x416 by default), same model, same OpenVINO backend, and same preprocessing/readback path.
+- Performance logs include `CaptureMode` and `CaptureTarget`, so monitor/window runs are distinguishable.
+- Preserves V1.13 one-request and two-request OpenVINO modes, out-of-order result protection, and foreground process logging.
 
-## Installation
+**Window mode expects a visible, non-minimized window.** Restore CS 1.6 before starting. The default game process name is `hl.exe`, commonly used by the Steam/GoldSrc CS 1.6 client. If it differs on this machine, use `Run_ListWindows.bat` and edit the BAT to pass the actual process name. A title substring can be added if multiple windows share the same process.
 
-1. Download the V1.13 ZIP and extract **all files** into one folder.
-2. Copy your existing `cs1.6-26s-416-fp16.onnx` from V1.12 next to
-   `WGCMonitorROI.exe`. The user model is not bundled.
-3. Keep all DLLs/XML files beside the EXE.
-4. Start either `Run_OpenVINO_1Request.bat` or `Run_OpenVINO_2Requests.bat`.
-5. Run in the same game scene, focused, for a comparable 30–45 second interval.
-6. Send the automatically saved `logs/perf_*.txt` files.
-7. If two requests cause game stutter or worse P95 latency, close it and return to 1-request mode.
+## Download and install
 
-The executable still supports the original `Run_DirectML.bat` baseline.
-OpenVINO will try to use the Intel GPU; if GPU initialization fails, the app falls back
-to DirectML in single-thread mode and logs that fact.
+1. Download the V1.14 Windows x64 ZIP and extract all files to one folder.
+2. Copy the existing `cs1.6-26s-416-fp16.onnx` model from V1.13 into the same folder as `WGCMonitorROI.exe`. The model is not included in the source build artifact.
+3. Keep all DLL/XML runtime files together.
+4. Start with the two **one-request** scripts below; they isolate capture mode without changing the inference concurrency.
+
+## Recommended A/B sequence
+
+Keep the CS 1.6 scene, resolution, ROI (416), game FPS cap, OpenVINO backend and one-request setting identical.
+
+1. Run `Run_Monitor_1Request.bat`. Focus the game and test a consistent 30–45 seconds.
+2. Close the app. Run `Run_Window_1Request.bat`. Focus the same game and repeat the same scene/time.
+3. Compare the two `logs/perf_*.txt` files.
+4. Only after the capture comparison, optionally compare `Run_Monitor_2Requests.bat` and `Run_Window_2Requests.bat`. Dual requests can improve throughput but can also compete with the game GPU workload.
+
+For the separate XeSS/scaling hypothesis, first establish whether a scaling feature is actually active in the game/driver. If it is, disable only that feature and repeat the same one-request run. Do not change capture mode and scaling state at the same time; otherwise the result is ambiguous. CS 1.6 does not natively integrate XeSS, so do not assume a driver setting means XeSS is being used by this game.
 
 ## Startup scripts
 
-- `Run_OpenVINO_1Request.bat` — default low-latency mode, one GPU request
-- `Run_OpenVINO_2Requests.bat` — experimental two-request/throughput mode
-- `Run_OpenVINO_2Requests_NoPreview.bat` — two-request mode without GPU/GDI preview window
-- `Run_DirectML.bat` — previous single-request DirectML baseline
+- `Run_Monitor_1Request.bat` — whole monitor, one OpenVINO request (baseline)
+- `Run_Window_1Request.bat` — CS 1.6 window, one request (capture-mode test)
+- `Run_Monitor_2Requests.bat` — whole monitor, two requests (experimental)
+- `Run_Window_2Requests.bat` — CS 1.6 window, two requests (experimental)
+- `Run_ListWindows.bat` — list process names and window titles
+- `Run_DirectML_Monitor.bat` — whole monitor, DirectML normal queue
 
 ## Advanced command line
 
 ```text
-WGCMonitorROI.exe --backend openvino --ov-requests 1
-WGCMonitorROI.exe --backend openvino --ov-requests 2
-WGCMonitorROI.exe --backend openvino --ov-requests 2 --no-preview
-WGCMonitorROI.exe --backend directml --dml-queue normal
-WGCMonitorROI.exe --preview-fps 30
-WGCMonitorROI.exe --roi 416 --monitor 0
-WGCMonitorROI.exe --model "C:\\path\\model.onnx"
+WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1
+WGCMonitorROI.exe --capture window --window-process hl.exe --backend openvino --ov-requests 1
+WGCMonitorROI.exe --capture window --window-process hl.exe --window-title "Counter-Strike"
+WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 2
+WGCMonitorROI.exe --list-windows
+WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal
 ```
 
-## Reading the log
+## Log fields to compare
 
-- `Inference/s`: completed inference runs, including results that arrived out of order
-- `SupersededResults/s`: completed but discarded *older* detection results
-- `ActiveWorkers`: one or two; DirectML always one
-- `InferenceP50/P95/P99/Max`: recent per-request wall-clock inference time
-- `InferEndAge`: age of the frame of the latest displayed detection when inference completed
-- `WGCFrame/s` and `Readback/s`: fresh images delivered by the capture pipeline
-- `ForegroundExe`: foreground process, for example `hl.exe`; do not assume OTHER means game
-- `Focus`: whether the preview window has focus (PREVIEW/OTHER)
-- `Provider`: which GPU backend actually started
+- `CaptureMode=MONITOR/WINDOW` and `CaptureTarget`: confirms the actual WGC source
+- `ForegroundExe`: confirms the foreground app, for example `hl.exe`
+- `WGCFrame/s`: new WGC frames delivered
+- `Readback/s`: completed ROI readbacks
+- `Inference/s`: completed inference requests
+- `InferenceP50/P95/P99/Max`: inference wall-clock latency
+- `InferInputAge` and `InferEndAge`: end-to-end image age
+- `PendingOverwrite/s`: latest-frame mailbox overwrites
+- `ActiveWorkers` and `SupersededResults/s`: one/two request behavior
 
-Using two requests can increase throughput but may worsen game rendering or end-to-end latency.
-The overall goal is stable low-latency detection under a *focused game*, not simply increasing
-the number printed for the scheduler.
+Interpretation:
+- If WINDOW increases WGCFrame/s or Readback/s and lowers age, monitor capture/compositor work may be part of the issue.
+- If WINDOW capture is similar but inference remains slow, whole-monitor capture is unlikely to be the main inference bottleneck.
+- If disabling an actually active scaling feature improves inference while capture mode stays fixed, GPU resource contention is supported.
+- A higher inference count alone is not sufficient; compare P95/P99 and InferEndAge too.
 
-This is detection-only accessibility software. No mouse movement, automatic firing, reading game memory,
-or anti-cheat bypass.
+This is detection-only accessibility research software. It does not move the mouse, fire, read game memory, or bypass anti-cheat.
