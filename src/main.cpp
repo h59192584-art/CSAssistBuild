@@ -205,6 +205,7 @@ class Engine {
     std::unique_ptr<YoloDetector> detector;
     std::unique_ptr<OpenVinoDetector> ovDetector;
     std::unique_ptr<UdpPidSender> controlSender;
+    std::mutex controlMtx; // serialize PID state when OpenVINO uses two inference workers
     std::wstring controlTargetProcess;
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
@@ -618,13 +619,16 @@ class Engine {
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
-                    if(keyHeld&&gameFocused&&aim) {
-                        if(!controlSender->send(aim->first,aim->second,frameW,frameH))
-                            std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
-                        else
-                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
-                    } else {
-                        controlSender->reset();
+                    {
+                        std::lock_guard<std::mutex> controlLock(controlMtx);
+                        if(keyHeld&&gameFocused&&aim) {
+                            if(!controlSender->send(aim->first,aim->second,frameW,frameH))
+                                std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
+                            else
+                                assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                        } else {
+                            controlSender->reset();
+                        }
                     }
                 }
                 requestPreview();
