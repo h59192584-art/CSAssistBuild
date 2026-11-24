@@ -170,6 +170,7 @@ class Engine {
         double preprocessMs;
         double inferenceMs;
         double postprocessMs;
+        double dispatchWaitMs;
     };
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
@@ -185,6 +186,7 @@ class Engine {
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     int inferenceWidth=0,inferenceHeight=0;
     std::chrono::steady_clock::time_point inferenceCapturedAt{};
+    std::chrono::steady_clock::time_point inferenceDispatchedAt{};
     std::atomic<uint64_t> inferenceFrameOverwrites{0};
     std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
@@ -382,6 +384,7 @@ class Engine {
                                 inferenceWidth=static_cast<int>(completedWidth);
                                 inferenceHeight=static_cast<int>(completedHeight);
                                 inferenceCapturedAt=capturedAt;
+                                inferenceDispatchedAt=completedAt;
                                 pendingInference=true;
                             }
                             inferenceCv.notify_one();
@@ -453,6 +456,7 @@ class Engine {
                     inferenceWidth=frameW;
                     inferenceHeight=frameH;
                     inferenceCapturedAt=capturedAt;
+                    inferenceDispatchedAt=clock::now();
                     pendingInference=true;
                 }
                 inferenceCv.notify_one();
@@ -483,6 +487,7 @@ class Engine {
             std::shared_ptr<const std::vector<uint8_t>> framePixels;
             int frameW=0,frameH=0;
             clock::time_point capturedAt{};
+            clock::time_point dispatchedAt{};
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
                 inferenceCv.wait(lock,[this] {
@@ -493,6 +498,7 @@ class Engine {
                 frameW=inferenceWidth;
                 frameH=inferenceHeight;
                 capturedAt=inferenceCapturedAt;
+                dispatchedAt=inferenceDispatchedAt;
                 pendingInference=false;
             }
 
@@ -503,6 +509,8 @@ class Engine {
                 const auto inferStart=clock::now();
                 stats.frameAgeMs=static_cast<float>(
                     std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
+                const double dispatchWaitMs=std::chrono::duration<double,std::milli>(
+                    inferStart-dispatchedAt).count();
                 auto results=ovDetector
                     ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
                     : detector->infer(*framePixels,frameW,frameH,stats);
@@ -524,7 +532,7 @@ class Engine {
                     }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
-                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs});
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs});
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
                         inferenceSamples.pop_front();
@@ -889,14 +897,16 @@ public:
                 for(const auto& sample:inferenceRunSamples)
                     if(sample.when>=cutoff)recentSamples.push_back(sample);
             }
-            std::vector<double> prepTimes,runTimes,postTimes;
+            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes;
             prepTimes.reserve(recentSamples.size());
             runTimes.reserve(recentSamples.size());
             postTimes.reserve(recentSamples.size());
+            dispatchWaitTimes.reserve(recentSamples.size());
             for(const auto& sample:recentSamples) {
                 prepTimes.push_back(sample.preprocessMs);
                 runTimes.push_back(sample.inferenceMs);
                 postTimes.push_back(sample.postprocessMs);
+                dispatchWaitTimes.push_back(sample.dispatchWaitMs);
             }
             auto percentile=[](std::vector<double> values,double q) {
                 if(values.empty())return 0.0;
@@ -917,6 +927,9 @@ public:
             const double runMax=maximum(runTimes);
             const double postP95=percentile(postTimes,0.95);
             const double postMax=maximum(postTimes);
+            const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
+            const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
+            const double dispatchWaitMax=maximum(dispatchWaitTimes);
             static bool logInitialized=false;
             static std::ofstream perfLog;
             if(!logInitialized) {
@@ -952,7 +965,7 @@ public:
                 <<" | ActiveWorkers="<<inferenceWorkerCount
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
                 <<" | WGCBufferCount="<<wgcBufferCount
-                <<" | SchedulerTick/s="<<(eventDispatch?0:consumerCount)
+                <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
                 <<" | WGCSubmitAvg="<<ms<<"ms"
