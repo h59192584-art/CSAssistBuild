@@ -1,0 +1,7 @@
+{
+  "sender_ip": "192.168.77.1",
+  "receiver_ip": "192.168.77.2",
+  "port": 46792,
+  "serial_port": "COM9",
+  "serial_baud": 4000000
+}
