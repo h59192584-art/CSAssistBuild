@@ -1,4 +1,7 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 // V1.24: no zero-delta network packets; optional max-step cap (0 = unlimited).
 // Direct-cable LAN packet: CSCTRL2|sequence|dx|dy|sender_unix_ms.
 // No firing, keyboard injection, process memory inspection or anti-cheat interaction.
