@@ -609,7 +609,7 @@ class Engine {
                     }
                 }
 
-                // Global RMB: deliberately no GetForegroundWindow/process-name check.
+                // Global RMB: deliberately no foreground-window or process-name gate.
                 if(controlSender && isLatest) {
                     const bool keyHeld=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
                     assistHotkeyDown.store(keyHeld,std::memory_order_relaxed);
@@ -881,25 +881,6 @@ public:
                  <<" | no foreground/process gate"
                  <<" | destination="<<ip<<":"<<port
                  <<" | output clamp="<<settings.maxMove<<std::endl;
-    }
-    static std::string foregroundProcessName() {
-        const HWND foreground=GetForegroundWindow();
-        if(!foreground)return "NONE";
-        DWORD pid=0;
-        GetWindowThreadProcessId(foreground,&pid);
-        if(!pid)return "UNKNOWN";
-        HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
-        if(!proc)return "PID:"+std::to_string(pid);
-        wchar_t filename[1024]{};
-        DWORD chars=static_cast<DWORD>(std::size(filename));
-        const BOOL ok=QueryFullProcessImageNameW(proc,0,filename,&chars);
-        CloseHandle(proc);
-        if(!ok)return "PID:"+std::to_string(pid);
-        try {
-            return std::filesystem::path(filename).filename().string();
-        } catch(...) {
-            return "PID:"+std::to_string(pid);
-        }
     }
     void title() {
         int w,h,r;
