@@ -47,3 +47,11 @@ add_custom_command(TARGET WGCMonitorROI POST_BUILD
 add_custom_command(TARGET WGCMonitorROI POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy
     "${DML_RUNTIME_DLL}" "$<TARGET_FILE_DIR:WGCMonitorROI>/DirectML.dll")
+
+# V1.24 regression tests for PID output and the CSCTRL2 UDP sender.
+add_executable(pid_udp_tests tests/pid_udp_tests.cpp src/pid_udp.h)
+target_compile_features(pid_udp_tests PRIVATE cxx_std_20)
+target_compile_options(pid_udp_tests PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(pid_udp_tests PRIVATE ws2_32)
+enable_testing()
+add_test(NAME pid_udp_zero_suppression COMMAND pid_udp_tests)
