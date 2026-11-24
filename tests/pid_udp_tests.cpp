@@ -61,7 +61,7 @@ int main() {
         assert(sender.lastDx()==0 && sender.lastDy()==0);
         assert(!hasPacket(receiver,80));
 
-        // With maxMove=0, a 92 px error and Kp=0.12 produces 11 px,
+        // With maxMove=0, a 92 px error and Kp=0.5 produces 46 px,
         // exceeding the previous arbitrary +/-30 receiver restriction.
         const auto moved=sender.send(300.0,208.0,416,416);
         assert(moved==UdpSendResult::Sent);
