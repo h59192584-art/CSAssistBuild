@@ -1027,7 +1027,7 @@ public:
             perfLine<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
-                <<" | ConsumerTick/s="<<consumerCount
+                <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
                 <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
                 <<" | InferEndAge="<<inferEndAge<<"ms"
