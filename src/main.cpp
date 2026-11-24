@@ -107,7 +107,7 @@ void printTopLevelWindows() {
         std::wcout<<L"  PID="<<w.pid<<L"  "<<w.process<<L"  "
             <<(rc.right-rc.left)<<L"x"<<(rc.bottom-rc.top)
             <<L"  HWND=0x"<<std::hex<<reinterpret_cast<uintptr_t>(w.hwnd)<<std::dec
-            <<L"  title=\""<<w.title<<L"\"\n";
+            <<L"  title=["<<w.title<<L"]"<<std::endl;
     }
 }
 std::string wideToUtf8(const std::wstring& value) {
@@ -115,7 +115,7 @@ std::string wideToUtf8(const std::wstring& value) {
     const int count=WideCharToMultiByte(CP_UTF8,0,value.data(),
         static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
     if(count<=0)return {};
-    std::string result(static_cast<size_t>(count),'\0');
+    std::string result(static_cast<size_t>(count),char(0));
     WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),
         result.data(),count,nullptr,nullptr);
     return result;
