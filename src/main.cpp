@@ -125,12 +125,11 @@ std::string wideToUtf8(const std::wstring& value) {
     return result;
 }
 
-enum class RmbInputSource : int { RawInput=0, LowLevelHook=1, AsyncPoll=2 };
+enum class RmbInputSource : int { RawInput=0, LowLevelHook=1 };
 const char* rmbInputSourceName(RmbInputSource source) {
     switch(source) {
     case RmbInputSource::RawInput: return "RAWINPUT";
     case RmbInputSource::LowLevelHook: return "LLHOOK";
-    case RmbInputSource::AsyncPoll: return "ASYNC_POLL";
     }
     return "UNKNOWN";
 }
@@ -221,15 +220,21 @@ class Engine {
     std::mutex controlMtx;
     std::optional<std::pair<double,double>> latestAimPoint;
     int latestAimClass=-1;
+    std::mutex targetSelectionMtx;
+    int lockedTargetClass=-1;
+    double lockedTargetX=0.0,lockedTargetY=0.0;
+    std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
     std::atomic<bool> assistTargetFound{false};
     std::atomic<int> assistTargetClass{-1};
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
-    std::atomic<uint64_t> assistNoTargetPackets{0},assistSendFailures{0};
+    std::atomic<uint64_t> assistNoTargetPackets{0},assistNoMoveSuppressed{0};
+    std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
+    std::atomic<double> assistPidRawX{0.0},assistPidRawY{0.0};
+    std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
-    std::atomic<uint64_t> assistAsyncDownEvents{0},assistAsyncUpEvents{0};
     std::atomic<int> assistLastInputSource{0};
     std::atomic<bool> assistConfigured{false};
 
@@ -551,27 +556,50 @@ class Engine {
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
 
-                // Nearest body/head candidate; all non-target classes are ignored.
+                // Priority-first target selection with same-class spatial lock.
                 std::optional<std::pair<double,double>> aim;
                 std::optional<std::pair<double,double>> previewAim;
                 int aimClass=-1;
                 double aimErrorX=0.0,aimErrorY=0.0;
                 float aimConfidence=-1.0f;
-                double bestDistance=std::numeric_limits<double>::infinity();
+                int bestPriority=std::numeric_limits<int>::max();
+                double bestMetric=std::numeric_limits<double>::infinity();
                 if(controlSender) {
                     const auto& cfg=controlSender->settings();
+                    int previousClass=-1;
+                    double previousX=208.0,previousY=208.0;
+                    bool lockValid=false;
+                    {
+                        std::lock_guard<std::mutex> lock(targetSelectionMtx);
+                        lockValid=lockedTargetClass>=0 &&
+                            done-lockedTargetAt<std::chrono::milliseconds(180);
+                        if(lockValid) {
+                            previousClass=lockedTargetClass;
+                            previousX=lockedTargetX;
+                            previousY=lockedTargetY;
+                        }
+                    }
                     for(const auto& det:results) {
+                        if(det.classId==1&&!cfg.enableHead)continue;
+                        if(det.classId==0&&!cfg.enableBody)continue;
                         if(det.classId!=0&&det.classId!=1)continue;
-                        if(det.confidence<cfg.minConfidence)continue;
+                        if(!std::isfinite(det.confidence)||det.confidence<cfg.minConfidence)continue;
+                        const int priority=(det.classId==1)?cfg.headPriority:cfg.bodyPriority;
                         const double centerX=(det.x1+det.x2)*0.5;
                         const double targetY=det.y1+(det.y2-det.y1)*
                             (det.classId==1?cfg.headY:cfg.bodyY);
+                        if(!std::isfinite(centerX)||!std::isfinite(targetY))continue;
                         const double dx=centerX-208.0,dy=targetY-208.0;
-                        const double distance=dx*dx+dy*dy;
-                        const bool closer=distance<bestDistance-1e-9;
-                        const bool tied=std::abs(distance-bestDistance)<=1e-9;
-                        if(closer||(tied&&det.confidence>aimConfidence)) {
-                            bestDistance=distance;
+                        const bool sameLockedClass=lockValid&&det.classId==previousClass;
+                        const double mx=sameLockedClass?centerX-previousX:dx;
+                        const double my=sameLockedClass?targetY-previousY:dy;
+                        const double metric=mx*mx+my*my;
+                        const bool betterPriority=priority<bestPriority;
+                        const bool betterSamePriority=priority==bestPriority&&metric<bestMetric-1e-9;
+                        const bool tied=priority==bestPriority&&std::abs(metric-bestMetric)<=1e-9;
+                        if(betterPriority||betterSamePriority||(tied&&det.confidence>aimConfidence)) {
+                            bestPriority=priority;
+                            bestMetric=metric;
                             aimConfidence=det.confidence;
                             aimClass=det.classId;
                             aimErrorX=dx;
@@ -579,6 +607,13 @@ class Engine {
                             previewAim=std::make_pair(centerX,targetY);
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
+                    }
+                    if(aim&&previewAim) {
+                        std::lock_guard<std::mutex> lock(targetSelectionMtx);
+                        lockedTargetClass=aimClass;
+                        lockedTargetX=previewAim->first;
+                        lockedTargetY=previewAim->second;
+                        lockedTargetAt=done;
                     }
                 }
 
@@ -623,35 +658,37 @@ class Engine {
                     }
                 }
 
-                // Global RMB: deliberately no foreground-window or process-name gate.
+                // Fail-closed output: held right button + fresh target + non-zero
+                // quantized PID movement are all required before a UDP datagram.
                 if(controlSender && isLatest) {
-                    // Updated directly by WM_INPUT, independent of foreground focus
-                    // and independent of whether WGC has delivered a new frame.
-                    const bool keyHeld=assistHotkeyDown.load(std::memory_order_relaxed);
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> controlLock(controlMtx);
-                    if(keyHeld) {
-                        bool sent=false;
-                        if(aim) {
-                            sent=controlSender->send(aim->first,aim->second,frameW,frameH);
+                    const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
+                    if(!keyHeld) {
+                        controlSender->reset();
+                    } else if(!aim) {
+                        assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
+                        controlSender->reset();
+                    } else if(endAge>100.0) {
+                        assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
+                        controlSender->reset();
+                    } else {
+                        const auto result=controlSender->send(aim->first,aim->second,frameW,frameH);
+                        assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
+                        assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
+                        assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
+                        assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
+                        if(result==UdpSendResult::Sent) {
+                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                        } else if(result==UdpSendResult::NoMovement) {
+                            assistNoMoveSuppressed.fetch_add(1,std::memory_order_relaxed);
                         } else {
-                            controlSender->reset();
-                            sent=controlSender->send(frameW*0.5,frameH*0.5,frameW,frameH);
-                            if(sent)assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
-                        }
-                        if(!sent) {
                             assistSendFailures.fetch_add(1,std::memory_order_relaxed);
                             std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
-                        } else {
-                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
-                            if(controlSender->lastDx()==0&&controlSender->lastDy()==0)
-                                assistZeroPackets.fetch_add(1,std::memory_order_relaxed);
                         }
-                    } else {
-                        controlSender->reset();
                     }
                 }
                 requestPreview();
@@ -894,7 +931,12 @@ public:
         std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
                  <<" | no foreground/process gate"
                  <<" | destination="<<ip<<":"<<port
-                 <<" | output clamp="<<settings.maxMove<<std::endl;
+                 <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
+                 <<" | head="<<(settings.enableHead?"ON":"OFF")<<"(priority "<<settings.headPriority<<")"
+                 <<" | body="<<(settings.enableBody?"ON":"OFF")<<"(priority "<<settings.bodyPriority<<")"
+                 <<" | Kp="<<settings.kpX<<","<<settings.kpY
+                 <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
+                 <<std::endl;
     }
     void noteRawMouseMessage(){
         assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
@@ -905,12 +947,10 @@ public:
         assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
         if(held) {
             if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
-            else if(source==RmbInputSource::LowLevelHook)assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistAsyncDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
         } else {
             if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
-            else if(source==RmbInputSource::LowLevelHook)assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistAsyncUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
             if(controlSender) {
                 std::lock_guard<std::mutex> lock(controlMtx);
                 controlSender->reset();
@@ -1113,14 +1153,17 @@ public:
                 <<" | RMBDownEvents="<<assistRawDownEvents.load()
                 <<" | RMBUpEvents="<<assistRawUpEvents.load()
                 <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
-                <<" | AsyncRMBDown/Up="<<assistAsyncDownEvents.load()<<"/"<<assistAsyncUpEvents.load()
-                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":(v==3?"ASYNC_POLL":"NONE"));})()
+                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":"NONE");})()
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
                 <<" | UDPPacketsSent="<<assistUpdates.load()
                 <<" | UDPZeroPackets="<<assistZeroPackets.load()
-                <<" | UDPNoTargetHeartbeat="<<assistNoTargetPackets.load()
+                <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
+                <<" | UDPNoMoveSuppressed="<<assistNoMoveSuppressed.load()
+                <<" | UDPStaleTargetSuppressed="<<assistStaleTargetSuppressed.load()
+                <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
+                <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
                 <<" | UDPSendErrors="<<assistSendFailures.load();
             if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
             if(readbackFailed)perfLine<<" | READBACK_ERROR";
@@ -1228,56 +1271,97 @@ public:
     }
 };
 Engine* engine=nullptr;
-HHOOK globalMouseHook=nullptr;
-std::atomic<bool> stopAsyncRmbPoll{true};
-std::thread asyncRmbPollThread;
+std::atomic<bool> globalHookRmbDown{false};
+std::atomic<bool> globalHookReady{false};
+std::atomic<DWORD> globalHookThreadId{0};
+std::atomic<bool> stopInputStateThread{false};
+std::thread globalMouseHookThread;
+std::thread inputStateThread;
+std::mutex globalHookInitMutex;
+std::condition_variable globalHookInitCv;
+bool globalHookInitComplete=false;
 
 LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
-    if(code==HC_ACTION && engine) {
-        if(message==WM_RBUTTONDOWN || message==WM_NCRBUTTONDOWN) {
-            engine->setRmbHeld(true,nullptr,RmbInputSource::LowLevelHook);
-        } else if(message==WM_RBUTTONUP || message==WM_NCRBUTTONUP) {
-            engine->setRmbHeld(false,nullptr,RmbInputSource::LowLevelHook);
-        }
+    // Dedicated hook thread callback: no I/O, locks, logging or PID work.
+    if(code==HC_ACTION) {
+        if(message==WM_RBUTTONDOWN || message==WM_NCRBUTTONDOWN)
+            globalHookRmbDown.store(true,std::memory_order_release);
+        else if(message==WM_RBUTTONUP || message==WM_NCRBUTTONUP)
+            globalHookRmbDown.store(false,std::memory_order_release);
     }
-    return CallNextHookEx(globalMouseHook,code,message,data);
+    return CallNextHookEx(nullptr,code,message,data);
+}
+
+void globalMouseHookThreadMain() {
+    MSG msg{};
+    PeekMessageW(&msg,nullptr,WM_USER,WM_USER,PM_NOREMOVE); // create this thread's message queue
+    globalHookThreadId.store(GetCurrentThreadId(),std::memory_order_release);
+    HHOOK hook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
+    globalHookReady.store(hook!=nullptr,std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(globalHookInitMutex);
+        globalHookInitComplete=true;
+    }
+    globalHookInitCv.notify_all();
+    if(!hook) {
+        std::cerr<<"[INPUT] WH_MOUSE_LL install failed; Win32 error="<<GetLastError()
+                 <<"; using Raw Input fallback."<<std::endl;
+        return;
+    }
+    std::cout<<"[INPUT] WH_MOUSE_LL installed on dedicated message-loop thread."<<std::endl;
+    while(GetMessageW(&msg,nullptr,0,0)>0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    UnhookWindowsHookEx(hook);
+    globalHookReady.store(false,std::memory_order_release);
 }
 
 void stopGlobalRmbFallback() {
-    stopAsyncRmbPoll.store(true,std::memory_order_relaxed);
-    if(asyncRmbPollThread.joinable())asyncRmbPollThread.join();
-    if(globalMouseHook) {
-        UnhookWindowsHookEx(globalMouseHook);
-        globalMouseHook=nullptr;
-    }
+    stopInputStateThread.store(true,std::memory_order_release);
+    if(inputStateThread.joinable())inputStateThread.join();
+    const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
+    if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
+    if(globalMouseHookThread.joinable())globalMouseHookThread.join();
+    globalHookReady.store(false,std::memory_order_release);
+    globalHookThreadId.store(0,std::memory_order_release);
 }
 
-void startGlobalRmbFallback() {
-    globalMouseHook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
-    if(globalMouseHook) {
-        std::cout<<"[INPUT] Global low-level mouse hook installed (WH_MOUSE_LL)."<<std::endl;
-    } else {
-        std::cerr<<"[INPUT] WH_MOUSE_LL install failed; Win32 error="<<GetLastError()<<std::endl;
+bool startGlobalRmbFallback() {
+    {
+        std::lock_guard<std::mutex> lock(globalHookInitMutex);
+        globalHookInitComplete=false;
     }
-
-    stopAsyncRmbPoll.store(false,std::memory_order_relaxed);
-    try {
-        asyncRmbPollThread=std::thread([] {
-            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-            bool lastDown=false;
-            while(!stopAsyncRmbPoll.load(std::memory_order_relaxed)) {
-                const bool down=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
-                if(down!=lastDown && engine)
-                    engine->setRmbHeld(down,nullptr,RmbInputSource::AsyncPoll);
-                lastDown=down;
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
+    globalHookRmbDown.store(false,std::memory_order_release);
+    globalHookReady.store(false,std::memory_order_release);
+    globalHookThreadId.store(0,std::memory_order_release);
+    stopInputStateThread.store(false,std::memory_order_release);
+    globalMouseHookThread=std::thread(globalMouseHookThreadMain);
+    {
+        std::unique_lock<std::mutex> lock(globalHookInitMutex);
+        globalHookInitCv.wait_for(lock,std::chrono::milliseconds(1500),[] {
+            return globalHookInitComplete;
         });
-        std::cout<<"[INPUT] Background GetAsyncKeyState RMB fallback active (2 ms poll)."<<std::endl;
-    } catch(const std::exception& e) {
-        stopAsyncRmbPoll.store(true,std::memory_order_relaxed);
-        std::cerr<<"[INPUT] Async RMB fallback thread failed: "<<e.what()<<std::endl;
     }
+    if(!globalHookReady.load(std::memory_order_acquire)) {
+        if(globalMouseHookThread.joinable())globalMouseHookThread.join();
+        std::cout<<"[INPUT] Active source=RAWINPUT fallback."<<std::endl;
+        return false;
+    }
+    inputStateThread=std::thread([] {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        bool lastDown=false;
+        while(!stopInputStateThread.load(std::memory_order_acquire)) {
+            const bool down=globalHookRmbDown.load(std::memory_order_acquire);
+            if(down!=lastDown && engine)
+                engine->setRmbHeld(down,nullptr,RmbInputSource::LowLevelHook);
+            lastDown=down;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::cout<<"[INPUT] Active source=LLHOOK; Raw Input diagnostic only; no GetAsyncKeyState polling."
+             <<std::endl;
+    return true;
 }
 
 struct GlobalRmbFallbackGuard {
@@ -1314,10 +1398,13 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
                 if(raw->header.dwType==RIM_TYPEMOUSE) {
                     if(engine)engine->noteRawMouseMessage();
                     const USHORT flags=raw->data.mouse.usButtonFlags;
-                    if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_DOWN))
-                        engine->setRmbHeld(true,raw->header.hDevice,RmbInputSource::RawInput);
-                    if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_UP))
-                        engine->setRmbHeld(false,raw->header.hDevice,RmbInputSource::RawInput);
+                    // LLHOOK is authoritative when installed; Raw Input is the fallback.
+                    if(engine&&!globalHookReady.load(std::memory_order_acquire)) {
+                        if(flags&RI_MOUSE_RIGHT_BUTTON_DOWN)
+                            engine->setRmbHeld(true,raw->header.hDevice,RmbInputSource::RawInput);
+                        if(flags&RI_MOUSE_RIGHT_BUTTON_UP)
+                            engine->setRmbHeld(false,raw->header.hDevice,RmbInputSource::RawInput);
+                    }
                 }
             }
         }
@@ -1407,6 +1494,10 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
             else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
             else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
+            else if(a==L"--aim-head-enabled"&&i+1<argc)pidSettings.enableHead=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-body-enabled"&&i+1<argc)pidSettings.enableBody=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-head-priority"&&i+1<argc)pidSettings.headPriority=std::stoi(argv[++i]);
+            else if(a==L"--aim-body-priority"&&i+1<argc)pidSettings.bodyPriority=std::stoi(argv[++i]);
             else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
@@ -1495,11 +1586,13 @@ int wmain(int argc,wchar_t** argv) {
             e.configureUdp(udpIp,udpPort,pidSettings);
             if(!registerGlobalRawMouse(window))
                 throw std::runtime_error("Could not register global Raw Input mouse listener. Check the Windows input subsystem and run the program normally (not as a service).");
-            startGlobalRmbFallback();
+            const bool hookReady=startGlobalRmbFallback();
+            if(!hookReady)
+                std::cout<<"[INPUT] Control input fallback: RIDEV_INPUTSINK / WM_INPUT."<<std::endl;
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.23] Capture base=V1.15 + WH_MOUSE_LL/GetAsyncKeyState fallback"
+        std::cout<<"[V1.24] Stable input + no-zero-UDP + priority target selector"
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
