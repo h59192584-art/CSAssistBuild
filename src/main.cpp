@@ -665,10 +665,11 @@ class Engine {
     }
 
 public:
-    Engine(int s,int ox,int oy,bool showPreview,int previewHz)
+    Engine(int s,int ox,int oy,bool showPreview,int previewHz,int frameBuffers,bool useEventDispatch)
         :previewEnabled(showPreview),
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
-         size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
+         size(std::clamp(s,64,1440)),offx(ox),offy(oy),
+         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
@@ -731,7 +732,11 @@ public:
         DEVMODEW dm{}; dm.dmSize=sizeof(dm);
         if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
-        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,3,sz);
+        std::cout<<"[PIPELINE] WGCBufferCount="<<wgcBufferCount
+            <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | SharedFrameBuffer=ON"<<std::endl;
+        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(
+            rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,wgcBufferCount,sz);
         session=pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(false);
 
@@ -758,7 +763,8 @@ public:
         readbackThread=std::thread([this]{readbackLoop();});
         for(int id=0;id<inferenceWorkerCount;++id)
             inferenceThreads.emplace_back([this,id]{inferenceLoop(id);});
-        schedulerThread=std::thread([this]{schedulerLoop();});
+        if(!eventDispatch)
+            schedulerThread=std::thread([this]{schedulerLoop();});
     }
     void stop() {
         if(stopping.exchange(true))return;
@@ -940,12 +946,17 @@ public:
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
                 <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
                 <<" | InferEndAge="<<inferEndAge<<"ms"
-                <<" | SchedulerTick/s="<<consumerCount
+                <<" | SchedulerTick/s="<<(eventDispatch?0:consumerCount)
                 <<" | PendingOverwrite/s="<<overwritePerSecond
                 <<" | SupersededResults/s="<<supersededPerSecond
                 <<" | ActiveWorkers="<<inferenceWorkerCount
+                <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
+                <<" | WGCBufferCount="<<wgcBufferCount
+                <<" | SchedulerTick/s="<<(eventDispatch?0:consumerCount)
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
+                <<" | WGCSubmitAvg="<<ms<<"ms"
+                <<" | CallbackWorkAvg="<<callbackWorkMs<<"ms"
                 <<" | Preprocess="<<prep<<"ms"
                 <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
                 <<" | Inference="<<infer<<"ms"
@@ -1088,7 +1099,8 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1;
+        int previewHz=60,ovWorkers=1,wgcBuffers=3;
+        bool eventDispatch=false;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -1110,6 +1122,17 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--cpu")cpu=true;
             else if(a==L"--no-preview")noPreview=true;
             else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
+            else if(a==L"--wgc-buffers"&&i+1<argc) {
+                wgcBuffers=std::stoi(argv[++i]);
+                if(wgcBuffers<1||wgcBuffers>3)
+                    throw std::runtime_error("--wgc-buffers must be 1, 2, or 3");
+            }
+            else if(a==L"--dispatch"&&i+1<argc) {
+                std::wstring mode=lowerWide(argv[++i]);
+                if(mode==L"event")eventDispatch=true;
+                else if(mode==L"poll")eventDispatch=false;
+                else throw std::runtime_error("--dispatch must be event or poll");
+            }
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -1191,9 +1214,11 @@ int wmain(int argc,wchar_t** argv) {
         } else {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
-        Engine e(roi,ox,oy,!noPreview,previewHz);engine=&e;
+        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
+        std::cout<<"[V1.15] Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | WGC buffers="<<wgcBuffers<<" | OpenVINO requests="<<ovWorkers<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
