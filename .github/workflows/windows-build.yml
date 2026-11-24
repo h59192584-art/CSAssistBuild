@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm]
   workflow_dispatch:
 jobs:
   build:
@@ -131,7 +131,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.19 - V1.15 EVENT capture base + background Raw Input RMB + Unicode-safe OpenVINO
+          WGC Monitor ROI V1.20 - V1.15 EVENT + Raw Input + tokenless direct-LAN UDP + Unicode-safe OpenVINO
           Windows 11 x64. Extract all files to ONE folder.
           This complete user package includes cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.
           Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
@@ -146,7 +146,8 @@ jobs:
           Keep the game FPS cap at 120 for every comparison. Start with the four one-request monitor tests.
           Logs automatically save to logs\perf_*.txt and include DispatchMode, WGCBufferCount and DispatchWaitP50/P95/Max.
           All tests use the same 416x416 ROI and the same ONNX model. No compile or Python install required.
-          V1.19 uses Windows Raw Input (RIDEV_INPUTSINK) for global right-button DOWN/UP events, including while the game is foreground. Logs RawMouseMsgs, RMBDownEvents, RMBUpEvents, RMBHeld and UDPPacketsSent.
+          V1.20 uses Windows Raw Input (RIDEV_INPUTSINK) for global right-button DOWN/UP events, including while the game is foreground. Logs RawMouseMsgs, RMBDownEvents, RMBUpEvents, RMBHeld and UDPPacketsSent.
+          Direct Ethernet cable mode: tokenless CSCTRL2 UDP packets, accepted only from the configured sender IPv4. No token prompt.
           OpenVINO reads the ONNX model via std::filesystem::path to avoid Chinese Windows username/path mojibake. OpenVINO failure is now explicit; it will NOT silently switch to DirectML.
           Global right-button accessibility tracking with bounded relative mouse movement over UDP. No auto-fire, game-memory reading, or anti-cheat bypass.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
@@ -202,15 +203,8 @@ jobs:
           @echo off
           setlocal
           cd /d "%~dp0"
-          echo V1.19 global RMB assist: EVENT + 2 WGC buffers + OpenVINO GPU + 1 request.
-          echo Enter the SAME 8-64 character UDP token configured on the receiver PC.
-          set /p "UDP_TOKEN=Receiver UDP token: "
-          if "%UDP_TOKEN%"=="" (
-            echo ERROR: token cannot be empty.
-            pause
-            exit /b 1
-          )
-          WGCMonitorROI.exe --capture monitor --roi 416 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --assist-arm --udp-ip 192.168.77.2 --udp-port 46792 --udp-token "%UDP_TOKEN%" --pid-max 12
+          echo V1.20 global RMB assist: EVENT + 2 WGC buffers + OpenVINO GPU + 1 request.
+          WGCMonitorROI.exe --capture monitor --roi 416 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --assist-arm --udp-ip 192.168.77.2 --udp-port 46792 --pid-max 12
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_CS16_RawInput_RMB.bat") -Encoding ASCII
           @"
@@ -222,6 +216,6 @@ jobs:
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.19-RawInput-OpenVINO-UTF8
+          name: WGCMonitorROI-V1.20-Tokenless-GUI-AutoArm
           path: package/*
           if-no-files-found: error
