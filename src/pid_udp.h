@@ -57,6 +57,7 @@ class UdpPidSender {
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
     std::chrono::steady_clock::time_point lastUpdate_{};
+    int lastDx_=0,lastDy_=0;
 public:
     UdpPidSender(const std::string& ip,int port,const std::string& token,PidSettings settings)
       : token_(token),settings_(settings) {
@@ -83,7 +84,7 @@ public:
     }
     UdpPidSender(const UdpPidSender&)=delete;
     UdpPidSender& operator=(const UdpPidSender&)=delete;
-    void reset(){pidX_.reset();pidY_.reset();lastUpdate_={};}
+    void reset(){pidX_.reset();pidY_.reset();lastUpdate_={};lastDx_=0;lastDy_=0;}
     bool send(double targetX,double targetY,int width,int height){
         using clock=std::chrono::steady_clock;
         const auto now=clock::now();
@@ -96,7 +97,9 @@ public:
             ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_)));
         const int dy=static_cast<int>(std::lround(pidY_.update(
             ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_)));
-        if(dx==0&&dy==0)return true;
+        lastDx_=dx;
+        lastDy_=dy;
+        // Send zero-delta packets too. Receiver records [ZERO / DIAG] and skips km.move.
         const auto unixMs=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         char packet[256]{};
@@ -107,5 +110,7 @@ public:
         return sendto(socket_,packet,n,0,
                       reinterpret_cast<const sockaddr*>(&peer_),sizeof(peer_))==n;
     }
+    int lastDx()const{return lastDx_;}
+    int lastDy()const{return lastDy_;}
     const PidSettings& settings()const{return settings_;}
 };

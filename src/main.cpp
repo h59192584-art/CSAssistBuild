@@ -230,6 +230,12 @@ class Engine {
     std::atomic<int> assistTargetClass{-1};
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
     std::atomic<uint64_t> assistUpdates{0};
+    std::atomic<uint64_t> assistZeroPackets{0},assistNoTargetPackets{0},assistSendFailures{0};
+    std::atomic<bool> assistConfigured{false};
+    std::mutex foregroundCacheMtx;
+    DWORD cachedForegroundPid=0;
+    std::wstring cachedForegroundProcess;
+    std::chrono::steady_clock::time_point foregroundCacheUpdated{};
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
@@ -609,10 +615,10 @@ class Engine {
                     }
                 }
                 if(controlSender && isLatest) {
-                    HWND fg=GetForegroundWindow();
                     const bool keyHeld=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
-                    const bool gameFocused=fg &&
-                        lowerWide(processNameForWindow(fg))==controlTargetProcess;
+                    // Only resolve/check the foreground process while the hotkey is held.
+                    // Process-name lookup is cached by PID, avoiding OpenProcess on every frame.
+                    const bool gameFocused=keyHeld&&isTargetProcessForeground();
                     assistHotkeyDown.store(keyHeld,std::memory_order_relaxed);
                     assistGameFocused.store(gameFocused,std::memory_order_relaxed);
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
@@ -621,11 +627,24 @@ class Engine {
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     {
                         std::lock_guard<std::mutex> controlLock(controlMtx);
-                        if(keyHeld&&gameFocused&&aim) {
-                            if(!controlSender->send(aim->first,aim->second,frameW,frameH))
+                        if(keyHeld&&gameFocused) {
+                            bool sent=false;
+                            if(aim) {
+                                sent=controlSender->send(aim->first,aim->second,frameW,frameH);
+                            } else {
+                                // Zero-delta heartbeat: receiver logs it but skips km.move.
+                                controlSender->reset();
+                                sent=controlSender->send(frameW*0.5,frameH*0.5,frameW,frameH);
+                                if(sent)assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
+                            }
+                            if(!sent) {
+                                assistSendFailures.fetch_add(1,std::memory_order_relaxed);
                                 std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
-                            else
+                            } else {
                                 assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                                if(controlSender->lastDx()==0&&controlSender->lastDy()==0)
+                                    assistZeroPackets.fetch_add(1,std::memory_order_relaxed);
+                            }
                         } else {
                             controlSender->reset();
                         }
@@ -744,6 +763,28 @@ class Engine {
         } catch(...) {
             std::wcerr<<L"WGC frame error\n";
         }
+    }
+
+    // Resolve the foreground executable only when the foreground PID changes,
+    // or periodically to recover from transient process-query failures.
+    // The previous implementation opened the foreground process on every
+    // inference result, adding avoidable work to the single OpenVINO worker.
+    bool isTargetProcessForeground() {
+        const HWND fg=GetForegroundWindow();
+        if(!fg)return false;
+        DWORD pid=0;
+        GetWindowThreadProcessId(fg,&pid);
+        if(!pid)return false;
+        const auto now=std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(foregroundCacheMtx);
+        if(pid!=cachedForegroundPid ||
+           foregroundCacheUpdated.time_since_epoch().count()==0 ||
+           now-foregroundCacheUpdated>std::chrono::milliseconds(750)) {
+            cachedForegroundProcess=processNameForWindow(fg);
+            cachedForegroundPid=pid;
+            foregroundCacheUpdated=now;
+        }
+        return lowerWide(cachedForegroundProcess)==controlTargetProcess;
     }
 
 public:
@@ -869,6 +910,7 @@ public:
                       const PidSettings& settings,const std::wstring& process) {
         controlTargetProcess=lowerWide(process);
         controlSender=std::make_unique<UdpPidSender>(ip,port,token,settings);
+        assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[CONTROL] UDP PID configured: hold RIGHT MOUSE BUTTON in the selected game"
                  <<" | target=nearest body/head aim point to ROI center"
                  <<" | destination="<<ip<<":"<<port
@@ -957,7 +999,8 @@ public:
         std::wstringstream s;
         s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
          <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
-         <<L" | Infer "<<inferCount<<L"/s | Tick "<<consumerCount<<L"/s"
+         <<L" | Infer "<<inferCount<<L"/s | "<<(eventDispatch?L"EventFrame ":L"PollTick ")
+         <<consumerCount<<L"/s"
          <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
          <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
          <<(inferenceFailed?L" | ERROR":L"");
@@ -1039,7 +1082,7 @@ public:
             perfLine<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
-                <<" | ConsumerTick/s="<<consumerCount
+                <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
                 <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
                 <<" | InferEndAge="<<inferEndAge<<"ms"
@@ -1068,6 +1111,7 @@ public:
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | AssistConfigured="<<(assistConfigured.load(std::memory_order_relaxed)?1:0)
                 <<" | AssistHotkey=RMB"
                 <<" | RMBHeld="<<(assistHotkeyDown.load(std::memory_order_relaxed)?1:0)
                 <<" | GameFocused="<<(assistGameFocused.load(std::memory_order_relaxed)?1:0)
@@ -1075,7 +1119,10 @@ public:
                 <<" | TargetClass="<<assistTargetClass.load(std::memory_order_relaxed)
                 <<" | TargetErrorXY="<<assistErrorX.load(std::memory_order_relaxed)
                     <<","<<assistErrorY.load(std::memory_order_relaxed)
-                <<" | ControlUpdates="<<assistUpdates.load(std::memory_order_relaxed)
+                <<" | UDPPacketsSent="<<assistUpdates.load(std::memory_order_relaxed)
+                <<" | UDPZeroPackets="<<assistZeroPackets.load(std::memory_order_relaxed)
+                <<" | UDPNoTargetHeartbeat="<<assistNoTargetPackets.load(std::memory_order_relaxed)
+                <<" | UDPSendErrors="<<assistSendFailures.load(std::memory_order_relaxed)
                 <<" | CaptureMode="<<captureModeName
                 <<" | CaptureTarget="<<captureTargetName
                 <<" | ForegroundExe="<<foregroundProcessName()

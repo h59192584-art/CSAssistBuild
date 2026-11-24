@@ -131,7 +131,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.17 - Right mouse hold / nearest-center accessibility tracking
+          WGC Monitor ROI V1.17.1 - UDP zero-heartbeat and event diagnostics
           Windows 11 x64. Extract all files to ONE folder.
           This complete user package includes cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.
           Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
@@ -205,6 +205,6 @@ jobs:
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.17-RMB-NearestCenter
+          name: WGCMonitorROI-V1.17.1-UDP-Diagnostics
           path: package/*
           if-no-files-found: error
