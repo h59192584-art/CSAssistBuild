@@ -131,46 +131,61 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.13 - Intel OpenVINO 1-vs-2 requests
+          WGC Monitor ROI V1.14 - Monitor vs Game Window WGC
           Windows 11 x64. Extract all files to ONE folder.
           Copy your cs1.6-26s-416-fp16.onnx model into this folder beside WGCMonitorROI.exe.
-          Run_OpenVINO_1Request.bat: baseline one-request low-latency OpenVINO.
-          Run_OpenVINO_2Requests.bat: experimental two-request throughput OpenVINO.
-          Run_OpenVINO_2Requests_NoPreview.bat: two requests without preview window.
-          Run_DirectML.bat: previous baseline provider.
-          If the game stutters with two requests, stop it and use one request instead.
-          Keep all DLL and XML files together; do not move only the EXE.
+          Run_Monitor_1Request.bat: capture the whole monitor, one OpenVINO request (baseline).
+          Run_Window_1Request.bat: capture the CS 1.6 hl.exe window directly, one request.
+          Run_Monitor_2Requests.bat: monitor capture, experimental two requests.
+          Run_Window_2Requests.bat: game-window capture, experimental two requests.
+          Run_ListWindows.bat: list visible window process names if hl.exe is not detected.
+          Run_DirectML_Monitor.bat: monitor capture using DirectML.
+          Window mode auto-selects the largest visible non-minimized hl.exe window.
+          If your game process name differs, edit the BAT and replace hl.exe with the name shown by Run_ListWindows.bat.
+          Compare monitor and window modes with the same game scene and one request first.
           Performance records are automatically saved to logs\perf_*.txt.
-          Model is NOT included; copy the existing file from V1.12.
+          Model is NOT included; copy the existing file from V1.13.
           This is a detection-only prototype; no mouse movement or firing.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --backend openvino --ov-requests 1
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_1Request.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_1Request.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --backend openvino --ov-requests 2
+          WGCMonitorROI.exe --capture window --window-process hl.exe --backend openvino --ov-requests 1
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_2Requests.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Window_1Request.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --backend openvino --ov-requests 2 --no-preview
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 2
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_2Requests_NoPreview.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_2Requests.bat") -Encoding ASCII
           @"
           @echo off
           cd /d "%~dp0"
-          WGCMonitorROI.exe --backend directml --dml-queue normal
+          WGCMonitorROI.exe --capture window --window-process hl.exe --backend openvino --ov-requests 2
           pause
-          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML.bat") -Encoding ASCII
+          "@ | Set-Content -Path (Join-Path $stage "Run_Window_2Requests.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --list-windows
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ListWindows.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor.bat") -Encoding ASCII
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.13-OpenVINO-1vs2-Requests
+          name: WGCMonitorROI-V1.14-Monitor-vs-Window-WGC
           path: package/*
           if-no-files-found: error
