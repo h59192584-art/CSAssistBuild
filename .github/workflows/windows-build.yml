@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid]
   workflow_dispatch:
 jobs:
   build:
@@ -82,6 +82,10 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: Run V1.24 PID/UDP regression tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
       - name: Verify OpenVINO GPU and ONNX plugin binaries
         shell: pwsh
         run: |
@@ -131,7 +135,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.23 - V1.15 EVENT + Raw Input + WH_MOUSE_LL/GetAsyncKeyState fallback + tokenless direct-LAN UDP
+          WGC Monitor ROI V1.24 - dedicated WH_MOUSE_LL + Raw Input fallback + zero-suppressed CSCTRL2 UDP + priority target selector
           Windows 11 x64. Extract all files to ONE folder.
           This complete user package includes cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.
           Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
@@ -146,7 +150,7 @@ jobs:
           Keep the game FPS cap at 120 for every comparison. Start with the four one-request monitor tests.
           Logs automatically save to logs\perf_*.txt and include DispatchMode, WGCBufferCount and DispatchWaitP50/P95/Max.
           All tests use the same 416x416 ROI and the same ONNX model. No compile or Python install required.
-          V1.23 keeps V1.19's RIDEV_INPUTSINK/WM_INPUT path and adds WH_MOUSE_LL plus a 2 ms GetAsyncKeyState fallback. The fallback never blocks mouse events and has no game-focus gate. Logs source-specific right-button transitions.
+          V1.24 uses a dedicated WH_MOUSE_LL message-loop thread as the sole authoritative input source, with RIDEV_INPUTSINK/WM_INPUT as fallback only. Hook callback performs only an atomic state update. No GetAsyncKeyState polling in the control path. Target selector supports independent head/body toggles and priority. No-target, stale-target and zero-movement conditions suppress UDP sends.
           Direct Ethernet cable mode: tokenless CSCTRL2 UDP packets, accepted only from the configured sender IPv4. No token prompt.
           OpenVINO reads the ONNX model via std::filesystem::path to avoid Chinese Windows username/path mojibake. OpenVINO failure is now explicit; it will NOT silently switch to DirectML.
           Global right-button accessibility tracking with bounded relative mouse movement over UDP. No auto-fire, game-memory reading, or anti-cheat bypass.
@@ -204,7 +208,7 @@ jobs:
           setlocal
           cd /d "%~dp0"
           echo V1.20 global RMB assist: EVENT + 2 WGC buffers + OpenVINO GPU + 1 request.
-          WGCMonitorROI.exe --capture monitor --roi 416 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --assist-arm --udp-ip 192.168.77.2 --udp-port 46792 --pid-max 12
+          WGCMonitorROI.exe --capture monitor --roi 416 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --assist-arm --udp-ip 192.168.77.2 --udp-port 46792 --pid-max 0 --pid-smooth 0.45 --aim-head-enabled 1 --aim-body-enabled 1 --aim-head-priority 1 --aim-body-priority 2
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_CS16_RawInput_RMB.bat") -Encoding ASCII
           @"
@@ -213,9 +217,48 @@ jobs:
           WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
+      - name: Stage V1.24 host/receiver UI and source archive
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "package"
+          $hostStage = Join-Path $stage "Host"
+          $receiverStage = Join-Path $stage "Receiver"
+          New-Item -ItemType Directory -Force -Path $hostStage,$receiverStage | Out-Null
+          # The root package contains the built EXE, DLLs and legacy test launchers.
+          # Copy those runtime files beside the host GUI so its relative paths resolve.
+          Get-ChildItem $stage -File | Copy-Item -Destination $hostStage -Force
+          Remove-Item (Join-Path $hostStage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
+          Copy-Item "Host\\*" $hostStage -Recurse -Force
+          Copy-Item "Receiver\\*" $receiverStage -Recurse -Force
+          # Parse-check both PowerShell UIs before publishing the artifact.
+          foreach($scriptPath in @("Host\\MainConsole.ps1","Receiver\\ReceiverConsole.ps1")) {
+            $tokens=$null; $parseErrors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
+            if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
+          }
+          # Keep the complete buildable source and GUI scripts in a separate archive.
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.24-Source"
+          New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
+          Copy-Item "src" $sourceRoot -Recurse -Force
+          Copy-Item "tests" $sourceRoot -Recurse -Force
+          Copy-Item "Host" $sourceRoot -Recurse -Force
+          Copy-Item "Receiver" $sourceRoot -Recurse -Force
+          Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\\workflows") | Out-Null
+          Copy-Item ".github\\workflows\\windows-build.yml" (Join-Path $sourceRoot ".github\\workflows\\windows-build.yml") -Force
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.24-Source.zip"
+          Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
+          Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: WGCMonitorROI-V1.23-GlobalMouseFallback
+          name: CSAssist-V1.24-Complete-Build
           path: package/*
+          if-no-files-found: error
+      - name: Upload V1.24 source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: CSAssist-V1.24-Source
+          path: CSAssist-V1.24-Source.zip
           if-no-files-found: error
