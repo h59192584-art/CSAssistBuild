@@ -88,6 +88,7 @@ class UdpPidSender {
     SOCKET socket_=INVALID_SOCKET;
     sockaddr_in peer_{};
     uint64_t sequence_=0;
+    uint64_t packetsSent_=0;
     bool active_=false;
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
@@ -193,9 +194,14 @@ public:
 
         const int sent=sendto(socket_,packet,n,0,
             reinterpret_cast<const sockaddr*>(&peer_),sizeof(peer_));
-        return sent==n?UdpSendResult::Sent:UdpSendResult::Failed;
+        if(sent==n) {
+            ++packetsSent_;
+            return UdpSendResult::Sent;
+        }
+        return UdpSendResult::Failed;
     }
 
+    uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}
     int lastDy()const{return lastDy_;}
     double lastErrorX()const{return lastErrorX_;}
