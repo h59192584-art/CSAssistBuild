@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cwctype>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -49,6 +50,77 @@ std::vector<Monitor> monitors() {
     },reinterpret_cast<LPARAM>(&m));
     return m;
 }
+
+struct WindowCandidate {
+    HWND hwnd{};
+    DWORD pid{};
+    std::wstring title;
+    std::wstring process;
+    long long area=0;
+};
+std::wstring lowerWide(std::wstring value) {
+    std::transform(value.begin(),value.end(),value.begin(),
+        [](wchar_t ch){return static_cast<wchar_t>(std::towlower(ch));});
+    return value;
+}
+std::wstring processNameForWindow(HWND hwnd) {
+    DWORD pid=0;
+    GetWindowThreadProcessId(hwnd,&pid);
+    if(!pid)return L"";
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process)return L"";
+    wchar_t path[32768]{};
+    DWORD chars=static_cast<DWORD>(std::size(path));
+    const BOOL ok=QueryFullProcessImageNameW(process,0,path,&chars);
+    CloseHandle(process);
+    if(!ok)return L"";
+    return std::filesystem::path(path).filename().wstring();
+}
+std::vector<WindowCandidate> enumerateTopLevelWindows() {
+    std::vector<WindowCandidate> result;
+    EnumWindows([](HWND hwnd,LPARAM param)->BOOL {
+        if(!IsWindowVisible(hwnd)||IsIconic(hwnd)||GetWindow(hwnd,GW_OWNER))return TRUE;
+        wchar_t title[512]{};
+        if(GetWindowTextW(hwnd,title,static_cast<int>(std::size(title)))<=0)return TRUE;
+        RECT rc{};
+        if(!GetClientRect(hwnd,&rc))return TRUE;
+        const long long width=std::max<LONG>(0,rc.right-rc.left);
+        const long long height=std::max<LONG>(0,rc.bottom-rc.top);
+        if(width==0||height==0)return TRUE;
+        WindowCandidate candidate;
+        candidate.hwnd=hwnd;
+        GetWindowThreadProcessId(hwnd,&candidate.pid);
+        candidate.title=title;
+        candidate.process=processNameForWindow(hwnd);
+        candidate.area=width*height;
+        reinterpret_cast<std::vector<WindowCandidate>*>(param)->push_back(std::move(candidate));
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&result));
+    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.area>b.area;});
+    return result;
+}
+void printTopLevelWindows() {
+    const auto windows=enumerateTopLevelWindows();
+    std::wcout<<L"Visible top-level windows (largest first):\\n";
+    for(const auto& w:windows) {
+        RECT rc{};GetClientRect(w.hwnd,&rc);
+        std::wcout<<L"  PID="<<w.pid<<L"  "<<w.process<<L"  "
+            <<(rc.right-rc.left)<<L"x"<<(rc.bottom-rc.top)
+            <<L"  HWND=0x"<<std::hex<<reinterpret_cast<uintptr_t>(w.hwnd)<<std::dec
+            <<L"  title=\\""<<w.title<<L"\\"\\n";
+    }
+}
+std::string wideToUtf8(const std::wstring& value) {
+    if(value.empty())return {};
+    const int count=WideCharToMultiByte(CP_UTF8,0,value.data(),
+        static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
+    if(count<=0)return {};
+    std::string result(static_cast<size_t>(count),'\\0');
+    WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),
+        result.data(),count,nullptr,nullptr);
+    return result;
+}
+
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
@@ -127,6 +199,8 @@ class Engine {
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
     std::string preprocessPathName="not initialized";
+    std::string captureModeName="MONITOR";
+    std::string captureTargetName="Primary monitor";
     std::deque<std::chrono::steady_clock::time_point> inferenceSamples;
     double preprocessAvgMs=0,inferenceAvgMs=0,postprocessAvgMs=0;
     double inferenceMaxMs=0,inferenceFrameAgeMs=0,inferenceEndAgeMs=0;
@@ -571,8 +645,10 @@ public:
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
          size(std::clamp(s,64,1440)),offx(ox),offy(oy){}
     ~Engine(){stop();}
-    void start(HWND h,Monitor const& monitor,const std::filesystem::path& modelPath,
-        bool forceCpu,bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers) {
+    void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
+        const std::wstring& targetTitle,const std::wstring& targetProcess,
+        const std::filesystem::path& modelPath,bool forceCpu,
+        bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -605,8 +681,28 @@ public:
         std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
         std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416, output 1x300x6. Internal precision is backend-selected."<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-        check_hresult(factory->CreateForMonitor(monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+        if(captureWindow) {
+            if(!targetWindow||!IsWindow(targetWindow))
+                throw std::runtime_error("The selected game window no longer exists.");
+            if(IsIconic(targetWindow))
+                throw std::runtime_error("The game window is minimized. Restore it before window capture.");
+            check_hresult(factory->CreateForWindow(
+                targetWindow,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+            captureModeName="WINDOW";
+            captureTargetName=wideToUtf8(targetProcess+L" | "+targetTitle);
+            std::wcout<<L"[WGC] Capturing game window: "<<targetProcess
+                <<L" | "<<targetTitle<<L"\n";
+        } else {
+            check_hresult(factory->CreateForMonitor(
+                monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+            captureModeName="MONITOR";
+            captureTargetName=wideToUtf8(monitor.name);
+            std::wcout<<L"[WGC] Capturing full monitor: "<<monitor.name<<L"\n";
+        }
         auto sz=item.Size();
+        if(sz.Width==0||sz.Height==0)
+            throw std::runtime_error("WGC capture target has zero size.");
+        std::wcout<<L"[WGC] Source size: "<<sz.Width<<L"x"<<sz.Height<<L"\n";
         DEVMODEW dm{}; dm.dmSize=sizeof(dm);
         if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
@@ -839,6 +935,8 @@ public:
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | CaptureMode="<<captureModeName
+                <<" | CaptureTarget="<<captureTargetName
                 <<" | ForegroundExe="<<foregroundProcessName()
                 <<" | Focus="<<(GetForegroundWindow()==wnd?"PREVIEW":"OTHER")
                 <<" | Provider="<<providerName
@@ -956,12 +1054,23 @@ int wmain(int argc,wchar_t** argv) {
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false,cpu=false,highPriorityDmlQueue=false,preferOpenVino=true,noPreview=false;
+        bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
+             preferOpenVino=true,noPreview=false,captureWindow=false;
+        std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
             if(a==L"--list-monitors")list=true;
+            else if(a==L"--list-windows")listWindows=true;
+            else if(a==L"--capture"&&i+1<argc) {
+                captureMode=lowerWide(argv[++i]);
+                if(captureMode==L"window")captureWindow=true;
+                else if(captureMode==L"monitor")captureWindow=false;
+                else throw std::runtime_error("--capture must be monitor or window");
+            }
+            else if(a==L"--window-process"&&i+1<argc)windowProcess=argv[++i];
+            else if(a==L"--window-title"&&i+1<argc)windowTitle=argv[++i];
             else if(a==L"--monitor"&&i+1<argc)monitor=std::stoi(argv[++i]);
             else if(a==L"--roi"&&i+1<argc)roi=std::stoi(argv[++i]);
             else if(a==L"--offset-x"&&i+1<argc)ox=std::stoi(argv[++i]);
@@ -993,7 +1102,45 @@ int wmain(int argc,wchar_t** argv) {
             std::wcout<<i<<L": "<<ms[i].name<<L" "<<ms[i].r.right-ms[i].r.left<<L"x"
                 <<ms[i].r.bottom-ms[i].r.top<<(ms[i].primary?L" [primary]":L"")<<L"\n";
         if(list)return 0;
-        if(monitor<0||monitor>=static_cast<int>(ms.size()))throw std::runtime_error("Bad monitor index");
+        if(listWindows) {
+            printTopLevelWindows();
+            return 0;
+        }
+        if(monitor<0||monitor>=static_cast<int>(ms.size()))
+            throw std::runtime_error("Bad monitor index");
+
+        HWND targetWindow=nullptr;
+        std::wstring targetTitle,targetProcess;
+        Monitor captureMonitor=ms[monitor];
+        if(captureWindow) {
+            auto candidates=enumerateTopLevelWindows();
+            const auto wantedProcess=lowerWide(windowProcess);
+            const auto wantedTitle=lowerWide(windowTitle);
+            auto found=std::find_if(candidates.begin(),candidates.end(),[&](const WindowCandidate& w) {
+                const bool processMatches=lowerWide(w.process)==wantedProcess;
+                const bool titleMatches=wantedTitle.empty()||
+                    lowerWide(w.title).find(wantedTitle)!=std::wstring::npos;
+                return processMatches&&titleMatches;
+            });
+            if(found==candidates.end()) {
+                std::wcerr<<L"[WGC] Could not find a visible window for process "
+                    <<windowProcess<<L". Available windows:\n";
+                printTopLevelWindows();
+                throw std::runtime_error(
+                    "Game window not found. Run CS 1.6 first; use --list-windows to check its process name.");
+            }
+            targetWindow=found->hwnd;
+            targetTitle=found->title;
+            targetProcess=found->process;
+            const HMONITOR targetMonitor=MonitorFromWindow(targetWindow,MONITOR_DEFAULTTONEAREST);
+            const auto monitorIt=std::find_if(ms.begin(),ms.end(),
+                [&](const Monitor& m){return m.h==targetMonitor;});
+            if(monitorIt==ms.end())
+                throw std::runtime_error("Could not identify the monitor containing the game window.");
+            captureMonitor=*monitorIt;
+            std::wcout<<L"[WGC] Selected largest matching game window: "
+                <<targetProcess<<L" | "<<targetTitle<<L"\n";
+        }
         const wchar_t* cls=L"WGCMonitorROIWindow";
         WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -1014,7 +1161,8 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz);engine=&e;
-        e.start(window,ms[monitor],modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
+        e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
+            modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
