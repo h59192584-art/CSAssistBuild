@@ -1,89 +1,42 @@
-# WGC Monitor ROI V1.15 — Event dispatch and WGC frame-pool A/B
+# WGC Monitor ROI V1.17 — Right-button hold / nearest-center tracking
 
-Windows 11 x64 detection prototype for Intel Arc: Windows Graphics Capture (WGC), D3D11 ROI crop,
-AVX2 preprocessing, OpenVINO GPU inference, and automatic per-second performance logs.
+Windows 11 x64 accessibility prototype for Intel Arc: WGC ROI capture, D3D11 asynchronous readback,
+AVX2 preprocessing, OpenVINO GPU inference, and optional UDP delivery of bounded relative mouse deltas
+to a separately connected MAKCU-compatible receiver.
 
-## Why V1.15
+## V1.17 behavior
 
-The user's controlled test showed that limiting the game to 120 FPS raised OpenVINO throughput from
-about 35–50/s to about 60–70/s. This strongly suggests that sharing GPU resources with game rendering
-matters, but does not by itself prove the exact GPU bottleneck.
+- Hold the RIGHT MOUSE BUTTON while the configured game process is the foreground window to
+  enable continuous target tracking. Releasing the button resets both PID axes.
+- The candidate selector considers only model classes 0 (body) and 1 (head). Other classes,
+  including teammates, are ignored.
+- Head and body candidates are compared together. The selected target is the candidate whose
+  configured aim point is closest to the 416x416 ROI center. Confidence is used only as a tie-breaker.
+- Preview draws a red marker and identifies the selected candidate as HEAD or BODY.
+- Per-second performance logs include RMBHeld, GameFocused, TargetFound, TargetClass,
+  TargetErrorXY, and ControlUpdates.
+- The selected foreground process defaults to hl.exe (Counter-Strike 1.6). It can be changed in
+  the host GUI. Tracking is disabled if a different process is foreground.
+- The existing WGC event-dispatch pipeline, configurable WGC frame-pool depth, OpenVINO GPU,
+  one-request inference, and UDP packet format are retained.
 
-The user also supplied C++ screenshot projects. The useful WGC idea in the high-performance capture
-source was a small frame-pool depth (it used one buffer), but its readback path busy-waits on D3D11
-queries. V1.15 borrows the configurable frame-pool-depth experiment, NOT its busy-wait loop.
-DXGI Desktop Duplication is intentionally not added; WGC remains the capture API.
+## Safety and operating scope
 
-## V1.15 changes
+Use only in single-player or a private server where the server owner has explicitly authorized this
+accessibility tool. No automatic firing, keyboard injection, game-memory reading, process injection,
+or anti-cheat bypass is implemented. The receiver retains its independent manual arm switch and
+packet validation. Keep the receiver in simulation mode until the local hardware and serial protocol
+have been verified.
 
-1. Event-driven dispatch (--dispatch event): when an ROI readback completes, it directly notifies
-   the inference worker. It removes the fixed 180 Hz polling scheduler from that mode.
-2. V1.14 polling baseline (--dispatch poll): retains the original 180 Hz scheduler for a fair A/B
-   comparison.
-3. Shared immutable ROI frames: preview and inference now share the same read-only frame buffer
-   rather than copying the entire BGRA ROI at each handoff.
-4. Configurable WGC frame-pool depth (--wgc-buffers 1|2|3): tests WGC buffering independently.
-   The separate D3D11 staging/readback ring remains 3 slots in all tests.
-5. Dispatch wait diagnostics: adds DispatchWaitP50/P95/Max, measuring time from publishing a
-   completed ROI to the inference worker starting it.
-6. Logs DispatchMode, WGCBufferCount, WGCSubmitAvg, and CallbackWorkAvg.
-7. Retains the V1.14 monitor/window capture selector, V1.13 OpenVINO single/dual requests, newest-frame
-   mailbox, stale-result protection, preview exclusion, and 416x416 input.
+## Build and package
 
-## What each test isolates
+The GitHub Actions Windows x64 workflow builds the native executable and runtime package.
+The full user package is assembled with the matching ONNX model, GUI PowerShell console, and the
+same host UDP settings. The separate receiver package is unchanged from V1.16; it already supports
+COM9 at 4,000,000 baud in the user's configuration.
 
-- POLL-180Hz + 3 buffers vs EVENT + 3 buffers: tests whether removing fixed-rate polling and its
-  frame handoff reduces delay or improves throughput.
-- EVENT + 1/2/3 buffers: tests whether WGC frame-pool depth changes frame delivery, readback rate,
-  or image age. It does NOT change the separate 3-slot D3D11 staging ring.
-- EVENT + 3 buffers + NoPreview: optional test to isolate GDI preview drawing.
-- 2-request mode is optional; first complete the single-request tests because parallel inference may
-  compete with game rendering.
+## Existing performance pipeline
 
-## Download / installation
-
-The CI artifact contains the compiled executable and runtime DLLs. For a complete user package,
-copy the existing cs1.6-26s-416-fp16.onnx next to WGCMonitorROI.exe; the model is private and
-not committed to the repository. The distributed complete ZIP includes the model and a Chinese guide.
-
-No Python, Visual Studio, or manual compilation is required.
-
-## Recommended test order
-
-Keep the game at 120 FPS cap for every test, with the same game scene, resolution, ROI 416,
-OpenVINO backend, one inference request, and preview enabled. Close each program before starting
-the next. Run each for 45–60 seconds.
-
-1. Run_Monitor_Poll3_1Req.bat — original 180 Hz polling, 3 WGC buffers.
-2. Run_Monitor_Event3_1Req.bat — event-driven, 3 WGC buffers.
-3. Run_Monitor_Event2_1Req.bat — event-driven, 2 WGC buffers.
-4. Run_Monitor_Event1_1Req.bat — event-driven, 1 WGC buffer.
-
-Only if useful, also test:
-- Run_Monitor_Event3_NoPreview_1Req.bat
-- Run_Monitor_Event3_2Req.bat
-- Run_Window_Event3_1Req.bat (process name is configured as DeltaForceClient-Win64-Shipping.exe)
-- Run_DirectML_Monitor_Poll3.bat
-
-## Metrics to send back
-
-Each run writes a timestamped logs/perf_*.txt file. Send all four primary logs.
-
-- Inference/s: completed model inferences per second
-- InferenceP50/P95/P99/Max: wall-clock inference duration
-- DispatchWaitP50/P95/Max: wait between completed readback publication and inference start
-- WGCFrame/s, Readback/s: capture and readback throughput
-- InferInputAge, InferEndAge: frame age at inference start and completion
-- ReadbackAge, WGCSubmitAvg, CallbackWorkAvg: capture pipeline costs
-- PendingOverwrite/s: stale pending frames overwritten
-- DispatchMode, WGCBufferCount: confirms the intended test configuration
-- ForegroundExe: confirms the game process is in front
-
-Interpretation:
-- If EVENT lowers DispatchWait but Inference/s is unchanged, the scheduler handoff was not the throughput bottleneck.
-- If EVENT raises Inference/s or lowers InferEndAge, the old 180 Hz poll/copy handoff was costing time.
-- If 1 buffer improves age but lowers Readback/s, it is trading buffering for freshness.
-- If 3 buffers gives highest Readback/s but older frames, the optimal choice depends on end-to-end age.
-- Compare Inference/s together with P95/P99 and InferEndAge; do not select by throughput alone.
-
-This remains detection-only accessibility research software. It does not move the mouse, fire, read game memory, or bypass anti-cheat.
+WGC capture -> D3D11 ROI readback -> latest-frame mailbox -> OpenVINO GPU inference -> target selector
+-> bounded X/Y PID -> UDP CSCTRL1 packet -> receiver -> MAKCU-compatible serial command. The UDP
+protocol and receiver arming behavior are unchanged.

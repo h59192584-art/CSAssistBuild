@@ -221,6 +221,14 @@ class Engine {
     std::atomic<bool> inferenceFailed{false};
     std::string inferenceError;
     std::vector<YoloDetection> detections;
+    std::optional<std::pair<double,double>> latestAimPoint;
+    int latestAimClass=-1;
+    std::atomic<bool> assistHotkeyDown{false};
+    std::atomic<bool> assistGameFocused{false};
+    std::atomic<bool> assistTargetFound{false};
+    std::atomic<int> assistTargetClass{-1};
+    std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
+    std::atomic<uint64_t> assistUpdates{0};
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
@@ -524,13 +532,18 @@ class Engine {
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
 
-                // Only explicit head/body labels are eligible; never teammates.
-                // Head is preferred, nearest-to-center wins within each class.
+                // Accessibility target selection: only body/head classes are eligible;
+                // teammates and all other classes are ignored. Select the single
+                // candidate whose configured aim point is nearest the ROI center,
+                // regardless of whether it is a head or body detection.
                 std::optional<std::pair<double,double>> aim;
+                std::optional<std::pair<double,double>> previewAim;
+                int aimClass=-1;
+                double aimErrorX=0.0,aimErrorY=0.0;
+                float aimConfidence=-1.0f;
+                double bestDistance=std::numeric_limits<double>::infinity();
                 if(controlSender) {
                     const auto& cfg=controlSender->settings();
-                    int bestPriority=999;
-                    double bestDistance=std::numeric_limits<double>::infinity();
                     for(const auto& det:results) {
                         if(det.classId!=0&&det.classId!=1)continue;
                         if(det.confidence<cfg.minConfidence)continue;
@@ -539,11 +552,15 @@ class Engine {
                             (det.classId==1?cfg.headY:cfg.bodyY);
                         const double dx=centerX-208.0,dy=targetY-208.0;
                         const double distance=dx*dx+dy*dy;
-                        const int priority=det.classId==1?0:1;
-                        if(priority<bestPriority||
-                           (priority==bestPriority&&distance<bestDistance)) {
-                            bestPriority=priority;
+                        const bool closer=distance<bestDistance-1e-9;
+                        const bool tied=std::abs(distance-bestDistance)<=1e-9;
+                        if(closer||(tied&&det.confidence>aimConfidence)) {
                             bestDistance=distance;
+                            aimConfidence=det.confidence;
+                            aimClass=det.classId;
+                            aimErrorX=dx;
+                            aimErrorY=dy;
+                            previewAim=std::make_pair(centerX,targetY);
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
                     }
@@ -557,6 +574,8 @@ class Engine {
                     isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
                         detections=std::move(results);
+                        latestAimPoint=previewAim;
+                        latestAimClass=aim?aimClass:-1;
                         lastDetectionFrameTime=capturedAt;
                     } else {
                         ++supersededResults;
@@ -590,12 +609,20 @@ class Engine {
                 }
                 if(controlSender && isLatest) {
                     HWND fg=GetForegroundWindow();
-                    const bool keyHeld=(GetAsyncKeyState(VK_LSHIFT)&0x8000)!=0;
+                    const bool keyHeld=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
                     const bool gameFocused=fg &&
                         lowerWide(processNameForWindow(fg))==controlTargetProcess;
+                    assistHotkeyDown.store(keyHeld,std::memory_order_relaxed);
+                    assistGameFocused.store(gameFocused,std::memory_order_relaxed);
+                    assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
+                    assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
+                    assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
+                    assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     if(keyHeld&&gameFocused&&aim) {
                         if(!controlSender->send(aim->first,aim->second,frameW,frameH))
                             std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
+                        else
+                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
                     } else {
                         controlSender->reset();
                     }
@@ -838,7 +865,8 @@ public:
                       const PidSettings& settings,const std::wstring& process) {
         controlTargetProcess=lowerWide(process);
         controlSender=std::make_unique<UdpPidSender>(ip,port,token,settings);
-        std::cout<<"[CONTROL] UDP PID configured: hold LEFT SHIFT in the selected game"
+        std::cout<<"[CONTROL] UDP PID configured: hold RIGHT MOUSE BUTTON in the selected game"
+                 <<" | target=nearest body/head aim point to ROI center"
                  <<" | destination="<<ip<<":"<<port
                  <<" | process="<<wideToUtf8(process)
                  <<" | output clamp="<<settings.maxMove<<std::endl;
@@ -1036,6 +1064,14 @@ public:
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | AssistHotkey=RMB"
+                <<" | RMBHeld="<<(assistHotkeyDown.load(std::memory_order_relaxed)?1:0)
+                <<" | GameFocused="<<(assistGameFocused.load(std::memory_order_relaxed)?1:0)
+                <<" | TargetFound="<<(assistTargetFound.load(std::memory_order_relaxed)?1:0)
+                <<" | TargetClass="<<assistTargetClass.load(std::memory_order_relaxed)
+                <<" | TargetErrorXY="<<assistErrorX.load(std::memory_order_relaxed)
+                    <<","<<assistErrorY.load(std::memory_order_relaxed)
+                <<" | ControlUpdates="<<assistUpdates.load(std::memory_order_relaxed)
                 <<" | CaptureMode="<<captureModeName
                 <<" | CaptureTarget="<<captureTargetName
                 <<" | ForegroundExe="<<foregroundProcessName()
@@ -1057,6 +1093,8 @@ public:
         FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         std::shared_ptr<const std::vector<uint8_t>> framePixels;
         std::vector<YoloDetection> frameDetections;
+        std::optional<std::pair<double,double>> frameAim;
+        int frameAimClass=-1;
         int imageW=0,imageH=0;
         {
             // Copy a coherent preview snapshot quickly; never hold the capture
@@ -1064,9 +1102,14 @@ public:
             std::lock_guard<std::mutex> l(mtx);
             framePixels=pixels;
             frameDetections=detections;
+            frameAim=latestAimPoint;
+            frameAimClass=latestAimClass;
             if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
-               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90))
+               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
                 frameDetections.clear();
+                frameAim.reset();
+                frameAimClass=-1;
+            }
             imageW=pw;imageH=ph;
         }
         if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
@@ -1098,9 +1141,25 @@ public:
             TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
         }
         SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+        if(frameAim) {
+            const int ax=static_cast<int>(frameAim->first*viewW/416.0);
+            const int ay=static_cast<int>(frameAim->second*viewH/416.0);
+            HPEN aimPen=CreatePen(PS_SOLID,2,RGB(255,64,64));
+            HGDIOBJ previousPen=SelectObject(dc,aimPen);
+            HGDIOBJ previousBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+            Ellipse(dc,ax-8,ay-8,ax+8,ay+8);
+            MoveToEx(dc,ax-13,ay,nullptr);LineTo(dc,ax+13,ay);
+            MoveToEx(dc,ax,ay-13,nullptr);LineTo(dc,ax,ay+13);
+            SelectObject(dc,previousBrush);SelectObject(dc,previousPen);DeleteObject(aimPen);
+            wchar_t aimLabel[64]{};
+            swprintf_s(aimLabel,L"NEAREST %s",frameAimClass==1?L"HEAD":L"BODY");
+            SetTextColor(dc,RGB(255,96,96));
+            TextOutW(dc,std::min(viewW-150,ax+12),std::max(42,ay-18),
+                aimLabel,static_cast<int>(wcslen(aimLabel)));
+        }
         SetTextColor(dc,RGB(255,255,0));
         RECT label{8,8,viewW-8,40};
-        DrawTextW(dc,L"YOLO26s DirectML | 1/2/3 ROI | D diagnostic | S save | ESC exit",-1,&label,DT_SINGLELINE);
+        DrawTextW(dc,L"V1.17 | ROI 1/2/3 | D diagnostic | S save | ESC exit | Hold RMB to track",-1,&label,DT_SINGLELINE);
     }
     bool save() {
         std::shared_ptr<const std::vector<uint8_t>> framePixels;
@@ -1166,7 +1225,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=3,udpPort=46792;
         bool eventDispatch=false,assistArm=false;
-        std::wstring assistProcess=L"DeltaForceClient-Win64-Shipping.exe";
+        std::wstring assistProcess=L"hl.exe";
         std::string udpIp="192.168.77.2",udpToken;
         PidSettings pidSettings;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
@@ -1314,8 +1373,9 @@ int wmain(int argc,wchar_t** argv) {
         if(assistArm)e.configureUdp(udpIp,udpPort,udpToken,pidSettings,assistProcess);
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.15] Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
-            <<" | WGC buffers="<<wgcBuffers<<" | OpenVINO requests="<<ovWorkers<<std::endl;
+        std::cout<<"[V1.17] Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | WGC buffers="<<wgcBuffers<<" | OpenVINO requests="<<ovWorkers
+            <<" | Assist hotkey=RMB | Target=nearest-to-center body/head"<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
