@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main]
+    branches: [main, v1.23-global-mouse-hook-fallback]
   workflow_dispatch:
 jobs:
   build:
