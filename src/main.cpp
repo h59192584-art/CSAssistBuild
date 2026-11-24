@@ -217,6 +217,7 @@ class Engine {
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
     std::atomic<uint64_t> assistNoTargetPackets{0},assistSendFailures{0};
+    std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<bool> assistConfigured{false};
 
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
@@ -611,8 +612,9 @@ class Engine {
 
                 // Global RMB: deliberately no foreground-window or process-name gate.
                 if(controlSender && isLatest) {
-                    const bool keyHeld=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
-                    assistHotkeyDown.store(keyHeld,std::memory_order_relaxed);
+                    // Updated directly by WM_INPUT, independent of foreground focus
+                    // and independent of whether WGC has delivered a new frame.
+                    const bool keyHeld=assistHotkeyDown.load(std::memory_order_relaxed);
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
@@ -779,9 +781,9 @@ public:
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
             } catch(const std::exception& e) {
-                std::cerr<<"[BACKEND] OpenVINO GPU unavailable: "<<e.what()<<std::endl;
-                std::cerr<<"[BACKEND] Falling back to DirectML legacy."<<std::endl;
+                std::cerr<<"[BACKEND] OpenVINO GPU initialization failed: "<<e.what()<<std::endl;
                 ovDetector.reset();
+                throw std::runtime_error(std::string("OpenVINO GPU initialization failed. DirectML fallback is disabled to prevent an unnoticed backend switch. Select --backend directml explicitly if you want the fallback. Details: ")+e.what());
             }
         }
         if(!ovDetector) {
@@ -791,7 +793,7 @@ public:
             providerName=detector->provider();
             preprocessPathName=detector->preprocessPath();
         }
-        std::cout<<"[YOLO] Model: "<<modelPath.string()<<std::endl;
+        std::cout<<"[YOLO] Model: "<<wideToUtf8(modelPath.wstring())<<std::endl;
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
         std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
@@ -881,6 +883,26 @@ public:
                  <<" | no foreground/process gate"
                  <<" | destination="<<ip<<":"<<port
                  <<" | output clamp="<<settings.maxMove<<std::endl;
+    }
+    void noteRawMouseMessage(){
+        assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
+    }
+    void setRmbHeld(bool held,HANDLE device) {
+        const bool previous=assistHotkeyDown.exchange(held,std::memory_order_relaxed);
+        if(previous==held)return;
+        if(held) {
+            assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
+        } else {
+            assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
+            if(controlSender) {
+                std::lock_guard<std::mutex> lock(controlMtx);
+                controlSender->reset();
+            }
+        }
+        std::cout<<"[INPUT] Raw mouse RIGHT BUTTON "<<(held?"DOWN":"UP")
+            <<" | RMBHeld="<<(held?1:0)
+            <<" | device=0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec
+            <<std::endl;
     }
     void title() {
         int w,h,r;
@@ -1067,6 +1089,9 @@ public:
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
                 <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
                 <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
+                <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
+                <<" | RMBDownEvents="<<assistRawDownEvents.load()
+                <<" | RMBUpEvents="<<assistRawUpEvents.load()
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
@@ -1180,8 +1205,46 @@ public:
     }
 };
 Engine* engine=nullptr;
+bool registerGlobalRawMouse(HWND target) {
+    RAWINPUTDEVICE device{};
+    device.usUsagePage=0x01; // HID_USAGE_PAGE_GENERIC
+    device.usUsage=0x02;     // HID_USAGE_GENERIC_MOUSE
+    device.dwFlags=RIDEV_INPUTSINK;
+    device.hwndTarget=target;
+    if(!RegisterRawInputDevices(&device,1,sizeof(device))) {
+        const DWORD error=GetLastError();
+        std::cerr<<"[INPUT] RegisterRawInputDevices failed; Win32 error="<<error<<std::endl;
+        return false;
+    }
+    std::cout<<"[INPUT] Global Raw Input mouse sink registered (RIDEV_INPUTSINK)."
+             <<" Foreground-window gate: OFF."<<std::endl;
+    return true;
+}
 LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
     switch(m) {
+    case WM_INPUT: {
+        UINT bytes=0;
+        const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
+        if(GetRawInputData(input,RID_INPUT,nullptr,&bytes,sizeof(RAWINPUTHEADER))==0 &&
+           bytes>=sizeof(RAWINPUT)) {
+            std::vector<BYTE> rawData(bytes);
+            const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
+                                               sizeof(RAWINPUTHEADER));
+            if(copied==bytes) {
+                const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
+                if(raw->header.dwType==RIM_TYPEMOUSE) {
+                    if(engine)engine->noteRawMouseMessage();
+                    const USHORT flags=raw->data.mouse.usButtonFlags;
+                    if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_DOWN))
+                        engine->setRmbHeld(true,raw->header.hDevice);
+                    if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_UP))
+                        engine->setRmbHeld(false,raw->header.hDevice);
+                }
+            }
+        }
+        // Required by Windows for foreground RIM_INPUT cleanup; harmless for INPUTSINK.
+        return DefWindowProcW(w,m,p,l);
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps{};HDC dc=BeginPaint(w,&ps);
         RECT r{};GetClientRect(w,&r);
@@ -1349,10 +1412,14 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
-        if(assistArm)e.configureUdp(udpIp,udpPort,udpToken,pidSettings);
+        if(assistArm) {
+            e.configureUdp(udpIp,udpPort,udpToken,pidSettings);
+            if(!registerGlobalRawMouse(window))
+                throw std::runtime_error("Could not register global Raw Input mouse listener. Check the Windows input subsystem and run the program normally (not as a service).");
+        }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.18] Capture base=V1.15"
+        std::cout<<"[V1.19] Capture base=V1.15"
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
