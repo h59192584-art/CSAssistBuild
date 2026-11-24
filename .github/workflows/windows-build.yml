@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.17-rmb-aim]
+    branches: [main, v1.17-rmb-aim, v1.17.1-udp-perf-diagnostics]
   workflow_dispatch:
 jobs:
   build:
