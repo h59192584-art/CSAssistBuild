@@ -875,9 +875,8 @@ public:
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
-    void configureUdp(const std::string& ip,int port,const std::string& token,
-                      const PidSettings& settings) {
-        controlSender=std::make_unique<UdpPidSender>(ip,port,token,settings);
+    void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
+        controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
                  <<" | no foreground/process gate"
@@ -1280,7 +1279,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2;
         bool eventDispatch=true,assistArm=false;
         int udpPort=46792;
-        std::string udpIp="192.168.77.2",udpToken;
+        std::string udpIp="192.168.77.2";
         PidSettings pidSettings;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
@@ -1316,7 +1315,6 @@ int wmain(int argc,wchar_t** argv) {
             }
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
-            else if(a==L"--udp-token"&&i+1<argc)udpToken=wideToUtf8(argv[++i]);
             else if(a==L"--assist-arm")assistArm=true;
             else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
             else if(a==L"--pid-ki-x"&&i+1<argc)pidSettings.kiX=std::stod(argv[++i]);
@@ -1413,13 +1411,13 @@ int wmain(int argc,wchar_t** argv) {
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
         if(assistArm) {
-            e.configureUdp(udpIp,udpPort,udpToken,pidSettings);
+            e.configureUdp(udpIp,udpPort,pidSettings);
             if(!registerGlobalRawMouse(window))
                 throw std::runtime_error("Could not register global Raw Input mouse listener. Check the Windows input subsystem and run the program normally (not as a service).");
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.19] Capture base=V1.15"
+        std::cout<<"[V1.20] Capture base=V1.15"
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
