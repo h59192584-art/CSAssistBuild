@@ -125,6 +125,16 @@ std::string wideToUtf8(const std::wstring& value) {
     return result;
 }
 
+enum class RmbInputSource : int { RawInput=0, LowLevelHook=1, AsyncPoll=2 };
+const char* rmbInputSourceName(RmbInputSource source) {
+    switch(source) {
+    case RmbInputSource::RawInput: return "RAWINPUT";
+    case RmbInputSource::LowLevelHook: return "LLHOOK";
+    case RmbInputSource::AsyncPoll: return "ASYNC_POLL";
+    }
+    return "UNKNOWN";
+}
+
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
@@ -218,6 +228,9 @@ class Engine {
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
     std::atomic<uint64_t> assistNoTargetPackets{0},assistSendFailures{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
+    std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
+    std::atomic<uint64_t> assistAsyncDownEvents{0},assistAsyncUpEvents{0};
+    std::atomic<int> assistLastInputSource{0};
     std::atomic<bool> assistConfigured{false};
 
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
@@ -886,22 +899,30 @@ public:
     void noteRawMouseMessage(){
         assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
     }
-    void setRmbHeld(bool held,HANDLE device) {
+    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
         const bool previous=assistHotkeyDown.exchange(held,std::memory_order_relaxed);
         if(previous==held)return;
+        assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
         if(held) {
-            assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
+            if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else if(source==RmbInputSource::LowLevelHook)assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistAsyncDownEvents.fetch_add(1,std::memory_order_relaxed);
         } else {
-            assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
+            if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else if(source==RmbInputSource::LowLevelHook)assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistAsyncUpEvents.fetch_add(1,std::memory_order_relaxed);
             if(controlSender) {
                 std::lock_guard<std::mutex> lock(controlMtx);
                 controlSender->reset();
             }
         }
-        std::cout<<"[INPUT] Raw mouse RIGHT BUTTON "<<(held?"DOWN":"UP")
+        std::cout<<"[INPUT] Global RIGHT BUTTON "<<(held?"DOWN":"UP")
+            <<" | source="<<rmbInputSourceName(source)
             <<" | RMBHeld="<<(held?1:0)
-            <<" | device=0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec
-            <<std::endl;
+            <<" | device=";
+        if(device)std::cout<<"0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec;
+        else std::cout<<"N/A";
+        std::cout<<std::endl;
     }
     void title() {
         int w,h,r;
@@ -1091,6 +1112,9 @@ public:
                 <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
                 <<" | RMBDownEvents="<<assistRawDownEvents.load()
                 <<" | RMBUpEvents="<<assistRawUpEvents.load()
+                <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
+                <<" | AsyncRMBDown/Up="<<assistAsyncDownEvents.load()<<"/"<<assistAsyncUpEvents.load()
+                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":(v==3?"ASYNC_POLL":"NONE"));})()
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
@@ -1204,6 +1228,62 @@ public:
     }
 };
 Engine* engine=nullptr;
+HHOOK globalMouseHook=nullptr;
+std::atomic<bool> stopAsyncRmbPoll{true};
+std::thread asyncRmbPollThread;
+
+LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
+    if(code==HC_ACTION && engine) {
+        if(message==WM_RBUTTONDOWN || message==WM_NCRBUTTONDOWN) {
+            engine->setRmbHeld(true,nullptr,RmbInputSource::LowLevelHook);
+        } else if(message==WM_RBUTTONUP || message==WM_NCRBUTTONUP) {
+            engine->setRmbHeld(false,nullptr,RmbInputSource::LowLevelHook);
+        }
+    }
+    return CallNextHookEx(globalMouseHook,code,message,data);
+}
+
+void stopGlobalRmbFallback() {
+    stopAsyncRmbPoll.store(true,std::memory_order_relaxed);
+    if(asyncRmbPollThread.joinable())asyncRmbPollThread.join();
+    if(globalMouseHook) {
+        UnhookWindowsHookEx(globalMouseHook);
+        globalMouseHook=nullptr;
+    }
+}
+
+void startGlobalRmbFallback() {
+    globalMouseHook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
+    if(globalMouseHook) {
+        std::cout<<"[INPUT] Global low-level mouse hook installed (WH_MOUSE_LL)."<<std::endl;
+    } else {
+        std::cerr<<"[INPUT] WH_MOUSE_LL install failed; Win32 error="<<GetLastError()<<std::endl;
+    }
+
+    stopAsyncRmbPoll.store(false,std::memory_order_relaxed);
+    try {
+        asyncRmbPollThread=std::thread([] {
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+            bool lastDown=false;
+            while(!stopAsyncRmbPoll.load(std::memory_order_relaxed)) {
+                const bool down=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
+                if(down!=lastDown && engine)
+                    engine->setRmbHeld(down,nullptr,RmbInputSource::AsyncPoll);
+                lastDown=down;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        std::cout<<"[INPUT] Background GetAsyncKeyState RMB fallback active (2 ms poll)."<<std::endl;
+    } catch(const std::exception& e) {
+        stopAsyncRmbPoll.store(true,std::memory_order_relaxed);
+        std::cerr<<"[INPUT] Async RMB fallback thread failed: "<<e.what()<<std::endl;
+    }
+}
+
+struct GlobalRmbFallbackGuard {
+    ~GlobalRmbFallbackGuard(){stopGlobalRmbFallback();}
+};
+
 bool registerGlobalRawMouse(HWND target) {
     RAWINPUTDEVICE device{};
     device.usUsagePage=0x01; // HID_USAGE_PAGE_GENERIC
@@ -1235,9 +1315,9 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
                     if(engine)engine->noteRawMouseMessage();
                     const USHORT flags=raw->data.mouse.usButtonFlags;
                     if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_DOWN))
-                        engine->setRmbHeld(true,raw->header.hDevice);
+                        engine->setRmbHeld(true,raw->header.hDevice,RmbInputSource::RawInput);
                     if(engine&&(flags&RI_MOUSE_RIGHT_BUTTON_UP))
-                        engine->setRmbHeld(false,raw->header.hDevice);
+                        engine->setRmbHeld(false,raw->header.hDevice,RmbInputSource::RawInput);
                 }
             }
         }
@@ -1410,14 +1490,16 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
             e.configureUdp(udpIp,udpPort,pidSettings);
             if(!registerGlobalRawMouse(window))
                 throw std::runtime_error("Could not register global Raw Input mouse listener. Check the Windows input subsystem and run the program normally (not as a service).");
+            startGlobalRmbFallback();
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.20] Capture base=V1.15"
+        std::cout<<"[V1.23] Capture base=V1.15 + WH_MOUSE_LL/GetAsyncKeyState fallback"
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
@@ -1425,7 +1507,7 @@ int wmain(int argc,wchar_t** argv) {
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-        KillTimer(window,1);e.stop();engine=nullptr;
+        KillTimer(window,1);stopGlobalRmbFallback();e.stop();engine=nullptr;
         return 0;
     }catch(winrt::hresult_error const& e){
         MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);return 2;
