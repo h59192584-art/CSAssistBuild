@@ -43,7 +43,7 @@ int main() {
     }
 
     PidSettings settings;
-    settings.kpX=0.12;
+    settings.kpX=0.5;
     settings.kpY=0.12;
     settings.kiX=settings.kiY=settings.kdX=settings.kdY=0.0;
     settings.deadzone=1.5;
@@ -65,13 +65,13 @@ int main() {
         // exceeding the previous arbitrary +/-30 receiver restriction.
         const auto moved=sender.send(300.0,208.0,416,416);
         assert(moved==UdpSendResult::Sent);
-        assert(sender.lastDx()==11 && sender.lastDy()==0);
+        assert(sender.lastDx()==46 && sender.lastDy()==0);
         assert(hasPacket(receiver,200));
         char buffer[256]{};
         const int n=recv(receiver,buffer,sizeof(buffer)-1,0);
         assert(n>0);
         buffer[n]='\0';
-        assert(std::strstr(buffer,"CSCTRL2|1|11|0|")!=nullptr);
+        assert(std::strstr(buffer,"CSCTRL2|1|46|0|")!=nullptr);
 
         // An explicit user max-step remains available when non-zero.
         settings.maxMove=5.0;
