@@ -35,7 +35,7 @@ public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1) {
         activeRequests_=std::clamp(requestedWorkers,1,2);
         if(!std::filesystem::exists(modelPath))
-            throw std::runtime_error("Model file not found: "+modelPath.string());
+            throw std::runtime_error("Model file not found. Check that cs1.6-26s-416-fp16.onnx is beside WGCMonitorROI.exe.");
         std::cout << "[OpenVINO] Available devices:";
         const auto available=core_.get_available_devices();
         for (const auto& d: available) std::cout << " " << d;
@@ -46,15 +46,23 @@ public:
             throw std::runtime_error("OpenVINO GPU plugin is unavailable");
 
         const auto cachePath=modelPath.parent_path()/"ov_cache";
-        try {
-            std::filesystem::create_directories(cachePath);
-            core_.set_property(ov::cache_dir(cachePath.string()));
-        } catch(const std::exception& e) {
-            std::cout<<"[OpenVINO] Optional cache disabled: "<<e.what()<<std::endl;
+        const auto cacheWide=cachePath.wstring();
+        const bool cachePathAscii=std::all_of(cacheWide.begin(),cacheWide.end(),
+            [](wchar_t ch){return ch>=0&&ch<=0x7f;});
+        if(cachePathAscii) {
+            try {
+                std::filesystem::create_directories(cachePath);
+                core_.set_property(ov::cache_dir(cachePath.string()));
+            } catch(const std::exception& e) {
+                std::cout<<"[OpenVINO] Optional cache disabled: "<<e.what()<<std::endl;
+            }
+        } else {
+            std::cout<<"[OpenVINO] Optional model-folder cache disabled for a non-ASCII path; "
+                     <<"the model itself will be opened through std::filesystem::path."<<std::endl;
         }
 
-        std::cout<<"[OpenVINO] Reading ONNX model..."<<std::endl;
-        const auto model=core_.read_model(modelPath.string());
+        std::cout<<"[OpenVINO] Reading ONNX model with Unicode-safe filesystem path..."<<std::endl;
+        const auto model=core_.read_model(modelPath);
         if(model->inputs().size()!=1 || model->outputs().size()!=1)
             throw std::runtime_error("Expected one input and one output");
         const auto inputShape=model->input().get_shape();
