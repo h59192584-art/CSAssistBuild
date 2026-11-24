@@ -1,7 +1,7 @@
 #pragma once
 // V1.16: conservative, explicit-accessibility-only UDP PID sender.
 // This header expects <winsock2.h> and <ws2tcpip.h> before <windows.h>.
-// Network packet: CSCTRL1|token|sequence|dx|dy|sender_unix_ms
+// Direct-cable LAN packet: CSCTRL2|sequence|dx|dy|sender_unix_ms (sender IP allow-list only).
 // No firing, keyboard injection, process memory inspection or anti-cheat interaction.
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -53,18 +53,13 @@ class UdpPidSender {
     sockaddr_in peer_{};
     uint64_t sequence_=0;
     bool active_=false;
-    std::string token_;
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
     std::chrono::steady_clock::time_point lastUpdate_{};
     int lastDx_=0,lastDy_=0;
 public:
-    UdpPidSender(const std::string& ip,int port,const std::string& token,PidSettings settings)
-      : token_(token),settings_(settings) {
-        if(token_.size()<8||token_.size()>64||
-            token_.find('|')!=std::string::npos||
-            token_.find('\n')!=std::string::npos)
-            throw std::runtime_error("UDP token must be 8..64 characters and cannot contain | or newline");
+    UdpPidSender(const std::string& ip,int port,PidSettings settings)
+      : settings_(settings) {
         if(port<=0||port>65535)throw std::runtime_error("Invalid UDP port");
         if(WSAStartup(MAKEWORD(2,2),&wsa_)!=0)
             throw std::runtime_error("Winsock startup failed");
@@ -103,8 +98,8 @@ public:
         const auto unixMs=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         char packet[256]{};
-        const int n=std::snprintf(packet,sizeof(packet),"CSCTRL1|%s|%llu|%d|%d|%lld",
-            token_.c_str(),static_cast<unsigned long long>(++sequence_),
+        const int n=std::snprintf(packet,sizeof(packet),"CSCTRL2|%llu|%d|%d|%lld",
+            static_cast<unsigned long long>(++sequence_),
             dx,dy,static_cast<long long>(unixMs));
         if(n<=0||n>=static_cast<int>(sizeof(packet)))return false;
         return sendto(socket_,packet,n,0,
