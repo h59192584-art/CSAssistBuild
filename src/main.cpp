@@ -1314,6 +1314,7 @@ void globalMouseHookThreadMain() {
         DispatchMessageW(&msg);
     }
     UnhookWindowsHookEx(hook);
+    globalHookRmbDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
 }
 
@@ -1345,6 +1346,7 @@ bool startGlobalRmbFallback() {
     }
     if(!globalHookReady.load(std::memory_order_acquire)) {
         if(globalMouseHookThread.joinable())globalMouseHookThread.join();
+        globalHookThreadId.store(0,std::memory_order_release);
         std::cout<<"[INPUT] Active source=RAWINPUT fallback."<<std::endl;
         return false;
     }
