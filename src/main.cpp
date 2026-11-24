@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include "pid_udp.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include <d3d11.h>
@@ -26,6 +29,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <sstream>
@@ -200,6 +204,8 @@ class Engine {
     bool eventDispatch=true;
     std::unique_ptr<YoloDetector> detector;
     std::unique_ptr<OpenVinoDetector> ovDetector;
+    std::unique_ptr<UdpPidSender> controlSender;
+    std::wstring controlTargetProcess;
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
     std::string preprocessPathName="not initialized";
@@ -518,12 +524,37 @@ class Engine {
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
 
+                // Only explicit head/body labels are eligible; never teammates.
+                // Head is preferred, nearest-to-center wins within each class.
+                std::optional<std::pair<double,double>> aim;
+                if(controlSender) {
+                    const auto& cfg=controlSender->settings();
+                    int bestPriority=999;
+                    double bestDistance=std::numeric_limits<double>::infinity();
+                    for(const auto& det:results) {
+                        if(det.classId!=0&&det.classId!=1)continue;
+                        if(det.confidence<cfg.minConfidence)continue;
+                        const double centerX=(det.x1+det.x2)*0.5;
+                        const double targetY=det.y1+(det.y2-det.y1)*
+                            (det.classId==1?cfg.headY:cfg.bodyY);
+                        const double dx=centerX-208.0,dy=targetY-208.0;
+                        const double distance=dx*dx+dy*dy;
+                        const int priority=det.classId==1?0:1;
+                        if(priority<bestPriority||
+                           (priority==bestPriority&&distance<bestDistance)) {
+                            bestPriority=priority;
+                            bestDistance=distance;
+                            aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
+                        }
+                    }
+                }
+                bool isLatest=false;
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // In dual-request mode, GPU requests can finish out of
                     // order. Old results must never overwrite newer detection
                     // boxes. Still count those calls in true inference rate.
-                    const bool isLatest=capturedAt>=lastDetectionFrameTime;
+                    isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
                         detections=std::move(results);
                         lastDetectionFrameTime=capturedAt;
@@ -555,6 +586,18 @@ class Engine {
                         latestRawRow0=stats.rawRow0;
                         latestDetectionCount=stats.detectionCount;
                         inferenceEndAgeMs=endAge;
+                    }
+                }
+                if(controlSender && isLatest) {
+                    HWND fg=GetForegroundWindow();
+                    const bool keyHeld=(GetAsyncKeyState(VK_LSHIFT)&0x8000)!=0;
+                    const bool gameFocused=fg &&
+                        lowerWide(processNameForWindow(fg))==controlTargetProcess;
+                    if(keyHeld&&gameFocused&&aim) {
+                        if(!controlSender->send(aim->first,aim->second,frameW,frameH))
+                            std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
+                    } else {
+                        controlSender->reset();
                     }
                 }
                 requestPreview();
@@ -791,6 +834,15 @@ public:
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
+    void configureUdp(const std::string& ip,int port,const std::string& token,
+                      const PidSettings& settings,const std::wstring& process) {
+        controlTargetProcess=lowerWide(process);
+        controlSender=std::make_unique<UdpPidSender>(ip,port,token,settings);
+        std::cout<<"[CONTROL] UDP PID configured: hold LEFT SHIFT in the selected game"
+                 <<" | destination="<<ip<<":"<<port
+                 <<" | process="<<wideToUtf8(process)
+                 <<" | output clamp="<<settings.maxMove<<std::endl;
+    }
     static std::string foregroundProcessName() {
         const HWND foreground=GetForegroundWindow();
         if(!foreground)return "NONE";
@@ -1112,8 +1164,11 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=3;
-        bool eventDispatch=false;
+        int previewHz=60,ovWorkers=1,wgcBuffers=3,udpPort=46792;
+        bool eventDispatch=false,assistArm=false;
+        std::wstring assistProcess=L"DeltaForceClient-Win64-Shipping.exe";
+        std::string udpIp="192.168.77.2",udpToken;
+        PidSettings pidSettings;
         std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
         for(int i=1;i<argc;++i) {
             std::wstring a=argv[i];
@@ -1146,6 +1201,23 @@ int wmain(int argc,wchar_t** argv) {
                 else if(mode==L"poll")eventDispatch=false;
                 else throw std::runtime_error("--dispatch must be event or poll");
             }
+            else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
+            else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
+            else if(a==L"--udp-token"&&i+1<argc)udpToken=wideToUtf8(argv[++i]);
+            else if(a==L"--assist-process"&&i+1<argc)assistProcess=argv[++i];
+            else if(a==L"--assist-arm")assistArm=true;
+            else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-x"&&i+1<argc)pidSettings.kiX=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-x"&&i+1<argc)pidSettings.kdX=std::stod(argv[++i]);
+            else if(a==L"--pid-kp-y"&&i+1<argc)pidSettings.kpY=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-y"&&i+1<argc)pidSettings.kiY=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-y"&&i+1<argc)pidSettings.kdY=std::stod(argv[++i]);
+            else if(a==L"--pid-deadzone"&&i+1<argc)pidSettings.deadzone=std::stod(argv[++i]);
+            else if(a==L"--pid-max"&&i+1<argc)pidSettings.maxMove=std::stod(argv[++i]);
+            else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
+            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
+            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
+            else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -1227,7 +1299,19 @@ int wmain(int argc,wchar_t** argv) {
         } else {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
+        auto finite=[](double x){return std::isfinite(x);};
+        if(!finite(pidSettings.kpX)||!finite(pidSettings.kpY)||
+           !finite(pidSettings.kiX)||!finite(pidSettings.kiY)||
+           !finite(pidSettings.kdX)||!finite(pidSettings.kdY)||
+           !finite(pidSettings.maxMove)||pidSettings.maxMove<1||pidSettings.maxMove>30||
+           !finite(pidSettings.deadzone)||pidSettings.deadzone<0||pidSettings.deadzone>64||
+           !finite(pidSettings.smooth)||pidSettings.smooth<0||pidSettings.smooth>1||
+           !finite(pidSettings.headY)||pidSettings.headY<0||pidSettings.headY>1||
+           !finite(pidSettings.bodyY)||pidSettings.bodyY<0||pidSettings.bodyY>1||
+           !finite(pidSettings.minConfidence)||pidSettings.minConfidence<0||pidSettings.minConfidence>1)
+            throw std::runtime_error("Invalid PID/aim parameters");
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        if(assistArm)e.configureUdp(udpIp,udpPort,udpToken,pidSettings,assistProcess);
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
         std::cout<<"[V1.15] Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
