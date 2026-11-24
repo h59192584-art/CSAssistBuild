@@ -151,7 +151,7 @@ class Engine {
     int adapterIndex=0;
     bool minIntervalSet=false;
     std::mutex mtx;
-    std::vector<uint8_t> pixels;
+    std::shared_ptr<const std::vector<uint8_t>> pixels;
     int pw=0,ph=0,fw=0,fh=0;
     double fps=0,ms=0,callbackWorkMs=0;
     struct TimingSample {
@@ -182,7 +182,7 @@ class Engine {
     std::mutex inferenceMtx;
     std::condition_variable inferenceCv;
     bool pendingInference=false;
-    std::vector<uint8_t> inferencePixels;
+    std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     int inferenceWidth=0,inferenceHeight=0;
     std::chrono::steady_clock::time_point inferenceCapturedAt{};
     std::atomic<uint64_t> inferenceFrameOverwrites{0};
@@ -194,6 +194,8 @@ class Engine {
     std::atomic<uint64_t> readbackSkipped{0};
     bool readbackFailed=false;
     static constexpr int ConsumerHz=180;
+    int wgcBufferCount=3;
+    bool eventDispatch=true;
     std::unique_ptr<YoloDetector> detector;
     std::unique_ptr<OpenVinoDetector> ovDetector;
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
@@ -347,11 +349,12 @@ class Engine {
                     const auto completedAt=clock::now();
                     const double age=std::chrono::duration<double,std::milli>(
                         completedAt-capturedAt).count();
+                    auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
                     bool published=false;
                     {
                         std::lock_guard<std::mutex> lock(mtx);
                         if(capturedAt>=latestFrameTime) {
-                            pixels.swap(out);
+                            pixels=frameData;
                             pw=static_cast<int>(completedWidth);
                             ph=static_cast<int>(completedHeight);
                             latestFrameTime=capturedAt;
@@ -360,11 +363,31 @@ class Engine {
                             while(!readbackSamples.empty() &&
                                 completedAt-readbackSamples.front()>std::chrono::seconds(2))
                                 readbackSamples.pop_front();
+                            if(eventDispatch) {
+                                consumerSamples.push_back({completedAt,true});
+                                while(!consumerSamples.empty() &&
+                                    completedAt-consumerSamples.front().when>std::chrono::seconds(2))
+                                    consumerSamples.pop_front();
+                            }
                             readbackAgeMs=age;
                             published=true;
                         }
                     }
-                    if(published)requestPreview();
+                    if(published) {
+                        if(eventDispatch) {
+                            {
+                                std::lock_guard<std::mutex> lock(inferenceMtx);
+                                if(pendingInference)++inferenceFrameOverwrites;
+                                inferencePixels=frameData;
+                                inferenceWidth=static_cast<int>(completedWidth);
+                                inferenceHeight=static_cast<int>(completedHeight);
+                                inferenceCapturedAt=capturedAt;
+                                pendingInference=true;
+                            }
+                            inferenceCv.notify_one();
+                        }
+                        requestPreview();
+                    }
                 }
             } catch(winrt::hresult_error const& e) {
                 {
@@ -401,13 +424,13 @@ class Engine {
         while(!stopping.load()) {
             next+=period;
             const auto tickTime=clock::now();
-            std::vector<uint8_t> framePixels;
+            std::shared_ptr<const std::vector<uint8_t>> framePixels;
             int frameW=0,frameH=0;
             clock::time_point capturedAt{};
             bool fresh=false;
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                fresh=(!pixels.empty() && latestFrameSeq>seenSeq);
+                fresh=(pixels && !pixels->empty() && latestFrameSeq>seenSeq);
                 if(fresh) {
                     seenSeq=latestFrameSeq;
                     framePixels=pixels;
@@ -426,7 +449,7 @@ class Engine {
                     // If inference is still busy, overwrite the pending frame
                     // with the newest one instead of queuing stale images.
                     if(pendingInference)++inferenceFrameOverwrites;
-                    inferencePixels=std::move(framePixels);
+                    inferencePixels=framePixels;
                     inferenceWidth=frameW;
                     inferenceHeight=frameH;
                     inferenceCapturedAt=capturedAt;
@@ -457,7 +480,7 @@ class Engine {
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         using clock=std::chrono::steady_clock;
         while(!stopping.load()) {
-            std::vector<uint8_t> framePixels;
+            std::shared_ptr<const std::vector<uint8_t>> framePixels;
             int frameW=0,frameH=0;
             clock::time_point capturedAt{};
             {
@@ -466,12 +489,14 @@ class Engine {
                     return stopping.load() || pendingInference;
                 });
                 if(stopping.load())break;
-                framePixels.swap(inferencePixels);
+                framePixels=std::move(inferencePixels);
                 frameW=inferenceWidth;
                 frameH=inferenceHeight;
                 capturedAt=inferenceCapturedAt;
                 pendingInference=false;
             }
+
+            if(!framePixels||framePixels->empty())continue;
 
             try {
                 YoloRunStats stats{};
@@ -479,8 +504,8 @@ class Engine {
                 stats.frameAgeMs=static_cast<float>(
                     std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
                 auto results=ovDetector
-                    ? ovDetector->infer(framePixels,frameW,frameH,stats,workerId)
-                    : detector->infer(framePixels,frameW,frameH,stats);
+                    ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
+                    : detector->infer(*framePixels,frameW,frameH,stats);
                 const auto done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
@@ -954,7 +979,7 @@ public:
     }
     void paint(HDC dc,RECT const& rc) {
         FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        std::vector<uint8_t> framePixels;
+        std::shared_ptr<const std::vector<uint8_t>> framePixels;
         std::vector<YoloDetection> frameDetections;
         int imageW=0,imageH=0;
         {
@@ -968,7 +993,7 @@ public:
                 frameDetections.clear();
             imageW=pw;imageH=ph;
         }
-        if(framePixels.empty()||imageW<=0||imageH<=0) {
+        if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
             SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
             RECT r=rc;DrawTextW(dc,L"Waiting for capture frame...",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
             return;
@@ -980,7 +1005,7 @@ public:
         const int viewW=rc.right-rc.left,viewH=rc.bottom-rc.top;
         SetStretchBltMode(dc,COLORONCOLOR);
         StretchDIBits(dc,0,0,viewW,viewH,0,0,imageW,imageH,
-            framePixels.data(),&bi,DIB_RGB_COLORS,SRCCOPY);
+            framePixels->data(),&bi,DIB_RGB_COLORS,SRCCOPY);
         HPEN pen=CreatePen(PS_SOLID,2,RGB(0,255,80));
         HGDIOBJ oldPen=SelectObject(dc,pen);
         HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
@@ -1002,8 +1027,14 @@ public:
         DrawTextW(dc,L"YOLO26s DirectML | 1/2/3 ROI | D diagnostic | S save | ESC exit",-1,&label,DT_SINGLELINE);
     }
     bool save() {
-        std::lock_guard<std::mutex> l(mtx);
-        if(pixels.empty())return false;
+        std::shared_ptr<const std::vector<uint8_t>> framePixels;
+        int imageW=0,imageH=0;
+        {
+            std::lock_guard<std::mutex> l(mtx);
+            framePixels=pixels;
+            imageW=pw;imageH=ph;
+        }
+        if(!framePixels||framePixels->empty())return false;
         std::filesystem::create_directories(L"captures");
         SYSTEMTIME st{};GetLocalTime(&st);
         std::wstringstream n;
@@ -1011,14 +1042,14 @@ public:
          <<st.wHour<<st.wMinute<<st.wSecond<<L".bmp";
         BITMAPFILEHEADER a{};BITMAPINFOHEADER b{};
         a.bfType=0x4D42;a.bfOffBits=sizeof(a)+sizeof(b);
-        a.bfSize=a.bfOffBits+static_cast<DWORD>(pixels.size());
-        b.biSize=sizeof(b);b.biWidth=pw;b.biHeight=-ph;b.biPlanes=1;
-        b.biBitCount=32;b.biCompression=BI_RGB;b.biSizeImage=static_cast<DWORD>(pixels.size());
+        a.bfSize=a.bfOffBits+static_cast<DWORD>(framePixels->size());
+        b.biSize=sizeof(b);b.biWidth=imageW;b.biHeight=-imageH;b.biPlanes=1;
+        b.biBitCount=32;b.biCompression=BI_RGB;b.biSizeImage=static_cast<DWORD>(framePixels->size());
         std::ofstream f(std::filesystem::path(n.str()),std::ios::binary);
         if(!f)return false;
-        f.write(reinterpret_cast<char*>(&a),sizeof(a));
-        f.write(reinterpret_cast<char*>(&b),sizeof(b));
-        f.write(reinterpret_cast<char*>(pixels.data()),static_cast<std::streamsize>(pixels.size()));
+        f.write(reinterpret_cast<const char*>(&a),sizeof(a));
+        f.write(reinterpret_cast<const char*>(&b),sizeof(b));
+        f.write(reinterpret_cast<const char*>(framePixels->data()),static_cast<std::streamsize>(framePixels->size()));
         return f.good();
     }
 };
