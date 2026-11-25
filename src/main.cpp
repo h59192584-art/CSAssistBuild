@@ -1790,7 +1790,9 @@ int wmain(int argc,wchar_t** argv) {
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2;
-        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;\n        std::wstring outputMode=L"udp",makcuPort=L"COM5";\n        DWORD makcuBaud=0;
+        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
+        std::wstring outputMode=L"udp",makcuPort=L"COM5";
+        DWORD makcuBaud=0;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
@@ -1986,7 +1988,8 @@ int wmain(int argc,wchar_t** argv) {
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
-            <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")\n            <<" | Output="<<(assistArm?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
+            <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")
+            <<" | Output="<<(assistArm?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
