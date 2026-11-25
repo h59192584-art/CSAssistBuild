@@ -1466,6 +1466,17 @@ std::array<bool,256> globalKeyboardDown{};
 bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
+int mouseHotkeyVirtualKey() {
+    switch(gAssistHotkey.kind) {
+    case AssistHotkeyKind::MouseLeft: return VK_LBUTTON;
+    case AssistHotkeyKind::MouseRight: return VK_RBUTTON;
+    case AssistHotkeyKind::MouseMiddle: return VK_MBUTTON;
+    case AssistHotkeyKind::MouseX1: return VK_XBUTTON1;
+    case AssistHotkeyKind::MouseX2: return VK_XBUTTON2;
+    case AssistHotkeyKind::Keyboard: break;
+    }
+    return 0;
+}
 // Direct state publication avoids the old queue -> worker -> control-mutex path.
 void publishPhysicalHotkey(bool down,RmbInputSource source) {
     // LLHOOK and Raw Input are redundant sources. A single physical-state
@@ -1721,8 +1732,15 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
                 if(engine)engine->noteRawMouseMessage();
                 if(engine&&isMouseHotkey()) {
                     bool down=false;
-                    if(rawInputHotkeyTransition(raw->data.mouse.usButtonFlags,down))
-                        publishPhysicalHotkey(down,RmbInputSource::RawInput);
+                    if(rawInputHotkeyTransition(raw->data.mouse.usButtonFlags,down)) {
+                        // Raw Input is the independent backup. It can be delayed
+                        // behind the UI queue, so verify the current physical state
+                        // before publishing to avoid replaying a stale edge.
+                        const int vk=mouseHotkeyVirtualKey();
+                        const bool physicalNow=vk!=0 && ((GetAsyncKeyState(vk)&0x8000)!=0);
+                        if(physicalNow==down)
+                            publishPhysicalHotkey(down,RmbInputSource::RawInput);
+                    }
                 }
             }
         }
