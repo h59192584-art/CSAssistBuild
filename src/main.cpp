@@ -1721,7 +1721,7 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
     case WM_INPUT: {
         // Mouse RAWINPUT has a fixed-size payload. Avoid heap allocation and a
         // second size-query for every mouse movement message.
-        std::array<BYTE,sizeof(RAWINPUT)> rawData{};
+        alignas(RAWINPUT) std::array<BYTE,sizeof(RAWINPUT)> rawData{};
         UINT bytes=static_cast<UINT>(rawData.size());
         const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
         const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
