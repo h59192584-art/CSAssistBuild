@@ -30,7 +30,10 @@ class MakcuSerialSender {
     int pendingX_=0,pendingY_=0;
     std::chrono::steady_clock::time_point pendingAt_{};
     std::atomic<bool> failed_{false};
-    std::atomic<uint64_t> accepted_{0},written_{0},expired_{0},writeErrors_{0};
+    std::atomic<bool> armed_{false};
+    std::atomic<uint64_t> outputGeneration_{0};
+    uint64_t pendingGeneration_=0; // protected by mtx_
+    std::atomic<uint64_t> accepted_{0},written_{0},expired_{0},cancelled_{0},writeErrors_{0};
 
     static std::wstring widen(const std::string& s) {
         if(s.empty()) return {};
@@ -99,11 +102,13 @@ class MakcuSerialSender {
     void workerMain() {
         for(;;) {
             int x=0,y=0;
+            uint64_t generation=0;
             {
                 std::unique_lock<std::mutex> lock(mtx_);
                 cv_.wait(lock,[&]{return stopping_||pending_;});
                 if(stopping_) break;
                 x=pendingX_; y=pendingY_;
+                generation=pendingGeneration_;
                 pendingX_=pendingY_=0; pending_=false;
                 const auto age=std::chrono::steady_clock::now()-pendingAt_;
                 if(age>std::chrono::milliseconds(40)) {
@@ -112,8 +117,18 @@ class MakcuSerialSender {
                 }
             }
             if(x==0&&y==0) continue;
+            if(!armed_.load(std::memory_order_acquire) ||
+               generation!=outputGeneration_.load(std::memory_order_acquire)) {
+                cancelled_.fetch_add(1,std::memory_order_relaxed);
+                continue;
+            }
             char cmd[64]{};
             const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
+            if(!armed_.load(std::memory_order_acquire) ||
+               generation!=outputGeneration_.load(std::memory_order_acquire)) {
+                cancelled_.fetch_add(1,std::memory_order_relaxed);
+                continue;
+            }
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
@@ -166,13 +181,22 @@ public:
     MakcuSerialSender(const MakcuSerialSender&)=delete;
     MakcuSerialSender& operator=(const MakcuSerialSender&)=delete;
 
+    void setArmed(bool enabled) {
+        const bool previous=armed_.exchange(enabled,std::memory_order_acq_rel);
+        if(previous!=enabled)outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
+    }
     bool sendMove(int dx,int dy) {
         if(failed_.load(std::memory_order_acquire)) return false;
         if(dx==0&&dy==0) return true;
+        if(!armed_.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lock(mtx_);
-        if(stopping_||failed_.load(std::memory_order_relaxed)) return false;
-        if(!pending_) {
+        if(stopping_||failed_.load(std::memory_order_relaxed) ||
+           !armed_.load(std::memory_order_acquire)) return false;
+        const uint64_t generation=outputGeneration_.load(std::memory_order_acquire);
+        if(!pending_ || pendingGeneration_!=generation) {
+            pendingX_=pendingY_=0;
             pendingAt_=std::chrono::steady_clock::now();
+            pendingGeneration_=generation;
             pending_=true;
         }
         pendingX_=std::clamp(pendingX_+dx,-32767,32767);
@@ -187,6 +211,7 @@ public:
     uint64_t accepted() const { return accepted_.load(std::memory_order_relaxed); }
     uint64_t written() const { return written_.load(std::memory_order_relaxed); }
     uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
+    uint64_t cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
     uint64_t writeErrors() const { return writeErrors_.load(std::memory_order_relaxed); }
 };
 
@@ -194,6 +219,7 @@ public:
 class MakcuSerialSender {
 public:
     explicit MakcuSerialSender(const std::string&,uint32_t=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    void setArmed(bool) {}
     bool sendMove(int,int) { return false; }
     uint32_t baud() const { return 0; }
     std::string firmwareReply() const { return {}; }
@@ -201,6 +227,7 @@ public:
     uint64_t accepted() const { return 0; }
     uint64_t written() const { return 0; }
     uint64_t expired() const { return 0; }
+    uint64_t cancelled() const { return 0; }
     uint64_t writeErrors() const { return 0; }
 };
 #endif
