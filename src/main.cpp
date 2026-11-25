@@ -766,7 +766,7 @@ class Engine {
                             assistNoMoveSuppressed.fetch_add(1,std::memory_order_relaxed);
                         } else {
                             assistSendFailures.fetch_add(1,std::memory_order_relaxed);
-                            std::cerr<<"[CONTROL] UDP send failed"<<std::endl;
+                            std::cerr<<"[OUTPUT] UDP/MAKCU send failed"<<std::endl;
                         }
                     }
                 }
@@ -1017,7 +1017,7 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<std::endl;
     }
-    void configureMakcu(const std::string& comPort,DWORD baud,const PidSettings& settings) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings) {
         controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
@@ -1278,6 +1278,16 @@ public:
                 <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
                 <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
                 <<" | UDPSendErrors="<<assistSendFailures.load();
+            if(controlSender && controlSender->isDirectMakcu()) {
+                perfLine<<" | OutputMode=MAKCU_SERIAL"
+                        <<" | MakcuBaud="<<controlSender->makcuBaud()
+                        <<" | MakcuQueued="<<controlSender->outputAccepted()
+                        <<" | MakcuWritten="<<controlSender->outputWritten()
+                        <<" | MakcuExpired="<<controlSender->outputExpired()
+                        <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors();
+            } else {
+                perfLine<<" | OutputMode=UDP";
+            }
             if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
             if(readbackFailed)perfLine<<" | READBACK_ERROR";
             std::cout<<perfLine.str()<<std::endl;
@@ -1792,7 +1802,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
-        DWORD makcuBaud=0;
+        uint32_t makcuBaud=0;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
