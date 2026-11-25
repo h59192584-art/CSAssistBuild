@@ -228,6 +228,7 @@ class Engine {
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
+    std::atomic<bool> assistHotkeyResetPending{false};
     std::atomic<bool> assistTargetFound{false};
     std::atomic<int> assistTargetClass{-1};
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
@@ -724,6 +725,10 @@ class Engine {
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> controlLock(controlMtx);
+                    if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel)) {
+                        controlSender->reset();
+                        hasLastPidTarget=false;
+                    }
                     const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
                     if(!keyHeld) {
                         controlSender->reset();
@@ -753,20 +758,28 @@ class Engine {
                         lastPidTargetX=targetX;
                         lastPidTargetY=targetY;
                         hasLastPidTarget=true;
-                        const double originFrameX=aimOriginX/416.0*frameW;
-                        const double originFrameY=aimOriginY/416.0*frameH;
-                        const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY);
-                        assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
-                        assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
-                        assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
-                        assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
-                        if(result==UdpSendResult::Sent) {
-                            assistUpdates.fetch_add(1,std::memory_order_relaxed);
-                        } else if(result==UdpSendResult::NoMovement) {
-                            assistNoMoveSuppressed.fetch_add(1,std::memory_order_relaxed);
+                        // A release may arrive while this frame is being prepared.
+                        // Recheck the atomic gate immediately before enqueueing output.
+                        if(!assistHotkeyDown.load(std::memory_order_acquire)) {
+                            controlSender->reset();
+                            hasLastPidTarget=false;
+                            assistHotkeyResetPending.store(false,std::memory_order_release);
                         } else {
-                            assistSendFailures.fetch_add(1,std::memory_order_relaxed);
-                            std::cerr<<"[OUTPUT] UDP/MAKCU send failed"<<std::endl;
+                            const double originFrameX=aimOriginX/416.0*frameW;
+                            const double originFrameY=aimOriginY/416.0*frameH;
+                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY);
+                            assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
+                            assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
+                            assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
+                            assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
+                            if(result==UdpSendResult::Sent) {
+                                assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                            } else if(result==UdpSendResult::NoMovement) {
+                                assistNoMoveSuppressed.fetch_add(1,std::memory_order_relaxed);
+                            } else {
+                                assistSendFailures.fetch_add(1,std::memory_order_relaxed);
+                                std::cerr<<"[OUTPUT] UDP/MAKCU send failed"<<std::endl;
+                            }
                         }
                     }
                 }
@@ -1045,8 +1058,10 @@ public:
     bool assistHotkeyIsHeld() const {
         return assistHotkeyDown.load(std::memory_order_acquire);
     }
-    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
-        const bool previous=assistHotkeyDown.exchange(held,std::memory_order_relaxed);
+    // Lock-free hotkey state publication. Safe to call from WH_MOUSE_LL /
+    // WH_KEYBOARD_LL callbacks: no mutex, logging, waits or serial I/O here.
+    void setRmbHeldFast(bool held,RmbInputSource source) {
+        const bool previous=assistHotkeyDown.exchange(held,std::memory_order_acq_rel);
         if(previous==held)return;
         assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
         if(held) {
@@ -1055,14 +1070,15 @@ public:
         } else {
             if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
             else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
-            if(controlSender) {
-                std::lock_guard<std::mutex> lock(controlMtx);
-                controlSender->reset();
-            }
         }
+        assistHotkeyResetPending.store(true,std::memory_order_release);
+        if(controlSender)controlSender->setOutputArmed(held);
+    }
+    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
+        setRmbHeldFast(held,source);
         std::cout<<"[INPUT] GLOBAL HOTKEY "<<(held?"DOWN":"UP")
-            <<" | source="<<rmbInputSourceName(source)
-            <<" | RMBHeld="<<(held?1:0)
+            <<" | source="<<rmbInputSourceName(source)<<" | RMBHeld="
+            <<(assistHotkeyDown.load(std::memory_order_relaxed)?1:0)
             <<" | device=";
         if(device)std::cout<<"0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec;
         else std::cout<<"N/A";
@@ -1464,13 +1480,14 @@ void enqueueAssistInput(bool down,bool toggle) {
     }
     if(globalInputEvent)SetEvent(globalInputEvent);
 }
+// Direct state publication avoids the old queue -> worker -> control-mutex path.
 void publishPhysicalHotkey(bool down) {
     const bool previous=globalPhysicalHotkeyDown.exchange(down,std::memory_order_acq_rel);
-    if(previous==down)return;
+    if(previous==down||!engine)return;
     if(gAssistHotkey.toggle) {
-        if(down)enqueueAssistInput(true,true);
+        if(down)engine->setRmbHeldFast(!engine->assistHotkeyIsHeld(),RmbInputSource::LowLevelHook);
     } else {
-        enqueueAssistInput(down,false);
+        engine->setRmbHeldFast(down,RmbInputSource::LowLevelHook);
     }
 }
 
@@ -1571,7 +1588,7 @@ void globalMouseHookThreadMain() {
     if(keyboardHook)UnhookWindowsHookEx(keyboardHook);
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
     globalKeyboardDown.fill(false);globalKeyboardComboActive=false;
-    enqueueAssistInput(false,false);
+    if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
     stopInputStateThread.store(true,std::memory_order_release);
     if(globalInputEvent)SetEvent(globalInputEvent);
     globalHookReady.store(false,std::memory_order_release);
@@ -1585,7 +1602,7 @@ void stopGlobalRmbFallback() {
     const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
     if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
     if(globalMouseHookThread.joinable())globalMouseHookThread.join();
-    if(engine)engine->setRmbHeld(false,nullptr,RmbInputSource::LowLevelHook);
+    if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
     if(globalInputEvent){CloseHandle(globalInputEvent);globalInputEvent=nullptr;}
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
@@ -1756,8 +1773,8 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
                             const bool previous=rawFallbackPhysicalDown.exchange(down,std::memory_order_acq_rel);
                             if(previous!=down) {
                                 if(gAssistHotkey.toggle) {
-                                    if(down)engine->setRmbHeld(!engine->assistHotkeyIsHeld(),raw->header.hDevice,RmbInputSource::RawInput);
-                                } else engine->setRmbHeld(down,raw->header.hDevice,RmbInputSource::RawInput);
+                                    if(down)engine->setRmbHeldFast(!engine->assistHotkeyIsHeld(),RmbInputSource::RawInput);
+                                } else engine->setRmbHeldFast(down,RmbInputSource::RawInput);
                             }
                         }
                     }
