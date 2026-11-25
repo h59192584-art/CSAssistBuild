@@ -1017,6 +1017,16 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<std::endl;
     }
+    void configureMakcu(const std::string& comPort,DWORD baud,const PidSettings& settings) {
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings);
+        assistConfigured.store(true,std::memory_order_relaxed);
+        std::cout<<"[OUTPUT] MAKCU direct serial connected"
+                 <<" | COM="<<comPort
+                 <<" | baud="<<controlSender->makcuBaud()
+                 <<" | firmware="<<"identity verified"
+                 <<" | PID shared with UDP backend"
+                 <<" | serial worker=ON"<<std::endl;
+    }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
         crosshairEnabled.store(enabled,std::memory_order_release);
         if(!enabled) {
@@ -1780,7 +1790,7 @@ int wmain(int argc,wchar_t** argv) {
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2;
-        bool eventDispatch=true,assistArm=false,crosshairEnable=false;
+        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;\n        std::wstring outputMode=L"udp",makcuPort=L"COM5";\n        DWORD makcuBaud=0;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
@@ -1817,6 +1827,20 @@ int wmain(int argc,wchar_t** argv) {
                 else if(mode==L"poll")eventDispatch=false;
                 else throw std::runtime_error("--dispatch must be event or poll");
             }
+            else if(a==L"--output-mode"&&i+1<argc) {
+                outputMode=lowerWide(argv[++i]);
+                if(outputMode!=L"udp"&&outputMode!=L"makcu")
+                    throw std::runtime_error("--output-mode must be udp or makcu");
+            }
+            else if(a==L"--makcu-port"&&i+1<argc)makcuPort=argv[++i];
+            else if(a==L"--makcu-baud"&&i+1<argc) {
+                const auto v=lowerWide(argv[++i]);
+                if(v==L"auto")makcuBaud=0;
+                else if(v==L"4000000")makcuBaud=4000000;
+                else if(v==L"115200")makcuBaud=115200;
+                else throw std::runtime_error("--makcu-baud must be auto, 4000000 or 115200");
+            }
+            else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
             else if(a==L"--assist-arm")assistArm=true;
@@ -1863,6 +1887,13 @@ int wmain(int argc,wchar_t** argv) {
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
         else if(assistHotkeyMode==L"toggle")gAssistHotkey.toggle=true;
         else throw std::runtime_error("--assist-hotkey-mode must be hold or toggle");
+        if(makcuTest) {
+            MakcuSerialSender test(wideToUtf8(makcuPort),makcuBaud);
+            std::cout<<"[MAKCU TEST] Device identity verified; COM="<<wideToUtf8(makcuPort)
+                     <<" baud="<<test.baud()
+                     <<". No mouse movement was sent."<<std::endl;
+            return 0;
+        }
         for(size_t i=0;i<ms.size();++i)
             std::wcout<<i<<L": "<<ms[i].name<<L" "<<ms[i].r.right-ms[i].r.left<<L"x"
                 <<ms[i].r.bottom-ms[i].r.top<<(ms[i].primary?L" [primary]":L"")<<L"\n";
@@ -1930,7 +1961,10 @@ int wmain(int argc,wchar_t** argv) {
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
-            e.configureUdp(udpIp,udpPort,pidSettings);
+            if(outputMode==L"makcu")
+                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings);
+            else
+                e.configureUdp(udpIp,udpPort,pidSettings);
             const bool hookReady=startGlobalRmbFallback();
             if(!hookReady && !isMouseHotkey())
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
@@ -1945,14 +1979,14 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.25] Event-driven global hotkeys + adaptive PID + optional crosshair tracking"
+        std::cout<<"[V1.26] Event-driven global hotkeys + adaptive PID + optional crosshair tracking + MAKCU direct serial"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
-            <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")<<std::endl;
+            <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")\n            <<" | Output="<<(assistArm?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
