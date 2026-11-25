@@ -25,5 +25,8 @@
   "body_priority": "2",
   "hotkey": "mouse-right",
   "hotkey_mode": "hold",
-  "crosshair_enabled": false
+  "crosshair_enabled": false,
+  "output_mode": "udp",
+  "makcu_port": "COM5",
+  "makcu_baud": "auto"
 }
