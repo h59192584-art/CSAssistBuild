@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-extern std::atomic<uint64_t> inputEventOverflowTotal;
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -1074,16 +1073,6 @@ public:
         assistHotkeyResetPending.store(true,std::memory_order_release);
         if(controlSender)controlSender->setOutputArmed(held);
     }
-    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
-        setRmbHeldFast(held,source);
-        std::cout<<"[INPUT] GLOBAL HOTKEY "<<(held?"DOWN":"UP")
-            <<" | source="<<rmbInputSourceName(source)<<" | RMBHeld="
-            <<(assistHotkeyDown.load(std::memory_order_relaxed)?1:0)
-            <<" | device=";
-        if(device)std::cout<<"0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec;
-        else std::cout<<"N/A";
-        std::cout<<std::endl;
-    }
     void title() {
         int w,h,r;
         double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
@@ -1275,7 +1264,6 @@ public:
                 <<" | CrosshairScore="<<crosshairScore.load()
                 <<" | CrosshairPixels="<<crosshairPixels.load()
                 <<" | CrosshairUpdate="<<crosshairUpdateMs.load()<<"ms"
-                <<" | InputQueueOverflow="<<inputEventOverflowTotal.load()
                 <<" | CrosshairSuppressed="<<assistCrosshairSuppressed.load()
                 <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
@@ -1451,35 +1439,16 @@ AssistHotkeyConfig gAssistHotkey;
 std::atomic<bool> globalHookReady{false};
 std::atomic<bool> globalHookThreadRunning{false};
 std::atomic<DWORD> globalHookThreadId{0};
-std::atomic<bool> stopInputStateThread{false};
 std::thread globalMouseHookThread;
-std::thread inputStateThread;
 std::mutex globalHookInitMutex;
 std::condition_variable globalHookInitCv;
 bool globalHookInitComplete=false;
-HANDLE globalInputEvent=nullptr;
 std::atomic<bool> globalPhysicalHotkeyDown{false};
-std::atomic<uint64_t> inputEventHead{0},inputEventTail{0},inputEventOverflow{0},inputEventOverflowTotal{0};
-struct AssistInputEvent { bool down=false; bool toggle=false; };
-static constexpr uint64_t InputQueueCapacity=64;
-std::array<AssistInputEvent,InputQueueCapacity> inputEventQueue{};
 std::atomic<bool> rawFallbackPhysicalDown{false};
 std::array<bool,256> globalKeyboardDown{};
 bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
-void enqueueAssistInput(bool down,bool toggle) {
-    const uint64_t head=inputEventHead.load(std::memory_order_relaxed);
-    const uint64_t tail=inputEventTail.load(std::memory_order_acquire);
-    if(head-tail<InputQueueCapacity) {
-        inputEventQueue[head%InputQueueCapacity]={down,toggle};
-        inputEventHead.store(head+1,std::memory_order_release);
-    } else {
-        inputEventOverflow.fetch_add(1,std::memory_order_relaxed);
-        inputEventOverflowTotal.fetch_add(1,std::memory_order_relaxed);
-    }
-    if(globalInputEvent)SetEvent(globalInputEvent);
-}
 // Direct state publication avoids the old queue -> worker -> control-mutex path.
 void publishPhysicalHotkey(bool down) {
     const bool previous=globalPhysicalHotkeyDown.exchange(down,std::memory_order_acq_rel);
@@ -1589,21 +1558,17 @@ void globalMouseHookThreadMain() {
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
     globalKeyboardDown.fill(false);globalKeyboardComboActive=false;
     if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
-    stopInputStateThread.store(true,std::memory_order_release);
-    if(globalInputEvent)SetEvent(globalInputEvent);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadRunning.store(false,std::memory_order_release);
 }
 
 void stopGlobalRmbFallback() {
-    stopInputStateThread.store(true,std::memory_order_release);
-    if(globalInputEvent)SetEvent(globalInputEvent);
-    if(inputStateThread.joinable())inputStateThread.join();
     const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
     if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
     if(globalMouseHookThread.joinable())globalMouseHookThread.join();
     if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
-    if(globalInputEvent){CloseHandle(globalInputEvent);globalInputEvent=nullptr;}
+    globalPhysicalHotkeyDown.store(false,std::memory_order_release);
+    rawFallbackPhysicalDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
 }
@@ -1614,13 +1579,9 @@ bool startGlobalRmbFallback() {
         globalHookInitComplete=false;
     }
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
+    rawFallbackPhysicalDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
-    inputEventHead.store(0);inputEventTail.store(0);inputEventOverflow.store(0);inputEventOverflowTotal.store(0);
-    rawFallbackPhysicalDown.store(false,std::memory_order_release);
-    stopInputStateThread.store(false,std::memory_order_release);
-    globalInputEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    if(!globalInputEvent)throw std::runtime_error("CreateEvent for input dispatch failed");
     globalMouseHookThread=std::thread(globalMouseHookThreadMain);
     bool initCompleted=false;
     {
@@ -1637,31 +1598,7 @@ bool startGlobalRmbFallback() {
         std::cout<<"[INPUT] Low-level hook unavailable; using Raw Input fallback for mouse hotkeys only."<<std::endl;
         return false;
     }
-    inputStateThread=std::thread([] {
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        bool active=false;
-        while(!stopInputStateThread.load(std::memory_order_acquire)) {
-            WaitForSingleObject(globalInputEvent,INFINITE);
-            uint64_t tail=inputEventTail.load(std::memory_order_relaxed);
-            const uint64_t head=inputEventHead.load(std::memory_order_acquire);
-            while(tail<head) {
-                const AssistInputEvent ev=inputEventQueue[tail%InputQueueCapacity];
-                ++tail;
-                inputEventTail.store(tail,std::memory_order_release);
-                if(ev.toggle) { if(ev.down)active=!active; }
-                else active=ev.down;
-                if(engine)engine->setRmbHeld(active,nullptr,RmbInputSource::LowLevelHook);
-            }
-            if(inputEventOverflow.exchange(0,std::memory_order_acq_rel)>0) {
-                // Fail-safe recovery: hold mode follows the current physical state;
-                // toggle mode is forced OFF because a missed edge makes parity unknown.
-                active=gAssistHotkey.toggle?false:globalPhysicalHotkeyDown.load(std::memory_order_acquire);
-                if(engine)engine->setRmbHeld(active,nullptr,RmbInputSource::LowLevelHook);
-                std::cerr<<"[INPUT] Event queue overflow; state resynchronized fail-safe."<<std::endl;
-            }
-        }
-    });
-    std::cout<<"[INPUT] Event-driven hotkey dispatch active; no 1ms polling."
+    std::cout<<"[INPUT] Direct atomic hotkey dispatch active; no event queue or state worker."
              <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
     return true;
 }
