@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include "makcu_serial.h"
 
 struct PidSettings {
     double kpX=0.12,kiX=0.0,kdX=0.0;
@@ -110,6 +111,7 @@ class UdpPidSender {
     uint64_t sequence_=0;
     uint64_t packetsSent_=0;
     bool active_=false;
+    std::unique_ptr<MakcuSerialSender> makcu_;
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
     std::chrono::steady_clock::time_point lastUpdate_{};
@@ -151,6 +153,10 @@ public:
         }
         active_=true;
     }
+
+    // Direct USB2/COM output. PID calculation is shared with the UDP backend.
+    UdpPidSender(const std::string& comPort,DWORD baud,PidSettings settings)
+      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud)) {}
 
     ~UdpPidSender() {
         if(socket_!=INVALID_SOCKET)closesocket(socket_);
@@ -210,6 +216,14 @@ public:
         if(dx==0&&dy==0)
             return UdpSendResult::NoMovement;
 
+        if(makcu_) {
+            if(makcu_->sendMove(dx,dy)) {
+                ++packetsSent_;
+                return UdpSendResult::Sent; // accepted into bounded serial worker queue
+            }
+            return UdpSendResult::Failed;
+        }
+
         const auto unixMs=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         char packet[256]{};
@@ -228,6 +242,13 @@ public:
         return UdpSendResult::Failed;
     }
 
+    bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
+    DWORD makcuBaud()const{return makcu_?makcu_->baud():0;}
+    bool outputFailed()const{return makcu_?makcu_->failed():false;}
+    uint64_t outputAccepted()const{return makcu_?makcu_->accepted():packetsSent_;}
+    uint64_t outputWritten()const{return makcu_?makcu_->written():packetsSent_;}
+    uint64_t outputExpired()const{return makcu_?makcu_->expired():0;}
+    uint64_t outputWriteErrors()const{return makcu_?makcu_->writeErrors():0;}
     uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}
     int lastDy()const{return lastDy_;}
