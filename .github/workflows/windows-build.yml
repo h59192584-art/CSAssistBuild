@@ -140,13 +140,15 @@ jobs:
           CSAssist V1.26 - Windows 11 x64
           Extract the complete package. Keep the EXE and DLL files together in the same folder.
           The private ONNX model is not bundled. Copy cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe before starting.
-          Recommended launch: Host\00_启动主机控制台.bat. Configure the receiver IPv4 and UDP port in the GUI.
-          On the secondary PC, launch Receiver\Run_Receiver_GUI.bat and select the MAKCU serial port.
-          Default direct-cable network: host 192.168.77.1, receiver 192.168.77.2, UDP port 46792. No token is required.
+          Recommended launch: Host\00_启动主机控制台.bat. Choose output mode UDP (dual-PC) or MAKCU (direct USB2 COM).
+          MAKCU direct wiring: USB1 to the gaming PC, USB2 to this host PC (COM port), USB3 to the physical mouse. Do not run the secondary receiver in direct mode.
+          Select the USB2 COM port and Auto baud first, then click Test Output Device. Close MAKCU Toolkit and any other COM terminal before testing because USB2 allows one COM owner.
+          Auto baud probes 4,000,000 and 115,200. The app identifies the device with km.version() before any movement command; failed identification sends no movement.
+          UDP remains the default. For dual-PC mode, configure the receiver IPv4/port and run Receiver\Run_Receiver_GUI.bat on the secondary PC. No token is required.
           Default control hotkey: hold the right mouse button. The GUI also supports configurable mouse/keyboard hotkeys and hold/toggle mode.
           Optional crosshair tracking is OFF by default. Enable it in the host GUI, then press F8 to sample the visible reticle color for 1.5 seconds. Confirm the cyan preview marker before relying on it.
           PID smoothing is time-adaptive, derivative is low-pass filtered, and integral windup is limited. Crosshair tracking fails closed when no fresh reticle track is available.
-          Logs are written to logs\perf_*.txt. Review the input, target, crosshair and UDP counters after each test.
+          Logs are written to logs\perf_*.txt. Review the input, target, crosshair, UDP or MAKCU serial queue counters after each test.
           Run_Monitor_Event2_1Req.bat is the recommended event-driven monitor baseline. Other Run_Monitor_* files are capture/performance diagnostics.
           This build does not bundle your model or personal MAKCU driver settings. Preserve V1.24 separately for rollback.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
