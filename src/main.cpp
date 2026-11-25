@@ -998,3 +998,969 @@ public:
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
             if(session)session.Close();
+            if(pool)pool.Close();
+        }catch(...){}
+    }
+    void resize(int n){size=std::clamp(n,64,1440);}
+    int roi() const{return size.load();}
+    void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
+    void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
+        controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
+        assistConfigured.store(true,std::memory_order_relaxed);
+        std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
+                 <<" | no foreground/process gate"
+                 <<" | destination="<<ip<<":"<<port
+                 <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
+                 <<" | head="<<(settings.enableHead?"ON":"OFF")<<"(priority "<<settings.headPriority<<")"
+                 <<" | body="<<(settings.enableBody?"ON":"OFF")<<"(priority "<<settings.bodyPriority<<")"
+                 <<" | Kp="<<settings.kpX<<","<<settings.kpY
+                 <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
+                 <<std::endl;
+    }
+    void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
+        crosshairEnabled.store(enabled,std::memory_order_release);
+        if(!enabled) {
+            std::cout<<"[CROSSHAIR] Disabled; aim origin remains ROI center."<<std::endl;
+            return;
+        }
+        crosshairTracker=std::make_unique<CrosshairTracker>();
+        crosshairTracker->initialize(configPath);
+        crosshairTracker->setEnabled(true);
+        std::cout<<"[CROSSHAIR] Enabled. Press F8 in the game for a 1.5s HSV sample; "
+                 <<"no fresh valid track means control output is suppressed."<<std::endl;
+    }
+    void noteRawMouseMessage(){
+        assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
+    }
+    bool assistHotkeyIsHeld() const {
+        return assistHotkeyDown.load(std::memory_order_acquire);
+    }
+    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
+        const bool previous=assistHotkeyDown.exchange(held,std::memory_order_relaxed);
+        if(previous==held)return;
+        assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
+        if(held) {
+            if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
+        } else {
+            if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
+            if(controlSender) {
+                std::lock_guard<std::mutex> lock(controlMtx);
+                controlSender->reset();
+            }
+        }
+        std::cout<<"[INPUT] GLOBAL HOTKEY "<<(held?"DOWN":"UP")
+            <<" | source="<<rmbInputSourceName(source)
+            <<" | RMBHeld="<<(held?1:0)
+            <<" | device=";
+        if(device)std::cout<<"0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec;
+        else std::cout<<"N/A";
+        std::cout<<std::endl;
+    }
+    void title() {
+        int w,h,r;
+        double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
+        double inputMean,inputMax,outputAbsMax;
+        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
+        int compOver12=0,detCount=0;
+        uint64_t skipped=readbackSkipped.load();
+        float topScore=0;
+        std::array<float,6> rawRow0{};
+        const auto now=std::chrono::steady_clock::now();
+        const auto cutoff=now-std::chrono::seconds(1);
+        {
+            std::lock_guard<std::mutex> l(mtx);
+            w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
+            inferAge=inferenceFrameAgeMs;
+            inferEndAge=inferenceEndAgeMs;
+            mailboxAge=latestFrameTime.time_since_epoch().count()
+                ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
+            readbackAge=readbackAgeMs;
+            inputMean=latestInputMean;inputMax=latestInputMax;outputAbsMax=latestOutputAbsMax;
+            rawRow0=latestRawRow0;
+            cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
+            for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
+            for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
+            for(const auto& t:readbackSamples)if(t>=cutoff)++readbackCount;
+            for(const auto& t:consumerSamples)if(t.when>=cutoff) {
+                ++consumerCount;
+                if(t.fresh)++freshCount;else ++reuseCount;
+            }
+            for(const auto& t:inferenceSamples)if(t>=cutoff)++inferCount;
+            std::vector<double> compGaps;
+            for(size_t i=0;i<timingSamples.size();++i) {
+                const auto& sample=timingSamples[i];
+                if(i>0 && sample.callback>=cutoff) {
+                    const int64_t delta=sample.compositorTicks-timingSamples[i-1].compositorTicks;
+                    if(delta>0) {
+                        const double gapMs=static_cast<double>(delta)/10000.0;
+                        compGaps.push_back(gapMs);
+                        if(gapMs>12.0)++compOver12;
+                    }
+                }
+            }
+            if(!compGaps.empty()) {
+                std::sort(compGaps.begin(),compGaps.end());
+                for(double v:compGaps)compAvg+=v;
+                compAvg/=static_cast<double>(compGaps.size());
+                compMax=compGaps.back();
+                const size_t p95=std::min(compGaps.size()-1,
+                    static_cast<size_t>(0.95*static_cast<double>(compGaps.size()-1)));
+                compP95=compGaps[p95];
+            }
+            for(size_t i=1;i<callbackSamples.size();++i) {
+                if(callbackSamples[i]>=cutoff) {
+                    const double gap=std::chrono::duration<double,std::milli>(
+                        callbackSamples[i]-callbackSamples[i-1]).count();
+                    cbmax=std::max(cbmax,gap);
+                }
+            }
+        }
+        const bool diag=diagnosticOnly.load();
+        std::wstringstream s;
+        s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
+         <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
+         <<L" | Infer "<<inferCount<<L"/s | "<<(eventDispatch?L"EventFrame ":L"PollTick ")<<consumerCount<<L"/s"
+         <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
+         <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
+         <<(inferenceFailed?L" | ERROR":L"");
+        SetWindowTextW(wnd,s.str().c_str());
+
+        static auto lastConsoleReport=std::chrono::steady_clock::time_point{};
+        if(lastConsoleReport.time_since_epoch().count()==0 ||
+            now-lastConsoleReport>=std::chrono::seconds(1)) {
+            lastConsoleReport=now;
+            static uint64_t previousOverwriteCount=0;
+            const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
+            const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
+            previousOverwriteCount=overwriteTotal;
+            static uint64_t previousSupersededCount=0;
+            const uint64_t supersededTotal=supersededResults.load();
+            const uint64_t supersededPerSecond=supersededTotal-previousSupersededCount;
+            previousSupersededCount=supersededTotal;
+            std::vector<InferenceRunSample> recentSamples;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for(const auto& sample:inferenceRunSamples)
+                    if(sample.when>=cutoff)recentSamples.push_back(sample);
+            }
+            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes;
+            prepTimes.reserve(recentSamples.size());
+            runTimes.reserve(recentSamples.size());
+            postTimes.reserve(recentSamples.size());
+            dispatchWaitTimes.reserve(recentSamples.size());
+            for(const auto& sample:recentSamples) {
+                prepTimes.push_back(sample.preprocessMs);
+                runTimes.push_back(sample.inferenceMs);
+                postTimes.push_back(sample.postprocessMs);
+                dispatchWaitTimes.push_back(sample.dispatchWaitMs);
+            }
+            auto percentile=[](std::vector<double> values,double q) {
+                if(values.empty())return 0.0;
+                std::sort(values.begin(),values.end());
+                const size_t index=std::min(values.size()-1,
+                    static_cast<size_t>(q*static_cast<double>(values.size()-1)));
+                return values[index];
+            };
+            auto maximum=[](const std::vector<double>& values) {
+                return values.empty()?0.0:*std::max_element(values.begin(),values.end());
+            };
+            const double prepP50=percentile(prepTimes,0.50);
+            const double prepP95=percentile(prepTimes,0.95);
+            const double prepMax=maximum(prepTimes);
+            const double runP50=percentile(runTimes,0.50);
+            const double runP95=percentile(runTimes,0.95);
+            const double runP99=percentile(runTimes,0.99);
+            const double runMax=maximum(runTimes);
+            const double postP95=percentile(postTimes,0.95);
+            const double postMax=maximum(postTimes);
+            const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
+            const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
+            const double dispatchWaitMax=maximum(dispatchWaitTimes);
+            static bool logInitialized=false;
+            static std::ofstream perfLog;
+            if(!logInitialized) {
+                logInitialized=true;
+                try {
+                    const auto folder=std::filesystem::absolute("logs");
+                    std::filesystem::create_directories(folder);
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    std::ostringstream fileName;
+                    fileName<<"perf_"<<std::setfill('0')<<std::setw(4)<<st.wYear
+                        <<std::setw(2)<<st.wMonth<<std::setw(2)<<st.wDay<<"_"
+                        <<std::setw(2)<<st.wHour<<std::setw(2)<<st.wMinute
+                        <<std::setw(2)<<st.wSecond<<".txt";
+                    const auto filePath=folder/fileName.str();
+                    perfLog.open(filePath,std::ios::out|std::ios::trunc);
+                    if(perfLog)std::cout<<"[LOG] Performance log: "<<filePath.string()<<std::endl;
+                } catch(const std::exception& e) {
+                    std::cerr<<"[LOG] Could not create log: "<<e.what()<<std::endl;
+                }
+            }
+            std::ostringstream perfLine;
+            perfLine<<"[PERF] WGCFrame/s="<<frameCount
+                <<" | Readback/s="<<readbackCount
+                <<" | Inference/s="<<inferCount
+                <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
+                <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
+                <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
+                <<" | InferEndAge="<<inferEndAge<<"ms"
+                <<" | SchedulerTick/s="<<(eventDispatch?0:consumerCount)
+                <<" | PendingOverwrite/s="<<overwritePerSecond
+                <<" | SupersededResults/s="<<supersededPerSecond
+                <<" | ActiveWorkers="<<inferenceWorkerCount
+                <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
+                <<" | WGCBufferCount="<<wgcBufferCount
+                <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
+                <<" | MailboxAgeNow="<<mailboxAge<<"ms"
+                <<" | ReadbackAge="<<readbackAge<<"ms"
+                <<" | WGCSubmitAvg="<<ms<<"ms"
+                <<" | CallbackWorkAvg="<<callbackWorkMs<<"ms"
+                <<" | Preprocess="<<prep<<"ms"
+                <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
+                <<" | Inference="<<infer<<"ms"
+                <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
+                <<" | Postprocess="<<post<<"ms"
+                <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
+                <<" | PreprocessBackend="<<preprocessPathName
+                <<" | InputMean="<<inputMean
+                <<" | InputMax="<<inputMax
+                <<" | OutputAbsMax="<<outputAbsMax
+                <<" | Detections="<<detCount
+                <<" | TopScore="<<std::setprecision(5)<<topScore
+                <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
+                    <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
+                <<" | CaptureMode="<<captureModeName
+                <<" | CaptureTarget="<<captureTargetName
+                <<" | Provider="<<providerName
+                // Compositor/event gaps can grow when the source display is static;
+                // they are not equivalent to the GPU inference duration.
+                <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
+                <<" | WGCEventGapMax="<<cbmax<<"ms"
+                <<" | ReadbackSkipped="<<skipped
+                <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
+                <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
+                <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
+                <<" | CrosshairEnabled="<<(crosshairEnabled.load()?1:0)
+                <<" | CrosshairFound="<<(crosshairFound.load()?1:0)
+                <<" | CrosshairXY="<<crosshairX.load()<<","<<crosshairY.load()
+                <<" | CrosshairScore="<<crosshairScore.load()
+                <<" | CrosshairPixels="<<crosshairPixels.load()
+                <<" | CrosshairUpdate="<<crosshairUpdateMs.load()<<"ms"
+                <<" | InputQueueOverflow="<<inputEventOverflowTotal.load()
+                <<" | CrosshairSuppressed="<<assistCrosshairSuppressed.load()
+                <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
+                <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
+                <<" | RMBDownEvents="<<assistRawDownEvents.load()
+                <<" | RMBUpEvents="<<assistRawUpEvents.load()
+                <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
+                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":"NONE");})()
+                <<" | TargetFound="<<(assistTargetFound.load()?1:0)
+                <<" | TargetClass="<<assistTargetClass.load()
+                <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
+                <<" | UDPPacketsSent="<<assistUpdates.load()
+                <<" | UDPZeroPackets="<<assistZeroPackets.load()
+                <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
+                <<" | UDPNoMoveSuppressed="<<assistNoMoveSuppressed.load()
+                <<" | UDPStaleTargetSuppressed="<<assistStaleTargetSuppressed.load()
+                <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
+                <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
+                <<" | UDPSendErrors="<<assistSendFailures.load();
+            if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
+            if(readbackFailed)perfLine<<" | READBACK_ERROR";
+            std::cout<<perfLine.str()<<std::endl;
+            if(perfLog)perfLog<<perfLine.str()<<std::endl;
+        }
+    }
+    void paint(HDC dc,RECT const& rc) {
+        FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        std::shared_ptr<const std::vector<uint8_t>> framePixels;
+        std::vector<YoloDetection> frameDetections;
+        std::optional<std::pair<double,double>> frameAim;
+        int frameAimClass=-1;
+        int imageW=0,imageH=0;
+        const bool showCrosshair=crosshairEnabled.load(std::memory_order_relaxed);
+        const bool haveCrosshair=crosshairFound.load(std::memory_order_relaxed);
+        const double reticleX=crosshairX.load(std::memory_order_relaxed);
+        const double reticleY=crosshairY.load(std::memory_order_relaxed);
+        {
+            // Copy a coherent preview snapshot quickly; never hold the capture
+            // mailbox lock during StretchDIBits, Rectangle or text rendering.
+            std::lock_guard<std::mutex> l(mtx);
+            framePixels=pixels;
+            frameDetections=detections;
+            frameAim=latestAimPoint;
+            frameAimClass=latestAimClass;
+            if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
+               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
+                frameDetections.clear();
+                frameAim.reset();
+                frameAimClass=-1;
+            }
+            imageW=pw;imageH=ph;
+        }
+        if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
+            SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
+            RECT r=rc;DrawTextW(dc,L"Waiting for capture frame...",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            return;
+        }
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth=imageW;bi.bmiHeader.biHeight=-imageH;
+        bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
+        const int viewW=rc.right-rc.left,viewH=rc.bottom-rc.top;
+        SetStretchBltMode(dc,COLORONCOLOR);
+        StretchDIBits(dc,0,0,viewW,viewH,0,0,imageW,imageH,
+            framePixels->data(),&bi,DIB_RGB_COLORS,SRCCOPY);
+        HPEN pen=CreatePen(PS_SOLID,2,RGB(0,255,80));
+        HGDIOBJ oldPen=SelectObject(dc,pen);
+        HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+        SetBkMode(dc,TRANSPARENT);
+        for(const auto& det:frameDetections) {
+            int x1=static_cast<int>(det.x1*viewW/416.0f);
+            int y1=static_cast<int>(det.y1*viewH/416.0f);
+            int x2=static_cast<int>(det.x2*viewW/416.0f);
+            int y2=static_cast<int>(det.y2*viewH/416.0f);
+            Rectangle(dc,x1,y1,x2,y2);
+            wchar_t label[80]{};
+            swprintf_s(label,L"ID %d  %.0f%%",det.classId,det.confidence*100.0f);
+            SetTextColor(dc,RGB(0,255,80));
+            TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
+        }
+        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+        if(frameAim) {
+            const int ax=static_cast<int>(frameAim->first*viewW/416.0);
+            const int ay=static_cast<int>(frameAim->second*viewH/416.0);
+            HPEN aimPen=CreatePen(PS_SOLID,3,RGB(255,64,64));
+            HGDIOBJ oldAimPen=SelectObject(dc,aimPen);
+            HGDIOBJ oldAimBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+            MoveToEx(dc,ax-12,ay,nullptr);LineTo(dc,ax+13,ay);
+            MoveToEx(dc,ax,ay-12,nullptr);LineTo(dc,ax,ay+13);
+            Ellipse(dc,ax-6,ay-6,ax+7,ay+7);
+            wchar_t aimLabel[64]{};
+            swprintf_s(aimLabel,L"NEAREST %s",frameAimClass==1?L"HEAD":L"BODY");
+            SetTextColor(dc,RGB(255,80,80));
+            TextOutW(dc,std::min(viewW-120,ax+10),std::max(0,ay-24),
+                aimLabel,static_cast<int>(wcslen(aimLabel)));
+            SelectObject(dc,oldAimBrush);SelectObject(dc,oldAimPen);DeleteObject(aimPen);
+        }
+        if(showCrosshair) {
+            const int centerX=viewW/2,centerY=viewH/2;
+            HPEN centerPen=CreatePen(PS_DOT,1,RGB(255,64,64));
+            HGDIOBJ oldCenter=SelectObject(dc,centerPen);
+            MoveToEx(dc,centerX-10,centerY,nullptr);LineTo(dc,centerX+11,centerY);
+            MoveToEx(dc,centerX,centerY-10,nullptr);LineTo(dc,centerX,centerY+11);
+            SelectObject(dc,oldCenter);DeleteObject(centerPen);
+            if(haveCrosshair) {
+                const int rx=static_cast<int>(reticleX*viewW/imageW);
+                const int ry=static_cast<int>(reticleY*viewH/imageH);
+                HPEN reticlePen=CreatePen(PS_SOLID,2,RGB(0,255,255));
+                HGDIOBJ oldReticle=SelectObject(dc,reticlePen);
+                MoveToEx(dc,rx-14,ry,nullptr);LineTo(dc,rx+15,ry);
+                MoveToEx(dc,rx,ry-14,nullptr);LineTo(dc,rx,ry+15);
+                Ellipse(dc,rx-5,ry-5,rx+6,ry+6);
+                SelectObject(dc,oldReticle);DeleteObject(reticlePen);
+            }
+        }
+        SetTextColor(dc,RGB(255,255,0));
+        RECT label{8,8,viewW-8,40};
+        wchar_t statusLabel[180]{};
+        if(showCrosshair) {
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.25 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle | 1/2/3 ROI | D diagnostic | S save | ESC exit",reticleX,reticleY);
+            else swprintf_s(statusLabel,L"CSAssist V1.25 | Crosshair NOT FOUND - output suppressed | Press F8 to sample | Red=center");
+        } else {
+            swprintf_s(statusLabel,L"CSAssist V1.25 | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+        }
+        DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
+    }
+    bool save() {
+        std::shared_ptr<const std::vector<uint8_t>> framePixels;
+        int imageW=0,imageH=0;
+        {
+            std::lock_guard<std::mutex> l(mtx);
+            framePixels=pixels;
+            imageW=pw;imageH=ph;
+        }
+        if(!framePixels||framePixels->empty())return false;
+        std::filesystem::create_directories(L"captures");
+        SYSTEMTIME st{};GetLocalTime(&st);
+        std::wstringstream n;
+        n<<L"captures\\roi_"<<st.wYear<<st.wMonth<<st.wDay<<L"_"
+         <<st.wHour<<st.wMinute<<st.wSecond<<L".bmp";
+        BITMAPFILEHEADER a{};BITMAPINFOHEADER b{};
+        a.bfType=0x4D42;a.bfOffBits=sizeof(a)+sizeof(b);
+        a.bfSize=a.bfOffBits+static_cast<DWORD>(framePixels->size());
+        b.biSize=sizeof(b);b.biWidth=imageW;b.biHeight=-imageH;b.biPlanes=1;
+        b.biBitCount=32;b.biCompression=BI_RGB;b.biSizeImage=static_cast<DWORD>(framePixels->size());
+        std::ofstream f(std::filesystem::path(n.str()),std::ios::binary);
+        if(!f)return false;
+        f.write(reinterpret_cast<const char*>(&a),sizeof(a));
+        f.write(reinterpret_cast<const char*>(&b),sizeof(b));
+        f.write(reinterpret_cast<const char*>(framePixels->data()),static_cast<std::streamsize>(framePixels->size()));
+        return f.good();
+    }
+};
+Engine* engine=nullptr;
+enum class AssistHotkeyKind { MouseLeft,MouseRight,MouseMiddle,MouseX1,MouseX2,Keyboard };
+struct AssistHotkeyConfig {
+    AssistHotkeyKind kind=AssistHotkeyKind::MouseRight;
+    int vk=0;
+    int requiredModifiers=0; // bit 0=Ctrl, bit 1=Shift, bit 2=Alt
+    bool toggle=false;
+    std::wstring label=L"mouse-right";
+};
+AssistHotkeyConfig gAssistHotkey;
+std::atomic<bool> globalHookReady{false};
+std::atomic<bool> globalHookThreadRunning{false};
+std::atomic<DWORD> globalHookThreadId{0};
+std::atomic<bool> stopInputStateThread{false};
+std::thread globalMouseHookThread;
+std::thread inputStateThread;
+std::mutex globalHookInitMutex;
+std::condition_variable globalHookInitCv;
+bool globalHookInitComplete=false;
+HANDLE globalInputEvent=nullptr;
+std::atomic<bool> globalPhysicalHotkeyDown{false};
+std::atomic<uint64_t> inputEventHead{0},inputEventTail{0},inputEventOverflow{0},inputEventOverflowTotal{0};
+struct AssistInputEvent { bool down=false; bool toggle=false; };
+static constexpr uint64_t InputQueueCapacity=64;
+std::array<AssistInputEvent,InputQueueCapacity> inputEventQueue{};
+std::atomic<bool> rawFallbackPhysicalDown{false};
+std::array<bool,256> globalKeyboardDown{};
+bool globalKeyboardComboActive=false;
+
+bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
+void enqueueAssistInput(bool down,bool toggle) {
+    const uint64_t head=inputEventHead.load(std::memory_order_relaxed);
+    const uint64_t tail=inputEventTail.load(std::memory_order_acquire);
+    if(head-tail<InputQueueCapacity) {
+        inputEventQueue[head%InputQueueCapacity]={down,toggle};
+        inputEventHead.store(head+1,std::memory_order_release);
+    } else {
+        inputEventOverflow.fetch_add(1,std::memory_order_relaxed);
+        inputEventOverflowTotal.fetch_add(1,std::memory_order_relaxed);
+    }
+    if(globalInputEvent)SetEvent(globalInputEvent);
+}
+void publishPhysicalHotkey(bool down) {
+    const bool previous=globalPhysicalHotkeyDown.exchange(down,std::memory_order_acq_rel);
+    if(previous==down)return;
+    if(gAssistHotkey.toggle) {
+        if(down)enqueueAssistInput(true,true);
+    } else {
+        enqueueAssistInput(down,false);
+    }
+}
+
+LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
+    if(code==HC_ACTION) {
+        const auto* m=reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+        bool down=false,up=false,match=false;
+        switch(gAssistHotkey.kind) {
+        case AssistHotkeyKind::MouseLeft:
+            down=(message==WM_LBUTTONDOWN||message==WM_NCLBUTTONDOWN);
+            up=(message==WM_LBUTTONUP||message==WM_NCLBUTTONUP); match=down||up; break;
+        case AssistHotkeyKind::MouseRight:
+            down=(message==WM_RBUTTONDOWN||message==WM_NCRBUTTONDOWN);
+            up=(message==WM_RBUTTONUP||message==WM_NCRBUTTONUP); match=down||up; break;
+        case AssistHotkeyKind::MouseMiddle:
+            down=(message==WM_MBUTTONDOWN||message==WM_NCMBUTTONDOWN);
+            up=(message==WM_MBUTTONUP||message==WM_NCMBUTTONUP); match=down||up; break;
+        case AssistHotkeyKind::MouseX1:
+        case AssistHotkeyKind::MouseX2: {
+            const bool wanted=(HIWORD(m->mouseData)==(gAssistHotkey.kind==AssistHotkeyKind::MouseX1?XBUTTON1:XBUTTON2));
+            down=(message==WM_XBUTTONDOWN||message==WM_NCXBUTTONDOWN)&&wanted;
+            up=(message==WM_XBUTTONUP||message==WM_NCXBUTTONUP)&&wanted;
+            match=down||up; break;
+        }
+        case AssistHotkeyKind::Keyboard: break;
+        }
+        if(match)publishPhysicalHotkey(down);
+    }
+    return CallNextHookEx(nullptr,code,message,data);
+}
+LRESULT CALLBACK GlobalLowLevelKeyboardProc(int code,WPARAM message,LPARAM data) {
+    if(code==HC_ACTION && gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
+        const auto* k=reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        const int vk=static_cast<int>(k->vkCode);
+        const bool down=(message==WM_KEYDOWN||message==WM_SYSKEYDOWN);
+        const bool up=(message==WM_KEYUP||message==WM_SYSKEYUP);
+        if(vk>=0&&vk<static_cast<int>(globalKeyboardDown.size())) {
+            if(down)globalKeyboardDown[static_cast<size_t>(vk)]=true;
+            else if(up)globalKeyboardDown[static_cast<size_t>(vk)]=false;
+        }
+        auto modifierDown=[](int left,int right,int generic) {
+            return globalKeyboardDown[static_cast<size_t>(left)]||
+                   globalKeyboardDown[static_cast<size_t>(right)]||
+                   globalKeyboardDown[static_cast<size_t>(generic)];
+        };
+        const bool ctrl=modifierDown(VK_LCONTROL,VK_RCONTROL,VK_CONTROL);
+        const bool shift=modifierDown(VK_LSHIFT,VK_RSHIFT,VK_SHIFT);
+        const bool alt=modifierDown(VK_LMENU,VK_RMENU,VK_MENU);
+        const bool modifiersOk=((gAssistHotkey.requiredModifiers&1)==0||ctrl)&&
+            ((gAssistHotkey.requiredModifiers&2)==0||shift)&&
+            ((gAssistHotkey.requiredModifiers&4)==0||alt);
+        if(vk==gAssistHotkey.vk) {
+            if(down&&modifiersOk&&!globalKeyboardComboActive) {
+                globalKeyboardComboActive=true;
+                publishPhysicalHotkey(true);
+            } else if(up&&globalKeyboardComboActive) {
+                globalKeyboardComboActive=false;
+                publishPhysicalHotkey(false);
+            }
+        }
+        // Releasing a required modifier while the trigger key is still down
+        // must release the hold-mode hotkey immediately.
+        if(up&&globalKeyboardComboActive&&!modifiersOk&&vk!=gAssistHotkey.vk) {
+            globalKeyboardComboActive=false;
+            publishPhysicalHotkey(false);
+        }
+    }
+    return CallNextHookEx(nullptr,code,message,data);
+}
+
+void globalMouseHookThreadMain() {
+    MSG msg{};
+    PeekMessageW(&msg,nullptr,WM_USER,WM_USER,PM_NOREMOVE);
+    globalHookThreadId.store(GetCurrentThreadId(),std::memory_order_release);
+    HHOOK mouseHook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
+    HHOOK keyboardHook=SetWindowsHookExW(WH_KEYBOARD_LL,GlobalLowLevelKeyboardProc,GetModuleHandleW(nullptr),0);
+    const bool selectedReady=isMouseHotkey()?(mouseHook!=nullptr):(keyboardHook!=nullptr);
+    globalHookReady.store(selectedReady,std::memory_order_release);
+    globalHookThreadRunning.store(selectedReady,std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(globalHookInitMutex);
+        globalHookInitComplete=true;
+    }
+    globalHookInitCv.notify_all();
+    if(!selectedReady) {
+        std::cerr<<"[INPUT] Selected low-level hook install failed; Win32 error="<<GetLastError()<<std::endl;
+        if(mouseHook)UnhookWindowsHookEx(mouseHook);
+        if(keyboardHook)UnhookWindowsHookEx(keyboardHook);
+        return;
+    }
+    std::cout<<"[INPUT] Global low-level mouse/keyboard hooks installed; selected="
+             <<(isMouseHotkey()?"mouse":"keyboard")<<std::endl;
+    while(GetMessageW(&msg,nullptr,0,0)>0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if(mouseHook)UnhookWindowsHookEx(mouseHook);
+    if(keyboardHook)UnhookWindowsHookEx(keyboardHook);
+    globalPhysicalHotkeyDown.store(false,std::memory_order_release);
+    globalKeyboardDown.fill(false);globalKeyboardComboActive=false;
+    enqueueAssistInput(false,false);
+    stopInputStateThread.store(true,std::memory_order_release);
+    if(globalInputEvent)SetEvent(globalInputEvent);
+    globalHookReady.store(false,std::memory_order_release);
+    globalHookThreadRunning.store(false,std::memory_order_release);
+}
+
+void stopGlobalRmbFallback() {
+    stopInputStateThread.store(true,std::memory_order_release);
+    if(globalInputEvent)SetEvent(globalInputEvent);
+    if(inputStateThread.joinable())inputStateThread.join();
+    const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
+    if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
+    if(globalMouseHookThread.joinable())globalMouseHookThread.join();
+    if(engine)engine->setRmbHeld(false,nullptr,RmbInputSource::LowLevelHook);
+    if(globalInputEvent){CloseHandle(globalInputEvent);globalInputEvent=nullptr;}
+    globalHookReady.store(false,std::memory_order_release);
+    globalHookThreadId.store(0,std::memory_order_release);
+}
+
+bool startGlobalRmbFallback() {
+    {
+        std::lock_guard<std::mutex> lock(globalHookInitMutex);
+        globalHookInitComplete=false;
+    }
+    globalPhysicalHotkeyDown.store(false,std::memory_order_release);
+    globalHookReady.store(false,std::memory_order_release);
+    globalHookThreadId.store(0,std::memory_order_release);
+    inputEventHead.store(0);inputEventTail.store(0);inputEventOverflow.store(0);inputEventOverflowTotal.store(0);
+    rawFallbackPhysicalDown.store(false,std::memory_order_release);
+    stopInputStateThread.store(false,std::memory_order_release);
+    globalInputEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(!globalInputEvent)throw std::runtime_error("CreateEvent for input dispatch failed");
+    globalMouseHookThread=std::thread(globalMouseHookThreadMain);
+    bool initCompleted=false;
+    {
+        std::unique_lock<std::mutex> lock(globalHookInitMutex);
+        initCompleted=globalHookInitCv.wait_for(lock,std::chrono::milliseconds(1500),[] {return globalHookInitComplete;});
+    }
+    if(!initCompleted) {
+        const DWORD tid=globalHookThreadId.load(std::memory_order_acquire);
+        if(tid)PostThreadMessageW(tid,WM_QUIT,0,0);
+    }
+    if(!globalHookReady.load(std::memory_order_acquire)) {
+        if(globalMouseHookThread.joinable())globalMouseHookThread.join();
+        globalHookThreadId.store(0,std::memory_order_release);
+        std::cout<<"[INPUT] Low-level hook unavailable; using Raw Input fallback for mouse hotkeys only."<<std::endl;
+        return false;
+    }
+    inputStateThread=std::thread([] {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        bool active=false;
+        while(!stopInputStateThread.load(std::memory_order_acquire)) {
+            WaitForSingleObject(globalInputEvent,INFINITE);
+            uint64_t tail=inputEventTail.load(std::memory_order_relaxed);
+            const uint64_t head=inputEventHead.load(std::memory_order_acquire);
+            while(tail<head) {
+                const AssistInputEvent ev=inputEventQueue[tail%InputQueueCapacity];
+                ++tail;
+                inputEventTail.store(tail,std::memory_order_release);
+                if(ev.toggle) { if(ev.down)active=!active; }
+                else active=ev.down;
+                if(engine)engine->setRmbHeld(active,nullptr,RmbInputSource::LowLevelHook);
+            }
+            if(inputEventOverflow.exchange(0,std::memory_order_acq_rel)>0) {
+                // Fail-safe recovery: hold mode follows the current physical state;
+                // toggle mode is forced OFF because a missed edge makes parity unknown.
+                active=gAssistHotkey.toggle?false:globalPhysicalHotkeyDown.load(std::memory_order_acquire);
+                if(engine)engine->setRmbHeld(active,nullptr,RmbInputSource::LowLevelHook);
+                std::cerr<<"[INPUT] Event queue overflow; state resynchronized fail-safe."<<std::endl;
+            }
+        }
+    });
+    std::cout<<"[INPUT] Event-driven hotkey dispatch active; no 1ms polling."
+             <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
+    return true;
+}
+
+bool parseAssistHotkey(const std::wstring& input,AssistHotkeyConfig& out) {
+    std::wstring v=lowerWide(input);
+    out.label=v;out.requiredModifiers=0;out.vk=0;
+    if(v==L"mouse-left")out.kind=AssistHotkeyKind::MouseLeft;
+    else if(v==L"mouse-right")out.kind=AssistHotkeyKind::MouseRight;
+    else if(v==L"mouse-middle")out.kind=AssistHotkeyKind::MouseMiddle;
+    else if(v==L"mouse-x1")out.kind=AssistHotkeyKind::MouseX1;
+    else if(v==L"mouse-x2")out.kind=AssistHotkeyKind::MouseX2;
+    else if(v.rfind(L"key-",0)==0) {
+        out.kind=AssistHotkeyKind::Keyboard;
+        std::wstring spec=v.substr(4);
+        std::vector<std::wstring> parts;
+        size_t begin=0;
+        while(begin<=spec.size()) {
+            size_t pos=spec.find(L'+',begin);
+            parts.push_back(spec.substr(begin,pos==std::wstring::npos?std::wstring::npos:pos-begin));
+            if(pos==std::wstring::npos)break;
+            begin=pos+1;
+        }
+        if(parts.empty()||parts.back().empty())return false;
+        for(size_t i=0;i+1<parts.size();++i) {
+            if(parts[i]==L"ctrl"||parts[i]==L"control")out.requiredModifiers|=1;
+            else if(parts[i]==L"shift")out.requiredModifiers|=2;
+            else if(parts[i]==L"alt")out.requiredModifiers|=4;
+            else return false;
+        }
+        const std::wstring& key=parts.back();
+        if(key==L"space")out.vk=VK_SPACE;
+        else if(key==L"tab")out.vk=VK_TAB;
+        else if(key==L"enter")out.vk=VK_RETURN;
+        else if(key==L"shift"||key==L"leftshift")out.vk=VK_LSHIFT;
+        else if(key==L"rightshift")out.vk=VK_RSHIFT;
+        else if(key==L"ctrl"||key==L"leftctrl")out.vk=VK_LCONTROL;
+        else if(key==L"rightctrl")out.vk=VK_RCONTROL;
+        else if(key==L"alt"||key==L"leftalt")out.vk=VK_LMENU;
+        else if(key==L"rightalt")out.vk=VK_RMENU;
+        else if(key.size()==2&&key[0]==L'f'&&key[1]>=L'1'&&key[1]<=L'9')out.vk=VK_F1+(key[1]-L'1');
+        else if(key.size()==3&&key[0]==L'f'&&key[1]==L'1'&&key[2]>=L'0'&&key[2]<=L'2')out.vk=VK_F10+(key[2]-L'0');
+        else if(key.size()==1&&((key[0]>=L'a'&&key[0]<=L'z')||(key[0]>=L'0'&&key[0]<=L'9')))out.vk=static_cast<int>(key[0]);
+        else return false;
+    } else return false;
+    return out.kind!=AssistHotkeyKind::Keyboard||out.vk!=0;
+}
+
+bool rawInputHotkeyTransition(USHORT flags,bool& down) {
+    switch(gAssistHotkey.kind) {
+    case AssistHotkeyKind::MouseLeft:
+        if(flags&RI_MOUSE_LEFT_BUTTON_DOWN){down=true;return true;}
+        if(flags&RI_MOUSE_LEFT_BUTTON_UP){down=false;return true;} break;
+    case AssistHotkeyKind::MouseRight:
+        if(flags&RI_MOUSE_RIGHT_BUTTON_DOWN){down=true;return true;}
+        if(flags&RI_MOUSE_RIGHT_BUTTON_UP){down=false;return true;} break;
+    case AssistHotkeyKind::MouseMiddle:
+        if(flags&RI_MOUSE_MIDDLE_BUTTON_DOWN){down=true;return true;}
+        if(flags&RI_MOUSE_MIDDLE_BUTTON_UP){down=false;return true;} break;
+    case AssistHotkeyKind::MouseX1:
+        if(flags&RI_MOUSE_BUTTON_4_DOWN){down=true;return true;}
+        if(flags&RI_MOUSE_BUTTON_4_UP){down=false;return true;} break;
+    case AssistHotkeyKind::MouseX2:
+        if(flags&RI_MOUSE_BUTTON_5_DOWN){down=true;return true;}
+        if(flags&RI_MOUSE_BUTTON_5_UP){down=false;return true;} break;
+    case AssistHotkeyKind::Keyboard: break;
+    }
+    return false;
+}
+
+struct GlobalRmbFallbackGuard {
+    ~GlobalRmbFallbackGuard(){stopGlobalRmbFallback();}
+};
+
+bool registerGlobalRawMouse(HWND target) {
+    RAWINPUTDEVICE device{};
+    device.usUsagePage=0x01; // HID_USAGE_PAGE_GENERIC
+    device.usUsage=0x02;     // HID_USAGE_GENERIC_MOUSE
+    device.dwFlags=RIDEV_INPUTSINK;
+    device.hwndTarget=target;
+    if(!RegisterRawInputDevices(&device,1,sizeof(device))) {
+        const DWORD error=GetLastError();
+        std::cerr<<"[INPUT] RegisterRawInputDevices failed; Win32 error="<<error<<std::endl;
+        return false;
+    }
+    std::cout<<"[INPUT] Global Raw Input mouse sink registered (RIDEV_INPUTSINK)."
+             <<" Foreground-window gate: OFF."<<std::endl;
+    return true;
+}
+LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
+    switch(m) {
+    case WM_INPUT: {
+        UINT bytes=0;
+        const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
+        if(GetRawInputData(input,RID_INPUT,nullptr,&bytes,sizeof(RAWINPUTHEADER))==0 &&
+           bytes>=sizeof(RAWINPUT)) {
+            std::vector<BYTE> rawData(bytes);
+            const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
+                                               sizeof(RAWINPUTHEADER));
+            if(copied==bytes) {
+                const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
+                if(raw->header.dwType==RIM_TYPEMOUSE) {
+                    if(engine)engine->noteRawMouseMessage();
+                    const USHORT flags=raw->data.mouse.usButtonFlags;
+                    // LLHOOK is authoritative when installed; Raw Input is the fallback.
+                    if(engine&&!globalHookReady.load(std::memory_order_acquire)&&isMouseHotkey()) {
+                        bool down=false;
+                        if(rawInputHotkeyTransition(flags,down)) {
+                            const bool previous=rawFallbackPhysicalDown.exchange(down,std::memory_order_acq_rel);
+                            if(previous!=down) {
+                                if(gAssistHotkey.toggle) {
+                                    if(down)engine->setRmbHeld(!engine->assistHotkeyIsHeld(),raw->header.hDevice,RmbInputSource::RawInput);
+                                } else engine->setRmbHeld(down,raw->header.hDevice,RmbInputSource::RawInput);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Required by Windows for foreground RIM_INPUT cleanup; harmless for INPUTSINK.
+        return DefWindowProcW(w,m,p,l);
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};HDC dc=BeginPaint(w,&ps);
+        RECT r{};GetClientRect(w,&r);
+        if(engine)engine->paint(dc,r);
+        EndPaint(w,&ps);return 0;
+    }
+    case WM_KEYDOWN:
+        if(engine) {
+            if(p=='1')engine->resize(256);
+            else if(p=='2')engine->resize(320);
+            else if(p=='3')engine->resize(416);
+            else if(p==VK_OEM_PLUS||p==VK_ADD)engine->resize(engine->roi()+32);
+            else if(p==VK_OEM_MINUS||p==VK_SUBTRACT)engine->resize(engine->roi()-32);
+            else if(p=='S')MessageBoxW(w,engine->save()?L"Saved ROI BMP in captures folder.":L"No frame to save.",L"Capture",MB_OK);
+            else if(p=='D')engine->toggleDiagnostic();
+            else if(p==VK_ESCAPE)DestroyWindow(w);
+        }
+        return 0;
+    case WM_TIMER:if(engine)engine->title();return 0;
+    case WM_DESTROY:PostQuitMessage(0);return 0;
+    }
+    return DefWindowProcW(w,m,p,l);
+}
+int wmain(int argc,wchar_t** argv) {
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
+        int monitor=0,roi=416,ox=0,oy=0;
+        for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
+        bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
+             preferOpenVino=true,noPreview=false,captureWindow=false;
+        std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
+        int previewHz=60,ovWorkers=1,wgcBuffers=2;
+        bool eventDispatch=true,assistArm=false,crosshairEnable=false;
+        std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
+        int udpPort=46792;
+        std::string udpIp="192.168.77.2";
+        PidSettings pidSettings;
+        std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
+        for(int i=1;i<argc;++i) {
+            std::wstring a=argv[i];
+            if(a==L"--list-monitors")list=true;
+            else if(a==L"--list-windows")listWindows=true;
+            else if(a==L"--capture"&&i+1<argc) {
+                captureMode=lowerWide(argv[++i]);
+                if(captureMode==L"window")captureWindow=true;
+                else if(captureMode==L"monitor")captureWindow=false;
+                else throw std::runtime_error("--capture must be monitor or window");
+            }
+            else if(a==L"--window-process"&&i+1<argc)windowProcess=argv[++i];
+            else if(a==L"--window-title"&&i+1<argc)windowTitle=argv[++i];
+            else if(a==L"--monitor"&&i+1<argc)monitor=std::stoi(argv[++i]);
+            else if(a==L"--roi"&&i+1<argc)roi=std::stoi(argv[++i]);
+            else if(a==L"--offset-x"&&i+1<argc)ox=std::stoi(argv[++i]);
+            else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
+            else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
+            else if(a==L"--cpu")cpu=true;
+            else if(a==L"--no-preview")noPreview=true;
+            else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
+            else if(a==L"--wgc-buffers"&&i+1<argc) {
+                wgcBuffers=std::stoi(argv[++i]);
+                if(wgcBuffers<1||wgcBuffers>3)
+                    throw std::runtime_error("--wgc-buffers must be 1, 2, or 3");
+            }
+            else if(a==L"--dispatch"&&i+1<argc) {
+                std::wstring mode=lowerWide(argv[++i]);
+                if(mode==L"event")eventDispatch=true;
+                else if(mode==L"poll")eventDispatch=false;
+                else throw std::runtime_error("--dispatch must be event or poll");
+            }
+            else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
+            else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
+            else if(a==L"--assist-arm")assistArm=true;
+            else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
+            else if(a==L"--assist-hotkey-mode"&&i+1<argc)assistHotkeyMode=lowerWide(argv[++i]);
+            else if(a==L"--crosshair-enable")crosshairEnable=true;
+            else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-x"&&i+1<argc)pidSettings.kiX=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-x"&&i+1<argc)pidSettings.kdX=std::stod(argv[++i]);
+            else if(a==L"--pid-kp-y"&&i+1<argc)pidSettings.kpY=std::stod(argv[++i]);
+            else if(a==L"--pid-ki-y"&&i+1<argc)pidSettings.kiY=std::stod(argv[++i]);
+            else if(a==L"--pid-kd-y"&&i+1<argc)pidSettings.kdY=std::stod(argv[++i]);
+            else if(a==L"--pid-deadzone"&&i+1<argc)pidSettings.deadzone=std::stod(argv[++i]);
+            else if(a==L"--pid-max"&&i+1<argc)pidSettings.maxMove=std::stod(argv[++i]);
+            else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
+            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
+            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
+            else if(a==L"--aim-head-enabled"&&i+1<argc)pidSettings.enableHead=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-body-enabled"&&i+1<argc)pidSettings.enableBody=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-head-priority"&&i+1<argc)pidSettings.headPriority=std::stoi(argv[++i]);
+            else if(a==L"--aim-body-priority"&&i+1<argc)pidSettings.bodyPriority=std::stoi(argv[++i]);
+            else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
+            else if(a==L"--ov-requests"&&i+1<argc) {
+                ovWorkers=std::stoi(argv[++i]);
+                if(ovWorkers!=1&&ovWorkers!=2)
+                    throw std::runtime_error("--ov-requests must be 1 or 2");
+            }
+            else if(a==L"--backend"&&i+1<argc) {
+                std::wstring backend=argv[++i];
+                if(backend==L"openvino")preferOpenVino=true;
+                else if(backend==L"directml")preferOpenVino=false;
+                else throw std::runtime_error("--backend must be openvino or directml");
+            }
+            else if(a==L"--dml-queue"&&i+1<argc) {
+                std::wstring mode=argv[++i];
+                if(mode==L"high")highPriorityDmlQueue=true;
+                else if(mode==L"normal")highPriorityDmlQueue=false;
+                else throw std::runtime_error("--dml-queue must be high or normal");
+            }
+            else throw std::runtime_error("Invalid command-line arguments");
+        }
+        if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
+            throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
+        if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
+        else if(assistHotkeyMode==L"toggle")gAssistHotkey.toggle=true;
+        else throw std::runtime_error("--assist-hotkey-mode must be hold or toggle");
+        for(size_t i=0;i<ms.size();++i)
+            std::wcout<<i<<L": "<<ms[i].name<<L" "<<ms[i].r.right-ms[i].r.left<<L"x"
+                <<ms[i].r.bottom-ms[i].r.top<<(ms[i].primary?L" [primary]":L"")<<L"\n";
+        if(list)return 0;
+        if(listWindows) {
+            printTopLevelWindows();
+            return 0;
+        }
+        if(monitor<0||monitor>=static_cast<int>(ms.size()))
+            throw std::runtime_error("Bad monitor index");
+
+        HWND targetWindow=nullptr;
+        std::wstring targetTitle,targetProcess;
+        Monitor captureMonitor=ms[monitor];
+        if(captureWindow) {
+            auto candidates=enumerateTopLevelWindows();
+            const auto wantedProcess=lowerWide(windowProcess);
+            const auto wantedTitle=lowerWide(windowTitle);
+            auto found=std::find_if(candidates.begin(),candidates.end(),[&](const WindowCandidate& w) {
+                const bool processMatches=lowerWide(w.process)==wantedProcess;
+                const bool titleMatches=wantedTitle.empty()||
+                    lowerWide(w.title).find(wantedTitle)!=std::wstring::npos;
+                return processMatches&&titleMatches;
+            });
+            if(found==candidates.end()) {
+                std::wcerr<<L"[WGC] Could not find a visible window for process "
+                    <<windowProcess<<L". Available windows:\n";
+                printTopLevelWindows();
+                throw std::runtime_error(
+                    "Game window not found. Run CS 1.6 first; use --list-windows to check its process name.");
+            }
+            targetWindow=found->hwnd;
+            targetTitle=found->title;
+            targetProcess=found->process;
+            const HMONITOR targetMonitor=MonitorFromWindow(targetWindow,MONITOR_DEFAULTTONEAREST);
+            const auto monitorIt=std::find_if(ms.begin(),ms.end(),
+                [&](const Monitor& m){return m.h==targetMonitor;});
+            if(monitorIt==ms.end())
+                throw std::runtime_error("Could not identify the monitor containing the game window.");
+            captureMonitor=*monitorIt;
+            std::wcout<<L"[WGC] Selected largest matching game window: "
+                <<targetProcess<<L" | "<<targetTitle<<L"\n";
+        }
+        const wchar_t* cls=L"WGCMonitorROIWindow";
+        WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+        if(!RegisterClassW(&wc))throw std::runtime_error("RegisterClassW failed");
+        HWND window=CreateWindowW(cls,L"WGC Monitor ROI",
+            WS_OVERLAPPEDWINDOW|(noPreview?0:WS_VISIBLE),
+            ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
+            nullptr,nullptr,wc.hInstance,nullptr);
+        if(!window)throw std::runtime_error("CreateWindowW failed");
+        if(!noPreview) {
+            // Prevent the monitor capture feed from capturing its own preview.
+            // This is supported on Windows 10 2004+ for an owned top-level HWND.
+            if(SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE))
+                std::cout<<"[PREVIEW] Excluded own preview window from WGC monitor capture."<<std::endl;
+            else
+                std::cout<<"[PREVIEW] Display affinity unavailable; continuing normally."<<std::endl;
+        } else {
+            std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
+        }
+        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
+        e.configureCrosshair(crosshairConfigPath,crosshairEnable);
+        GlobalRmbFallbackGuard rmbFallbackGuard;
+        if(assistArm) {
+            e.configureUdp(udpIp,udpPort,pidSettings);
+            const bool hookReady=startGlobalRmbFallback();
+            if(!hookReady && !isMouseHotkey())
+                throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
+            // Raw Input is required only when the selected mouse low-level hook
+            // could not be installed. Do not make an otherwise-working keyboard
+            // hotkey or mouse hook depend on a second, unused registration path.
+            if(!hookReady && isMouseHotkey()) {
+                if(!registerGlobalRawMouse(window))
+                    throw std::runtime_error("Mouse hook and Raw Input fallback are both unavailable. Check the Windows input subsystem and run the program normally (not as a service).");
+                std::cout<<"[INPUT] Control input fallback: RIDEV_INPUTSINK / WM_INPUT."<<std::endl;
+            }
+        }
+        e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
+            modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
+        std::cout<<"[V1.25] Event-driven global hotkeys + adaptive PID + optional crosshair tracking"
+            <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
+            <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
+            <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
+            <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | WGC buffers="<<wgcBuffers
+            <<" | OpenVINO requests="<<ovWorkers
+            <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")<<std::endl;
+        SetTimer(window,1,350,nullptr);
+        MSG msg{};
+        while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+        KillTimer(window,1);stopGlobalRmbFallback();e.stop();engine=nullptr;
+        return 0;
+    }catch(winrt::hresult_error const& e){
+        MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);return 2;
+    }catch(std::exception const& e){
+        MessageBoxA(nullptr,e.what(),"WGC error",MB_OK|MB_ICONERROR);return 1;
+    }
+}
