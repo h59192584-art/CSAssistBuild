@@ -1,0 +1,187 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <thread>
+
+class MakcuSerialSender {
+    HANDLE port_=INVALID_HANDLE_VALUE;
+    std::wstring portName_;
+    DWORD baud_=0;
+    std::string firmware_="unknown";
+    std::thread worker_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    bool stopping_=false;
+    bool pending_=false;
+    int pendingX_=0,pendingY_=0;
+    std::chrono::steady_clock::time_point pendingAt_{};
+    std::atomic<bool> failed_{false};
+    std::atomic<uint64_t> accepted_{0},written_{0},expired_{0},writeErrors_{0};
+
+    static std::wstring widen(const std::string& s) {
+        if(s.empty()) return {};
+        const int n=MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0);
+        if(n<=0) return std::wstring(s.begin(),s.end());
+        std::wstring out(n,L'\0');
+        MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),out.data(),n);
+        return out;
+    }
+    static std::wstring devicePath(const std::wstring& name) {
+        if(name.rfind(L"\\\\.\\",0)==0) return name;
+        return L"\\\\.\\"+name;
+    }
+    bool openAt(DWORD baud) {
+        if(port_!=INVALID_HANDLE_VALUE) { CloseHandle(port_); port_=INVALID_HANDLE_VALUE; }
+        port_=CreateFileW(devicePath(portName_).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
+                          OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(port_==INVALID_HANDLE_VALUE) return false;
+        SetupComm(port_,4096,4096);
+        DCB dcb{}; dcb.DCBlength=sizeof(dcb);
+        if(!GetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
+        dcb.BaudRate=baud; dcb.ByteSize=8; dcb.Parity=NOPARITY; dcb.StopBits=ONESTOPBIT;
+        dcb.fBinary=TRUE; dcb.fParity=FALSE;
+        dcb.fOutxCtsFlow=FALSE; dcb.fOutxDsrFlow=FALSE; dcb.fDtrControl=DTR_CONTROL_ENABLE;
+        dcb.fDsrSensitivity=FALSE; dcb.fTXContinueOnXoff=TRUE;
+        dcb.fOutX=FALSE; dcb.fInX=FALSE; dcb.fErrorChar=FALSE; dcb.fNull=FALSE;
+        dcb.fRtsControl=RTS_CONTROL_ENABLE; dcb.fAbortOnError=FALSE;
+        if(!SetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
+        COMMTIMEOUTS t{};
+        t.ReadIntervalTimeout=20; t.ReadTotalTimeoutMultiplier=0; t.ReadTotalTimeoutConstant=40;
+        t.WriteTotalTimeoutMultiplier=0; t.WriteTotalTimeoutConstant=150;
+        if(!SetCommTimeouts(port_,&t)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
+        PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT);
+        baud_=baud;
+        return true;
+    }
+    bool writeAll(const char* data,DWORD length) {
+        if(port_==INVALID_HANDLE_VALUE) return false;
+        DWORD sent=0;
+        if(!WriteFile(port_,data,length,&sent,nullptr)) return false;
+        return sent==length;
+    }
+    std::string queryVersion() {
+        PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
+        static constexpr char query[]="km.version()\r\n";
+        if(!writeAll(query,(DWORD)(sizeof(query)-1))) return {};
+        std::string response; response.reserve(128);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(450);
+        while(std::chrono::steady_clock::now()<deadline && response.size()<512) {
+            char buf[128]{}; DWORD got=0;
+            if(!ReadFile(port_,buf,sizeof(buf),&got,nullptr)) break;
+            if(got) {
+                response.append(buf,buf+got);
+                if(response.find(">>>")!=std::string::npos) break;
+            }
+        }
+        return response;
+    }
+    static bool looksLikeMakcu(const std::string& s) {
+        if(s.find("km.MAKCU")!=std::string::npos || s.find("MAKCU")!=std::string::npos) return true;
+        // Legacy AIO builds can report V3.x / V27 / V29 after echoing the query.
+        if(s.find("V3.")!=std::string::npos || s.find("V27")!=std::string::npos ||
+           s.find("V29")!=std::string::npos) return true;
+        return false;
+    }
+    void workerMain() {
+        for(;;) {
+            int x=0,y=0;
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                cv_.wait(lock,[&]{return stopping_||pending_;});
+                if(stopping_) break;
+                x=pendingX_; y=pendingY_;
+                pendingX_=pendingY_=0; pending_=false;
+                const auto age=std::chrono::steady_clock::now()-pendingAt_;
+                if(age>std::chrono::milliseconds(40)) {
+                    expired_.fetch_add(1,std::memory_order_relaxed);
+                    continue;
+                }
+            }
+            if(x==0&&y==0) continue;
+            char cmd[64]{};
+            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
+            if(n<=0||!writeAll(cmd,(DWORD)n)) {
+                failed_.store(true,std::memory_order_release);
+                writeErrors_.fetch_add(1,std::memory_order_relaxed);
+                break;
+            }
+            written_.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
+
+public:
+    // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
+    explicit MakcuSerialSender(const std::string& portName,DWORD baud=0)
+        : portName_(widen(portName)) {
+        if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
+        if(baud!=0 && baud!=4000000 && baud!=115200)
+            throw std::runtime_error("MAKCU baud must be auto, 4000000 or 115200");
+        const DWORD rates[2]={4000000,115200};
+        bool identified=false;
+        for(DWORD rate:rates) {
+            if(baud!=0 && baud!=rate) continue;
+            if(!openAt(rate)) continue;
+            const std::string reply=queryVersion();
+            if(looksLikeMakcu(reply)) {
+                firmware_=reply;
+                identified=true;
+                break;
+            }
+            CloseHandle(port_); port_=INVALID_HANDLE_VALUE;
+        }
+        if(!identified)
+            throw std::runtime_error("MAKCU identification failed. Check USB2 COM port, CH343 driver, firmware mode and baud (4M/115200). No movement commands were sent.");
+        // Disable text echo so high-rate move commands do not create a receive backlog.
+        static constexpr char echoOff[]="km.echo(0)\r\n";
+        if(!writeAll(echoOff,(DWORD)(sizeof(echoOff)-1))) {
+            CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
+            throw std::runtime_error("MAKCU identified but could not configure command echo");
+        }
+        PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
+        worker_=std::thread(&MakcuSerialSender::workerMain,this);
+    }
+    ~MakcuSerialSender() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stopping_=true; pending_=false; pendingX_=pendingY_=0;
+        }
+        cv_.notify_all();
+        if(worker_.joinable()) worker_.join();
+        if(port_!=INVALID_HANDLE_VALUE) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE; }
+    }
+    MakcuSerialSender(const MakcuSerialSender&)=delete;
+    MakcuSerialSender& operator=(const MakcuSerialSender&)=delete;
+
+    bool sendMove(int dx,int dy) {
+        if(failed_.load(std::memory_order_acquire)) return false;
+        if(dx==0&&dy==0) return true;
+        std::lock_guard<std::mutex> lock(mtx_);
+        if(stopping_||failed_.load(std::memory_order_relaxed)) return false;
+        if(!pending_) {
+            pendingAt_=std::chrono::steady_clock::now();
+            pending_=true;
+        }
+        pendingX_=std::clamp(pendingX_+dx,-32767,32767);
+        pendingY_=std::clamp(pendingY_+dy,-32767,32767);
+        accepted_.fetch_add(1,std::memory_order_relaxed);
+        cv_.notify_one();
+        return true;
+    }
+    DWORD baud() const { return baud_; }
+    std::string firmwareReply() const { return firmware_; }
+    bool failed() const { return failed_.load(std::memory_order_acquire); }
+    uint64_t accepted() const { return accepted_.load(std::memory_order_relaxed); }
+    uint64_t written() const { return written_.load(std::memory_order_relaxed); }
+    uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
+    uint64_t writeErrors() const { return writeErrors_.load(std::memory_order_relaxed); }
+};
