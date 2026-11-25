@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative]
   workflow_dispatch:
 jobs:
   build:
@@ -82,7 +82,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run V1.27 PID/UDP and crosshair regression tests
+      - name: Run V1.27.1 PID/UDP and crosshair regression tests
         shell: pwsh
         run: |
           ctest --test-dir build -C Release --output-on-failure
@@ -137,7 +137,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V1.27 - Windows 11 x64
+          CSAssist V1.27.1 - Windows 11 x64
           Extract the complete package. Keep the EXE and DLL files together in the same folder.
           The private ONNX model is not bundled. Copy cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe before starting.
           Recommended launch: Host\00_启动主机控制台.bat. Choose output mode UDP (dual-PC) or MAKCU (direct USB2 COM).
@@ -214,7 +214,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
-      - name: Stage V1.27 host/receiver UI and source archive
+      - name: Stage V1.27.1 host/receiver UI and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -236,7 +236,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.27-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.27.1-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -245,18 +245,18 @@ jobs:
           Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.27-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.27.1-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.27-Complete-Build
+          name: CSAssist-V1.27.1-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V1.27 source archive
+      - name: Upload V1.27.1 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.27-Source
-          path: CSAssist-V1.27-Source.zip
+          name: CSAssist-V1.27.1-Source
+          path: CSAssist-V1.27.1-Source.zip
           if-no-files-found: error
