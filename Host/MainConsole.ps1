@@ -83,7 +83,8 @@ $start.Add_Click({
   if(-not(Test-Path $exe)){throw '缺少 WGCMonitorROI.exe。'};if(-not(Test-Path $model.Text)){throw '找不到 ONNX 模型。'}
   $selectedOutput=[string]$outputMode.SelectedItem
   if($selectedOutput -eq 'udp'){$addr=[Net.IPAddress]::None;if(-not[Net.IPAddress]::TryParse($ip.Text,[ref]$addr)-or$addr.AddressFamily-ne[Net.Sockets.AddressFamily]::InterNetwork){throw '副机 IPv4 地址无效。'};$p=[int](N $port 'UDP端口' 1 65535)}
-  else{if($makcuPort.Text -notmatch '^COM[1-9][0-9]*$mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
+  else{if($makcuPort.Text -notmatch '^COM[1-9][0-9]*$'){throw 'MAKCU COM 端口格式无效，例如 COM5。'}}
+  $mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
   $hy=N $headY '头部位置' 0 1;$by=N $bodyY '身体位置' 0 1;$cf=N $confidence '置信度' 0 1
   $hp=[int](N $headPriority '头部优先级' 1 1000);$bp=[int](N $bodyPriority '身体优先级' 1 1000)
   foreach($e in @(@($kpx,'KpX'),@($kix,'KiX'),@($kdx,'KdX'),@($kpy,'KpY'),@($kiy,'KiY'),@($kdy,'KdY'))){[void](N $e[0] $e[1] -1000 1000)}
