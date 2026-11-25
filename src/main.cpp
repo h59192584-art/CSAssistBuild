@@ -39,6 +39,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
 using namespace winrt::Windows::Graphics::DirectX;
@@ -127,11 +130,12 @@ std::string wideToUtf8(const std::wstring& value) {
     return result;
 }
 
-enum class RmbInputSource : int { RawInput=0, LowLevelHook=1 };
+enum class RmbInputSource : int { RawInput=0, LowLevelHook=1, AsyncPoll=2 };
 const char* rmbInputSourceName(RmbInputSource source) {
     switch(source) {
     case RmbInputSource::RawInput: return "RAWINPUT";
     case RmbInputSource::LowLevelHook: return "LLHOOK";
+    case RmbInputSource::AsyncPoll: return "ASYNC_POLL";
     }
     return "UNKNOWN";
 }
@@ -241,10 +245,16 @@ class Engine {
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
+    std::atomic<uint64_t> assistPollDownEvents{0},assistPollUpEvents{0};
     std::atomic<uint64_t> assistRawInputForegroundMessages{0},assistRawInputBackgroundMessages{0};
     std::atomic<uint64_t> assistRawInputReadErrors{0};
     std::atomic<uint64_t> assistRawButtonDownObserved{0},assistRawButtonUpObserved{0};
     std::atomic<uint64_t> assistHookButtonDownObserved{0},assistHookButtonUpObserved{0};
+    std::atomic<uint64_t> assistPollSamples{0};
+    std::atomic<int> assistPollState{-1};
+    std::atomic<uint64_t> assistRawRightDownPackets{0},assistRawRightUpPackets{0};
+    std::atomic<uint32_t> assistRawButtonFlagsOr{0},assistRawLastButtonFlags{0};
+    std::atomic<uintptr_t> assistRawLastDevice{0};
     std::atomic<int> assistLastInputSource{0};
     std::atomic<bool> assistConfigured{false};
     std::atomic<uint64_t> assistCrosshairSuppressed{0};
@@ -1078,6 +1088,21 @@ public:
         if(down)assistRawButtonDownObserved.fetch_add(1,std::memory_order_relaxed);
         else assistRawButtonUpObserved.fetch_add(1,std::memory_order_relaxed);
     }
+    void noteRawMouseFlags(USHORT flags,HANDLE device) {
+        assistRawLastButtonFlags.store(flags,std::memory_order_relaxed);
+        assistRawButtonFlagsOr.fetch_or(static_cast<uint32_t>(flags),std::memory_order_relaxed);
+        assistRawLastDevice.store(reinterpret_cast<uintptr_t>(device),std::memory_order_relaxed);
+        if(flags&RI_MOUSE_RIGHT_BUTTON_DOWN)assistRawRightDownPackets.fetch_add(1,std::memory_order_relaxed);
+        if(flags&RI_MOUSE_RIGHT_BUTTON_UP)assistRawRightUpPackets.fetch_add(1,std::memory_order_relaxed);
+    }
+    void noteAsyncPollSample(bool down) {
+        assistPollSamples.fetch_add(1,std::memory_order_relaxed);
+        assistPollState.store(down?1:0,std::memory_order_relaxed);
+    }
+    void noteAsyncPollEdge(bool down) {
+        if(down)assistPollDownEvents.fetch_add(1,std::memory_order_relaxed);
+        else assistPollUpEvents.fetch_add(1,std::memory_order_relaxed);
+    }
     void noteHookMouseButtonEdge(bool down) {
         if(down)assistHookButtonDownObserved.fetch_add(1,std::memory_order_relaxed);
         else assistHookButtonUpObserved.fetch_add(1,std::memory_order_relaxed);
@@ -1093,10 +1118,12 @@ public:
         assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
         if(held) {
             if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else if(source==RmbInputSource::LowLevelHook)assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistPollDownEvents.fetch_add(1,std::memory_order_relaxed);
         } else {
             if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else if(source==RmbInputSource::LowLevelHook)assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
+            else assistPollUpEvents.fetch_add(1,std::memory_order_relaxed);
         }
         assistHotkeyResetPending.store(true,std::memory_order_release);
         if(held) {
@@ -1306,11 +1333,18 @@ public:
                 <<" | RawInputForeground/Background="<<assistRawInputForegroundMessages.load()<<"/"<<assistRawInputBackgroundMessages.load()
                 <<" | RawInputReadErrors="<<assistRawInputReadErrors.load()
                 <<" | RawButtonEdgesDown/Up="<<assistRawButtonDownObserved.load()<<"/"<<assistRawButtonUpObserved.load()
+                <<" | RawRightPacketsDown/Up="<<assistRawRightDownPackets.load()<<"/"<<assistRawRightUpPackets.load()
+                <<" | RawButtonFlagsLast/OR="<<assistRawLastButtonFlags.load()<<"/"<<assistRawButtonFlagsOr.load()
+                <<" | RawLastDevice=0x"<<std::hex<<assistRawLastDevice.load()<<std::dec
                 <<" | HookButtonEdgesDown/Up="<<assistHookButtonDownObserved.load()<<"/"<<assistHookButtonUpObserved.load()
+                <<" | AsyncPollSamples="<<assistPollSamples.load()
+                <<" | AsyncPollState="<<assistPollState.load()
+                <<" | AsyncPollEdgesDown/Up="<<assistPollDownEvents.load()<<"/"<<assistPollUpEvents.load()
                 <<" | RMBDownEvents="<<assistRawDownEvents.load()
                 <<" | RMBUpEvents="<<assistRawUpEvents.load()
                 <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
-                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":"NONE");})()
+                <<" | PollRMBDown/Up="<<assistPollDownEvents.load()<<"/"<<assistPollUpEvents.load()
+                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":(v==3?"ASYNC_POLL":"NONE"));})()
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
@@ -1485,11 +1519,26 @@ std::mutex globalHookInitMutex;
 std::condition_variable globalHookInitCv;
 bool globalHookInitComplete=false;
 std::atomic<bool> globalPhysicalHotkeyDown{false};
+std::atomic<bool> mouseHotkeyPollerStop{false};
+std::thread mouseHotkeyPollerThread;
+HANDLE mouseHotkeyPollerStopEvent=nullptr;
 std::array<bool,256> globalKeyboardDown{};
 bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
-// Mouse hotkeys are published only by Raw Input; keyboard hotkeys only by LL keyboard hook.
+int mouseHotkeyVirtualKey() {
+    switch(gAssistHotkey.kind) {
+    case AssistHotkeyKind::MouseLeft: return VK_LBUTTON;
+    case AssistHotkeyKind::MouseRight: return VK_RBUTTON;
+    case AssistHotkeyKind::MouseMiddle: return VK_MBUTTON;
+    case AssistHotkeyKind::MouseX1: return VK_XBUTTON1;
+    case AssistHotkeyKind::MouseX2: return VK_XBUTTON2;
+    case AssistHotkeyKind::Keyboard: break;
+    }
+    return 0;
+}
+// Mouse hotkey control is sampled from the asynchronous physical button state.
+// Raw Input and WH_MOUSE_LL remain independent diagnostics, not competing writers.
 // This avoids cross-thread duplicate-edge races between two independent mouse event streams.
 void publishPhysicalHotkey(bool down,RmbInputSource source) {
     // LLHOOK and Raw Input are redundant sources. A single physical-state
@@ -1607,11 +1656,21 @@ void globalMouseHookThreadMain() {
     globalHookThreadRunning.store(false,std::memory_order_release);
 }
 
+void stopMouseHotkeyPoller() {
+    mouseHotkeyPollerStop.store(true,std::memory_order_release);
+    if(mouseHotkeyPollerStopEvent)SetEvent(mouseHotkeyPollerStopEvent);
+    if(mouseHotkeyPollerThread.joinable())mouseHotkeyPollerThread.join();
+    if(mouseHotkeyPollerStopEvent) {
+        CloseHandle(mouseHotkeyPollerStopEvent);
+        mouseHotkeyPollerStopEvent=nullptr;
+    }
+}
 void stopGlobalRmbFallback() {
+    stopMouseHotkeyPoller();
     const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
     if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
     if(globalMouseHookThread.joinable())globalMouseHookThread.join();
-    if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
+    if(engine)engine->setRmbHeldFast(false,isMouseHotkey()?RmbInputSource::AsyncPoll:RmbInputSource::LowLevelHook);
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
@@ -1647,6 +1706,64 @@ bool startGlobalRmbFallback() {
     else
         std::cout<<"[INPUT] Direct atomic keyboard hotkey dispatch active; no event queue or state worker."
                  <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
+    return true;
+}
+
+void mouseHotkeyPollerMain() {
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+    if(timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart=-10000; // 1 ms relative due time
+        if(!SetWaitableTimer(timer,&due,1,nullptr,nullptr,FALSE)) {
+            CloseHandle(timer);
+            timer=nullptr;
+        }
+    }
+    const int vk=mouseHotkeyVirtualKey();
+    bool lastDown=false;
+    while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
+        const SHORT state=vk?GetAsyncKeyState(vk):0;
+        const bool down=(state&0x8000)!=0; // high bit only: current physical down state
+        if(engine)engine->noteAsyncPollSample(down);
+        if(down!=lastDown) {
+            if(engine)engine->noteAsyncPollEdge(down);
+            publishPhysicalHotkey(down,RmbInputSource::AsyncPoll);
+            lastDown=down;
+        }
+        if(timer&&mouseHotkeyPollerStopEvent) {
+            HANDLE waits[2]={mouseHotkeyPollerStopEvent,timer};
+            const DWORD result=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+            if(result==WAIT_OBJECT_0)break;
+        } else {
+            Sleep(1);
+        }
+    }
+    if(timer) {
+        CancelWaitableTimer(timer);
+        CloseHandle(timer);
+    }
+}
+bool startMouseHotkeyPoller() {
+    if(!isMouseHotkey())return true;
+    if(mouseHotkeyPollerThread.joinable())return false;
+    mouseHotkeyPollerStop.store(false,std::memory_order_release);
+    mouseHotkeyPollerStopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!mouseHotkeyPollerStopEvent) {
+        std::cerr<<"[INPUT] Could not create mouse hotkey poller stop event; Win32 error="<<GetLastError()<<std::endl;
+        return false;
+    }
+    try {
+        mouseHotkeyPollerThread=std::thread(mouseHotkeyPollerMain);
+    } catch(...) {
+        CloseHandle(mouseHotkeyPollerStopEvent);
+        mouseHotkeyPollerStopEvent=nullptr;
+        throw;
+    }
+    std::cout<<"[INPUT] Mouse hotkey control source: GetAsyncKeyState high-bit polling"
+             <<" (1 ms high-resolution timer when supported); Raw Input + LLHOOK are diagnostics only."
+             <<" | VK=0x"<<std::hex<<mouseHotkeyVirtualKey()<<std::dec<<std::endl;
     return true;
 }
 
@@ -1750,12 +1867,18 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
         if(copied==bytes && bytes>=sizeof(RAWINPUT)) {
             const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
             if(raw->header.dwType==RIM_TYPEMOUSE) {
-                if(engine)engine->noteRawMouseMessage();
+                if(engine) {
+                    engine->noteRawMouseMessage();
+                    engine->noteRawMouseFlags(raw->data.mouse.usButtonFlags,raw->header.hDevice);
+                }
                 if(engine&&isMouseHotkey()) {
                     bool down=false;
                     if(rawInputHotkeyTransition(raw->data.mouse.usButtonFlags,down)) {
                         engine->noteRawMouseButtonEdge(down);
-                        publishPhysicalHotkey(down,RmbInputSource::RawInput);
+                        // Raw Input remains diagnostic; the async-state poller is
+                        // the single control source for mouse hotkeys. This avoids
+                        // losing the hold/release state when a game acquires input.
+
                     }
                 }
             }
@@ -1980,16 +2103,18 @@ int wmain(int argc,wchar_t** argv) {
             if(isMouseHotkey()) {
                 const bool rawReady=registerGlobalRawMouse(window);
                 if(!rawReady)
-                    throw std::runtime_error("Raw Input registration failed. Mouse hotkey requires the Raw Input path; see the Win32 error above.");
+                    std::cerr<<"[INPUT] Raw Input registration unavailable; continuing with async-state poller and LLHOOK diagnostics."<<std::endl;
+                if(!startMouseHotkeyPoller())
+                    throw std::runtime_error("Could not start the asynchronous mouse hotkey poller.");
                 if(hookReady)
-                    std::cout<<"[INPUT] Mouse hotkey source: Raw Input authoritative; LLHOOK diagnostic only."<<std::endl;
+                    std::cout<<"[INPUT] Mouse hotkey control=ASYNC_POLL; Raw Input + LLHOOK are diagnostics."<<std::endl;
                 else
-                    std::cout<<"[INPUT] Mouse hotkey source: Raw Input authoritative; LLHOOK diagnostic unavailable."<<std::endl;
+                    std::cout<<"[INPUT] Mouse hotkey control=ASYNC_POLL; LLHOOK diagnostic unavailable."<<std::endl;
             }
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.27.1] Raw Input authoritative mouse hotkeys + LLHOOK diagnostics + adaptive PID + optional crosshair tracking + MAKCU direct serial"
+        std::cout<<"[V1.27.2] Async-state mouse hotkey polling + Raw Input/LLHOOK diagnostics + adaptive PID + optional crosshair tracking + MAKCU direct serial"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
