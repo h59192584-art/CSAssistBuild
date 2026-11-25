@@ -1462,19 +1462,20 @@ std::mutex globalHookInitMutex;
 std::condition_variable globalHookInitCv;
 bool globalHookInitComplete=false;
 std::atomic<bool> globalPhysicalHotkeyDown{false};
-std::atomic<bool> rawFallbackPhysicalDown{false};
 std::array<bool,256> globalKeyboardDown{};
 bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
 // Direct state publication avoids the old queue -> worker -> control-mutex path.
-void publishPhysicalHotkey(bool down) {
+void publishPhysicalHotkey(bool down,RmbInputSource source) {
+    // LLHOOK and Raw Input are redundant sources. A single physical-state
+    // atomic deduplicates the same edge regardless of which source arrives first.
     const bool previous=globalPhysicalHotkeyDown.exchange(down,std::memory_order_acq_rel);
     if(previous==down||!engine)return;
     if(gAssistHotkey.toggle) {
-        if(down)engine->setRmbHeldFast(!engine->assistHotkeyIsHeld(),RmbInputSource::LowLevelHook);
+        if(down)engine->setRmbHeldFast(!engine->assistHotkeyIsHeld(),source);
     } else {
-        engine->setRmbHeldFast(down,RmbInputSource::LowLevelHook);
+        engine->setRmbHeldFast(down,source);
     }
 }
 
@@ -1501,7 +1502,7 @@ LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
         }
         case AssistHotkeyKind::Keyboard: break;
         }
-        if(match)publishPhysicalHotkey(down);
+        if(match)publishPhysicalHotkey(down,RmbInputSource::LowLevelHook);
     }
     return CallNextHookEx(nullptr,code,message,data);
 }
@@ -1529,17 +1530,17 @@ LRESULT CALLBACK GlobalLowLevelKeyboardProc(int code,WPARAM message,LPARAM data)
         if(vk==gAssistHotkey.vk) {
             if(down&&modifiersOk&&!globalKeyboardComboActive) {
                 globalKeyboardComboActive=true;
-                publishPhysicalHotkey(true);
+                publishPhysicalHotkey(true,RmbInputSource::LowLevelHook);
             } else if(up&&globalKeyboardComboActive) {
                 globalKeyboardComboActive=false;
-                publishPhysicalHotkey(false);
+                publishPhysicalHotkey(false,RmbInputSource::LowLevelHook);
             }
         }
         // Releasing a required modifier while the trigger key is still down
         // must release the hold-mode hotkey immediately.
         if(up&&globalKeyboardComboActive&&!modifiersOk&&vk!=gAssistHotkey.vk) {
             globalKeyboardComboActive=false;
-            publishPhysicalHotkey(false);
+            publishPhysicalHotkey(false,RmbInputSource::LowLevelHook);
         }
     }
     return CallNextHookEx(nullptr,code,message,data);
@@ -1586,7 +1587,6 @@ void stopGlobalRmbFallback() {
     if(globalMouseHookThread.joinable())globalMouseHookThread.join();
     if(engine)engine->setRmbHeldFast(false,RmbInputSource::LowLevelHook);
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
-    rawFallbackPhysicalDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
 }
@@ -1597,7 +1597,6 @@ bool startGlobalRmbFallback() {
         globalHookInitComplete=false;
     }
     globalPhysicalHotkeyDown.store(false,std::memory_order_release);
-    rawFallbackPhysicalDown.store(false,std::memory_order_release);
     globalHookReady.store(false,std::memory_order_release);
     globalHookThreadId.store(0,std::memory_order_release);
     globalMouseHookThread=std::thread(globalMouseHookThreadMain);
@@ -1709,34 +1708,24 @@ bool registerGlobalRawMouse(HWND target) {
 LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
     switch(m) {
     case WM_INPUT: {
-        UINT bytes=0;
+        // Mouse RAWINPUT has a fixed-size payload. Avoid heap allocation and a
+        // second size-query for every mouse movement message.
+        std::array<BYTE,sizeof(RAWINPUT)> rawData{};
+        UINT bytes=static_cast<UINT>(rawData.size());
         const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
-        if(GetRawInputData(input,RID_INPUT,nullptr,&bytes,sizeof(RAWINPUTHEADER))==0 &&
-           bytes>=sizeof(RAWINPUT)) {
-            std::vector<BYTE> rawData(bytes);
-            const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
-                                               sizeof(RAWINPUTHEADER));
-            if(copied==bytes) {
-                const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
-                if(raw->header.dwType==RIM_TYPEMOUSE) {
-                    if(engine)engine->noteRawMouseMessage();
-                    const USHORT flags=raw->data.mouse.usButtonFlags;
-                    // LLHOOK is authoritative when installed; Raw Input is the fallback.
-                    if(engine&&!globalHookReady.load(std::memory_order_acquire)&&isMouseHotkey()) {
-                        bool down=false;
-                        if(rawInputHotkeyTransition(flags,down)) {
-                            const bool previous=rawFallbackPhysicalDown.exchange(down,std::memory_order_acq_rel);
-                            if(previous!=down) {
-                                if(gAssistHotkey.toggle) {
-                                    if(down)engine->setRmbHeldFast(!engine->assistHotkeyIsHeld(),RmbInputSource::RawInput);
-                                } else engine->setRmbHeldFast(down,RmbInputSource::RawInput);
-                            }
-                        }
-                    }
+        const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
+                                           sizeof(RAWINPUTHEADER));
+        if(copied==bytes && bytes>=sizeof(RAWINPUT)) {
+            const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
+            if(raw->header.dwType==RIM_TYPEMOUSE) {
+                if(engine)engine->noteRawMouseMessage();
+                if(engine&&isMouseHotkey()) {
+                    bool down=false;
+                    if(rawInputHotkeyTransition(raw->data.mouse.usButtonFlags,down))
+                        publishPhysicalHotkey(down,RmbInputSource::RawInput);
                 }
             }
         }
-        // Required by Windows for foreground RIM_INPUT cleanup; harmless for INPUTSINK.
         return DefWindowProcW(w,m,p,l);
     }
     case WM_PAINT: {
@@ -1952,13 +1941,16 @@ int wmain(int argc,wchar_t** argv) {
             const bool hookReady=startGlobalRmbFallback();
             if(!hookReady && !isMouseHotkey())
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
-            // Raw Input is required only when the selected mouse low-level hook
-            // could not be installed. Do not make an otherwise-working keyboard
-            // hotkey or mouse hook depend on a second, unused registration path.
-            if(!hookReady && isMouseHotkey()) {
-                if(!registerGlobalRawMouse(window))
-                    throw std::runtime_error("Mouse hook and Raw Input fallback are both unavailable. Check the Windows input subsystem and run the program normally (not as a service).");
-                std::cout<<"[INPUT] Control input fallback: RIDEV_INPUTSINK / WM_INPUT."<<std::endl;
+            if(isMouseHotkey()) {
+                const bool rawReady=registerGlobalRawMouse(window);
+                if(!rawReady && !hookReady)
+                    throw std::runtime_error("Both global mouse hook and Raw Input registration failed. Check Windows input permissions.");
+                if(rawReady && hookReady)
+                    std::cout<<"[INPUT] Redundant mouse hotkey sources active: LLHOOK + Raw Input; duplicate edges are atomically deduplicated."<<std::endl;
+                else if(rawReady)
+                    std::cout<<"[INPUT] Raw Input is the active mouse hotkey fallback."<<std::endl;
+                else
+                    std::cout<<"[INPUT] Raw Input backup unavailable; continuing with LLHOOK only."<<std::endl;
             }
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
