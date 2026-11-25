@@ -54,10 +54,10 @@ class MakcuSerialSender {
         if(!GetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
         dcb.BaudRate=baud; dcb.ByteSize=8; dcb.Parity=NOPARITY; dcb.StopBits=ONESTOPBIT;
         dcb.fBinary=TRUE; dcb.fParity=FALSE;
-        dcb.fOutxCtsFlow=FALSE; dcb.fOutxDsrFlow=FALSE; dcb.fDtrControl=DTR_CONTROL_ENABLE;
+        dcb.fOutxCtsFlow=FALSE; dcb.fOutxDsrFlow=FALSE; dcb.fDtrControl=DTR_CONTROL_DISABLE;
         dcb.fDsrSensitivity=FALSE; dcb.fTXContinueOnXoff=TRUE;
         dcb.fOutX=FALSE; dcb.fInX=FALSE; dcb.fErrorChar=FALSE; dcb.fNull=FALSE;
-        dcb.fRtsControl=RTS_CONTROL_ENABLE; dcb.fAbortOnError=FALSE;
+        dcb.fRtsControl=RTS_CONTROL_DISABLE; dcb.fAbortOnError=FALSE;
         if(!SetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
         COMMTIMEOUTS t{};
         t.ReadIntervalTimeout=20; t.ReadTotalTimeoutMultiplier=0; t.ReadTotalTimeoutConstant=40;
