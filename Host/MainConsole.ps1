@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # CSAssist V1.25 Host GUI - source-controlled alongside the native C++ core.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -15,11 +15,39 @@ function T($p,$v,$x,$y,$w=70){$a=New-Object Windows.Forms.TextBox;$a.Text=[strin
 function C($p,$t,$v,$x,$y,$w=180){$a=New-Object Windows.Forms.CheckBox;$a.Text=$t;$a.Checked=[bool]$v;$a.SetBounds($x,$y,$w,25);$p.Controls.Add($a);return $a}
 function S($p,$items,$v,$x,$y,$w=100){$a=New-Object Windows.Forms.ComboBox;$a.SetBounds($x,$y,$w,26);$a.DropDownStyle='DropDownList';[void]$a.Items.AddRange($items);$i=$a.Items.IndexOf([string]$v);if($i -lt 0){$i=0};$a.SelectedIndex=$i;$p.Controls.Add($a);return $a}
 function SF($p,$items,$v,$x,$y,$w=150){$a=New-Object Windows.Forms.ComboBox;$a.SetBounds($x,$y,$w,26);$a.DropDownStyle='DropDown';[void]$a.Items.AddRange($items);$a.Text=[string]$v;$p.Controls.Add($a);return $a}
-function N($b,$name,$min,$max){$v=0.0;if(-not[double]::TryParse($b.Text,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$v)-or[double]::IsNaN($v)-or[double]::IsInfinity($v)-or$v-lt$min-or$v-gt$max){throw "$name 必须是 $min 到 $max 之间的有限数字"};return $v}
-function Stop-Core{
- if($script:child){try{if(-not$script:child.HasExited){& "$env:SystemRoot\System32\taskkill.exe" /PID $script:child.Id /T /F 2>$null|Out-Null;[void]$script:child.WaitForExit(1500)}}catch{}}
+function N($b,$name,$min,$max) {
+ $v=0.0
+ $ok=[double]::TryParse([string]$b.Text,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$v)
+ if((-not $ok) -or [double]::IsNaN($v) -or [double]::IsInfinity($v) -or ($v -lt $min) -or ($v -gt $max)) {
+  throw ('{0} 必须是 {1} 到 {2} 之间的有限数字' -f $name,$min,$max)
+ }
+ return $v
+}
+function Stop-Core {
+ $taskkill=Join-Path $env:SystemRoot 'System32\taskkill.exe'
+ if($script:child) {
+  try {
+   if(-not $script:child.HasExited) {
+    if(Test-Path -LiteralPath $taskkill) {
+     & $taskkill /PID ([string]$script:child.Id) /T /F 2>$null | Out-Null
+    }
+    [void]$script:child.WaitForExit(1500)
+   }
+  } catch {}
+ }
  $script:child=$null
- try{$full=[IO.Path]::GetFullPath($exe);Get-CimInstance Win32_Process -Filter "Name='WGCMonitorROI.exe'" -ErrorAction SilentlyContinue|ForEach-Object{try{if($_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath)-ieq$full){& "$env:SystemRoot\System32\taskkill.exe" /PID $_.ProcessId /T /F 2>$null|Out-Null}}catch{}}}catch{}
+ try {
+  $full=[IO.Path]::GetFullPath($exe)
+  Get-CimInstance Win32_Process -Filter "Name='WGCMonitorROI.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+   try {
+    if($_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq $full)) {
+     if(Test-Path -LiteralPath $taskkill) {
+      & $taskkill /PID ([string]$_.ProcessId) /T /F 2>$null | Out-Null
+     }
+    }
+   } catch {}
+  }
+ } catch {}
 }
 function Save-Cfg{
  $o=[ordered]@{receiver_ip=$ip.Text;port=[int]$port.Text;roi=[int]$roi.SelectedItem;capture=[string]$capture.SelectedItem;buffers=[int]$buffers.SelectedItem;backend=[string]$backend.SelectedItem;requests=[int]$requests.SelectedItem;preview=[bool]$preview.Checked;kp_x=$kpx.Text;ki_x=$kix.Text;kd_x=$kdx.Text;kp_y=$kpy.Text;ki_y=$kiy.Text;kd_y=$kdy.Text;deadzone=$dead.Text;max_move=$maxMove.Text;smooth=$smooth.Text;confidence=$confidence.Text;head_y=$headY.Text;body_y=$bodyY.Text;enable_head=[bool]$head.Checked;enable_body=[bool]$body.Checked;head_priority=$headPriority.Text;body_priority=$bodyPriority.Text;hotkey=[string]$hotkey.Text;hotkey_mode=[string]$hotkeyMode.SelectedItem;crosshair_enabled=[bool]$crosshair.Checked;output_mode=[string]$outputMode.SelectedItem;makcu_port=$makcuPort.Text;makcu_baud=[string]$makcuBaud.SelectedItem}
@@ -88,7 +116,10 @@ $start.Add_Click({
   $hy=N $headY '头部位置' 0 1;$by=N $bodyY '身体位置' 0 1;$cf=N $confidence '置信度' 0 1
   $hp=[int](N $headPriority '头部优先级' 1 1000);$bp=[int](N $bodyPriority '身体优先级' 1 1000)
   foreach($e in @(@($kpx,'KpX'),@($kix,'KiX'),@($kdx,'KdX'),@($kpy,'KpY'),@($kiy,'KiY'),@($kdy,'KdY'))){[void](N $e[0] $e[1] -1000 1000)}
-  $argsList=@('--capture',[string]$capture.SelectedItem,'--roi',[string]$roi.SelectedItem,'--model',('"' + $model.Text.Replace('"','\"') + '"'),'--backend',[string]$backend.SelectedItem,'--ov-requests',[string]$requests.SelectedItem,'--dispatch','event','--wgc-buffers',[string]$buffers.SelectedItem,'--output-mode',$selectedOutput)
+  # Model paths are quoted with character codes to avoid PowerShell quote-escaping ambiguity.
+  if($model.Text.Contains([string][char]34)){throw '模型路径不能包含双引号。'}
+  $modelArg=[string][char]34 + $model.Text + [string][char]34
+  $argsList=@('--capture',[string]$capture.SelectedItem,'--roi',[string]$roi.SelectedItem,'--model',$modelArg,'--backend',[string]$backend.SelectedItem,'--ov-requests',[string]$requests.SelectedItem,'--dispatch','event','--wgc-buffers',[string]$buffers.SelectedItem,'--output-mode',$selectedOutput)
   if($selectedOutput -eq 'udp'){$argsList+=@('--udp-ip',$ip.Text,'--udp-port',[string]$p)}else{$argsList+=@('--makcu-port',$makcuPort.Text,'--makcu-baud',[string]$makcuBaud.SelectedItem)}
   if($assist.Checked){$argsList+=@('--assist-arm','--assist-hotkey',[string]$hotkey.Text,'--assist-hotkey-mode',[string]$hotkeyMode.SelectedItem,'--pid-kp-x',$kpx.Text,'--pid-ki-x',$kix.Text,'--pid-kd-x',$kdx.Text,'--pid-kp-y',$kpy.Text,'--pid-ki-y',$kiy.Text,'--pid-kd-y',$kdy.Text,'--pid-deadzone',[string]$dz,'--pid-max',[string]$mx,'--pid-smooth',[string]$sm,'--aim-head-y',[string]$hy,'--aim-body-y',[string]$by,'--aim-conf',[string]$cf,'--aim-head-enabled',[string][int]$head.Checked,'--aim-body-enabled',[string][int]$body.Checked,'--aim-head-priority',[string]$hp,'--aim-body-priority',[string]$bp)}
   if($crosshair.Checked){$argsList+='--crosshair-enable'}
