@@ -137,25 +137,18 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          WGC Monitor ROI V1.24 - dedicated WH_MOUSE_LL + Raw Input fallback + zero-suppressed CSCTRL2 UDP + priority target selector
-          Windows 11 x64. Extract all files to ONE folder.
-          The private model is not bundled. Copy your cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe before launching.
-          Run_Monitor_Poll3_1Req.bat: V1.14-style 180 Hz polling, 3 WGC buffers (baseline).
-          Run_Monitor_Event3_1Req.bat: event-driven dispatch, 3 WGC buffers (main test).
-          Run_Monitor_Event2_1Req.bat: event-driven dispatch, 2 WGC buffers.
-          Run_Monitor_Event1_1Req.bat: event-driven dispatch, 1 WGC buffer.
-          Run_Monitor_Event3_NoPreview_1Req.bat: event-driven, 3 buffers, hidden preview.
-          Run_Monitor_Event3_2Req.bat: optional event-driven, 3 buffers, two OpenVINO requests.
-          Run_Window_Event3_1Req.bat: WGC game-window capture using DeltaForceClient-Win64-Shipping.exe.
-          Run_ListWindows.bat: list visible window process names and titles.
-          Run_DirectML_Monitor_Poll3.bat: DirectML baseline with 180 Hz polling and 3 WGC buffers.
-          Keep the game FPS cap at 120 for every comparison. Start with the four one-request monitor tests.
-          Logs automatically save to logs\perf_*.txt and include DispatchMode, WGCBufferCount and DispatchWaitP50/P95/Max.
-          All tests use the same 416x416 ROI and the same ONNX model. No compile or Python install required.
-          V1.24 uses a dedicated WH_MOUSE_LL message-loop thread as the sole authoritative input source, with RIDEV_INPUTSINK/WM_INPUT as fallback only. Hook callback performs only an atomic state update. No GetAsyncKeyState polling in the control path. Target selector supports independent head/body toggles and priority. No-target, stale-target and zero-movement conditions suppress UDP sends.
-          Direct Ethernet cable mode: tokenless CSCTRL2 UDP packets, accepted only from the configured sender IPv4. No token prompt.
-          OpenVINO reads the ONNX model via std::filesystem::path to avoid Chinese Windows username/path mojibake. OpenVINO failure is now explicit; it will NOT silently switch to DirectML.
-          Global right-button accessibility tracking with bounded relative mouse movement over UDP. No auto-fire, game-memory reading, or anti-cheat bypass.
+          CSAssist V1.25 - Windows 11 x64
+          Extract the complete package. Keep the EXE and DLL files together in the same folder.
+          The private ONNX model is not bundled. Copy cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe before starting.
+          Recommended launch: Host\00_启动主机控制台.bat. Configure the receiver IPv4 and UDP port in the GUI.
+          On the secondary PC, launch Receiver\Run_Receiver_GUI.bat and select the MAKCU serial port.
+          Default direct-cable network: host 192.168.77.1, receiver 192.168.77.2, UDP port 46792. No token is required.
+          Default control hotkey: hold the right mouse button. The GUI also supports configurable mouse/keyboard hotkeys and hold/toggle mode.
+          Optional crosshair tracking is OFF by default. Enable it in the host GUI, then press F8 to sample the visible reticle color for 1.5 seconds. Confirm the cyan preview marker before relying on it.
+          PID smoothing is time-adaptive, derivative is low-pass filtered, and integral windup is limited. Crosshair tracking fails closed when no fresh reticle track is available.
+          Logs are written to logs\perf_*.txt. Review the input, target, crosshair and UDP counters after each test.
+          Run_Monitor_Event2_1Req.bat is the recommended event-driven monitor baseline. Other Run_Monitor_* files are capture/performance diagnostics.
+          This build does not bundle your model or personal MAKCU driver settings. Preserve V1.24 separately for rollback.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
@@ -250,7 +243,7 @@ jobs:
           Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.24-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.25-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
@@ -262,6 +255,6 @@ jobs:
       - name: Upload V1.25 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.24-Source
-          path: CSAssist-V1.24-Source.zip
+          name: CSAssist-V1.25-Source
+          path: CSAssist-V1.25-Source.zip
           if-no-files-found: error
