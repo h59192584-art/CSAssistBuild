@@ -1,0 +1,33 @@
+CSAssist V1.25 development status
+
+Implemented in this source snapshot:
+- Event-driven global mouse/keyboard hotkey handling using low-level hooks and a bounded SPSC event queue.
+- Mouse hotkeys: left, right, middle, X1, X2.
+- Keyboard hotkeys: F1-F12, letters, digits, Space, Tab, Shift/Ctrl/Alt; modifier chords such as key-ctrl+f9.
+- Hold and toggle activation modes.
+- Time-adaptive EMA smoothing, low-pass derivative filtering, conditional integral anti-windup.
+- Explicit crosshair-origin overload for PID/UDP coordinates; center-origin overload retained for compatibility.
+- Optional HSV + connected-component crosshair tracker; F8 samples the reticle color for 1.5 seconds.
+- Crosshair output is fail-closed: when enabled, no valid fresh reticle track means no control datagram.
+- Preview overlay: red ROI center, cyan observed reticle.
+- Stale inference results cannot update target lock state; PID resets on class changes or large target jumps.
+- Synthetic crosshair test and expanded PID/UDP regression tests.
+
+Local verification completed on 2026-11-25:
+- PID/UDP regression tests compiled with portable Winsock shims and passed.
+- Crosshair synthetic off-center detection/coast tests compiled with a minimal Windows API shim and passed.
+- Archive integrity check passed.
+
+Not yet verified:
+- Full Windows/MSVC build and runtime behavior. This environment has no Windows SDK/MSVC toolchain.
+- Windows Graphics Capture, low-level global input hooks, OpenVINO GPU execution, and real two-PC UDP/serial behavior.
+- GitHub source commit and GitHub Actions build artifact have not completed.
+
+The ONNX model is private and is not included in the source archive. Put cs1.6-26s-416-fp16.onnx next to WGCMonitorROI.exe in the complete Windows package.
+
+Rollback:
+- Keep using V1.24 until V1.25 is compiled and tested on Windows.
+- Crosshair tracking is OFF by default; the existing center-origin behavior remains the default.
+
+Additional source review fix:
+- Raw Input fallback registration is now conditional on the selected mouse low-level hook failing. This removes an unnecessary failure point for a functioning keyboard hotkey or mouse hook.

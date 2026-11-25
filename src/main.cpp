@@ -6,6 +6,7 @@
 #include "pid_udp.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
+#include "crosshair_detector.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -17,7 +18,9 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+extern std::atomic<uint64_t> inputEventOverflowTotal;
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -237,6 +240,18 @@ class Engine {
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
     std::atomic<int> assistLastInputSource{0};
     std::atomic<bool> assistConfigured{false};
+    std::atomic<uint64_t> assistCrosshairSuppressed{0};
+    std::atomic<bool> crosshairEnabled{false};
+    std::atomic<bool> crosshairFound{false};
+    std::atomic<double> crosshairX{208.0},crosshairY{208.0},crosshairScore{0.0};
+    std::atomic<int> crosshairPixels{0};
+    std::atomic<double> crosshairUpdateMs{0.0};
+    std::mutex crosshairMtx;
+    std::unique_ptr<CrosshairTracker> crosshairTracker;
+    std::chrono::steady_clock::time_point crosshairLastCapturedAt{};
+    int lastPidTargetClass=-1;
+    double lastPidTargetX=0.0,lastPidTargetY=0.0;
+    bool hasLastPidTarget=false;
 
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
     std::string providerName="not initialized";
@@ -556,6 +571,47 @@ class Engine {
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
 
+                // Update the independent crosshair tracker only for monotonically newer frames.
+                // WGC readback is BGRA; the supplied HSV tracker consumes packed BGR.
+                bool crosshairReady=!crosshairEnabled.load(std::memory_order_acquire);
+                bool crosshairFrameAligned=true;
+                // Detector coordinates are always 416x416; WGC ROI may be 256/320/416.
+                double aimOriginX=208.0,aimOriginY=208.0;
+                if(crosshairEnabled.load(std::memory_order_acquire) && crosshairTracker) {
+                    std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
+                    if(capturedAt>crosshairLastCapturedAt) {
+                        const auto crosshairStart=clock::now();
+                        std::vector<uint8_t> bgrPixels(static_cast<size_t>(frameW)*frameH*3);
+                        const uint8_t* bgra=framePixels->data();
+                        const size_t pixelCount=static_cast<size_t>(frameW)*frameH;
+                        for(size_t pi=0;pi<pixelCount;++pi) {
+                            bgrPixels[pi*3+0]=bgra[pi*4+0];
+                            bgrPixels[pi*3+1]=bgra[pi*4+1];
+                            bgrPixels[pi*3+2]=bgra[pi*4+2];
+                        }
+                        double cx=frameW*0.5,cy=frameH*0.5;
+                        crosshairTracker->update(bgrPixels.data(),frameW,frameH,cx,cy);
+                        crosshairLastCapturedAt=capturedAt;
+                        const bool found=crosshairTracker->tracking() &&
+                            crosshairTracker->lostFrames()<=2;
+                        crosshairFound.store(found,std::memory_order_relaxed);
+                        crosshairX.store(cx,std::memory_order_relaxed);
+                        crosshairY.store(cy,std::memory_order_relaxed);
+                        crosshairScore.store(crosshairTracker->confidence(),std::memory_order_relaxed);
+                        crosshairPixels.store(crosshairTracker->pixelCount(),std::memory_order_relaxed);
+                        crosshairUpdateMs.store(std::chrono::duration<double,std::milli>(
+                            clock::now()-crosshairStart).count(),std::memory_order_relaxed);
+                        crosshairFrameAligned=true;
+                    } else if(capturedAt<crosshairLastCapturedAt) {
+                        crosshairFrameAligned=false;
+                    }
+                    crosshairReady=crosshairFrameAligned&&crosshairFound.load(std::memory_order_relaxed);
+                    if(crosshairReady) {
+                        aimOriginX=crosshairX.load(std::memory_order_relaxed)*416.0/frameW;
+                        aimOriginY=crosshairY.load(std::memory_order_relaxed)*416.0/frameH;
+                    }
+                }
+
                 // Priority-first target selection with same-class spatial lock.
                 std::optional<std::pair<double,double>> aim;
                 std::optional<std::pair<double,double>> previewAim;
@@ -589,7 +645,7 @@ class Engine {
                         const double targetY=det.y1+(det.y2-det.y1)*
                             (det.classId==1?cfg.headY:cfg.bodyY);
                         if(!std::isfinite(centerX)||!std::isfinite(targetY))continue;
-                        const double dx=centerX-208.0,dy=targetY-208.0;
+                        const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
                         const bool sameLockedClass=lockValid&&det.classId==previousClass;
                         const double mx=sameLockedClass?centerX-previousX:dx;
                         const double my=sameLockedClass?targetY-previousY:dy;
@@ -608,20 +664,14 @@ class Engine {
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
                     }
-                    if(aim&&previewAim) {
-                        std::lock_guard<std::mutex> lock(targetSelectionMtx);
-                        lockedTargetClass=aimClass;
-                        lockedTargetX=previewAim->first;
-                        lockedTargetY=previewAim->second;
-                        lockedTargetAt=done;
-                    }
                 }
 
                 bool isLatest=false;
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // Preserve V1.15 latest-frame ordering and statistics.
-                    isLatest=capturedAt>=lastDetectionFrameTime;
+                    isLatest=capturedAt>=lastDetectionFrameTime &&
+                        (!crosshairEnabled.load(std::memory_order_acquire)||crosshairFrameAligned);
                     if(isLatest) {
                         detections=std::move(results);
                         latestAimPoint=previewAim;
@@ -658,8 +708,16 @@ class Engine {
                     }
                 }
 
-                // Fail-closed output: held right button + fresh target + non-zero
-                // quantized PID movement are all required before a UDP datagram.
+                if(isLatest && aim && previewAim) {
+                    std::lock_guard<std::mutex> lock(targetSelectionMtx);
+                    lockedTargetClass=aimClass;
+                    lockedTargetX=previewAim->first;
+                    lockedTargetY=previewAim->second;
+                    lockedTargetAt=done;
+                }
+
+                // Fail-closed output: held hotkey + fresh target + valid crosshair
+                // (when enabled) + non-zero quantized movement are required.
                 if(controlSender && isLatest) {
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
@@ -669,14 +727,35 @@ class Engine {
                     const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
                     if(!keyHeld) {
                         controlSender->reset();
+                        hasLastPidTarget=false;
                     } else if(!aim) {
                         assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
+                        hasLastPidTarget=false;
+                    } else if(crosshairEnabled.load(std::memory_order_acquire) && !crosshairReady) {
+                        assistCrosshairSuppressed.fetch_add(1,std::memory_order_relaxed);
+                        controlSender->reset();
+                        hasLastPidTarget=false;
                     } else if(endAge>100.0) {
                         assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
+                        hasLastPidTarget=false;
                     } else {
-                        const auto result=controlSender->send(aim->first,aim->second,frameW,frameH);
+                        const double targetX=aim->first;
+                        const double targetY=aim->second;
+                        const double jumpX=targetX-lastPidTargetX;
+                        const double jumpY=targetY-lastPidTargetY;
+                        if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
+                           jumpX*jumpX+jumpY*jumpY>80.0*80.0) {
+                            controlSender->reset();
+                        }
+                        lastPidTargetClass=aimClass;
+                        lastPidTargetX=targetX;
+                        lastPidTargetY=targetY;
+                        hasLastPidTarget=true;
+                        const double originFrameX=aimOriginX/416.0*frameW;
+                        const double originFrameY=aimOriginY/416.0*frameH;
+                        const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY);
                         assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
                         assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
                         assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
@@ -919,694 +998,3 @@ public:
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
             if(session)session.Close();
-            if(pool)pool.Close();
-        }catch(...){}
-    }
-    void resize(int n){size=std::clamp(n,64,1440);}
-    int roi() const{return size.load();}
-    void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
-    void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
-        controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
-        assistConfigured.store(true,std::memory_order_relaxed);
-        std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
-                 <<" | no foreground/process gate"
-                 <<" | destination="<<ip<<":"<<port
-                 <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
-                 <<" | head="<<(settings.enableHead?"ON":"OFF")<<"(priority "<<settings.headPriority<<")"
-                 <<" | body="<<(settings.enableBody?"ON":"OFF")<<"(priority "<<settings.bodyPriority<<")"
-                 <<" | Kp="<<settings.kpX<<","<<settings.kpY
-                 <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
-                 <<std::endl;
-    }
-    void noteRawMouseMessage(){
-        assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
-    }
-    void setRmbHeld(bool held,HANDLE device,RmbInputSource source) {
-        const bool previous=assistHotkeyDown.exchange(held,std::memory_order_relaxed);
-        if(previous==held)return;
-        assistLastInputSource.store(static_cast<int>(source)+1,std::memory_order_relaxed);
-        if(held) {
-            if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
-        } else {
-            if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
-            if(controlSender) {
-                std::lock_guard<std::mutex> lock(controlMtx);
-                controlSender->reset();
-            }
-        }
-        std::cout<<"[INPUT] Global RIGHT BUTTON "<<(held?"DOWN":"UP")
-            <<" | source="<<rmbInputSourceName(source)
-            <<" | RMBHeld="<<(held?1:0)
-            <<" | device=";
-        if(device)std::cout<<"0x"<<std::hex<<reinterpret_cast<uintptr_t>(device)<<std::dec;
-        else std::cout<<"N/A";
-        std::cout<<std::endl;
-    }
-    void title() {
-        int w,h,r;
-        double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
-        double inputMean,inputMax,outputAbsMax;
-        size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
-        int compOver12=0,detCount=0;
-        uint64_t skipped=readbackSkipped.load();
-        float topScore=0;
-        std::array<float,6> rawRow0{};
-        const auto now=std::chrono::steady_clock::now();
-        const auto cutoff=now-std::chrono::seconds(1);
-        {
-            std::lock_guard<std::mutex> l(mtx);
-            w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
-            inferAge=inferenceFrameAgeMs;
-            inferEndAge=inferenceEndAgeMs;
-            mailboxAge=latestFrameTime.time_since_epoch().count()
-                ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
-            readbackAge=readbackAgeMs;
-            inputMean=latestInputMean;inputMax=latestInputMax;outputAbsMax=latestOutputAbsMax;
-            rawRow0=latestRawRow0;
-            cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
-            for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
-            for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
-            for(const auto& t:readbackSamples)if(t>=cutoff)++readbackCount;
-            for(const auto& t:consumerSamples)if(t.when>=cutoff) {
-                ++consumerCount;
-                if(t.fresh)++freshCount;else ++reuseCount;
-            }
-            for(const auto& t:inferenceSamples)if(t>=cutoff)++inferCount;
-            std::vector<double> compGaps;
-            for(size_t i=0;i<timingSamples.size();++i) {
-                const auto& sample=timingSamples[i];
-                if(i>0 && sample.callback>=cutoff) {
-                    const int64_t delta=sample.compositorTicks-timingSamples[i-1].compositorTicks;
-                    if(delta>0) {
-                        const double gapMs=static_cast<double>(delta)/10000.0;
-                        compGaps.push_back(gapMs);
-                        if(gapMs>12.0)++compOver12;
-                    }
-                }
-            }
-            if(!compGaps.empty()) {
-                std::sort(compGaps.begin(),compGaps.end());
-                for(double v:compGaps)compAvg+=v;
-                compAvg/=static_cast<double>(compGaps.size());
-                compMax=compGaps.back();
-                const size_t p95=std::min(compGaps.size()-1,
-                    static_cast<size_t>(0.95*static_cast<double>(compGaps.size()-1)));
-                compP95=compGaps[p95];
-            }
-            for(size_t i=1;i<callbackSamples.size();++i) {
-                if(callbackSamples[i]>=cutoff) {
-                    const double gap=std::chrono::duration<double,std::milli>(
-                        callbackSamples[i]-callbackSamples[i-1]).count();
-                    cbmax=std::max(cbmax,gap);
-                }
-            }
-        }
-        const bool diag=diagnosticOnly.load();
-        std::wstringstream s;
-        s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
-         <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
-         <<L" | Infer "<<inferCount<<L"/s | "<<(eventDispatch?L"EventFrame ":L"PollTick ")<<consumerCount<<L"/s"
-         <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
-         <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
-         <<(inferenceFailed?L" | ERROR":L"");
-        SetWindowTextW(wnd,s.str().c_str());
-
-        static auto lastConsoleReport=std::chrono::steady_clock::time_point{};
-        if(lastConsoleReport.time_since_epoch().count()==0 ||
-            now-lastConsoleReport>=std::chrono::seconds(1)) {
-            lastConsoleReport=now;
-            static uint64_t previousOverwriteCount=0;
-            const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
-            const uint64_t overwritePerSecond=overwriteTotal-previousOverwriteCount;
-            previousOverwriteCount=overwriteTotal;
-            static uint64_t previousSupersededCount=0;
-            const uint64_t supersededTotal=supersededResults.load();
-            const uint64_t supersededPerSecond=supersededTotal-previousSupersededCount;
-            previousSupersededCount=supersededTotal;
-            std::vector<InferenceRunSample> recentSamples;
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                for(const auto& sample:inferenceRunSamples)
-                    if(sample.when>=cutoff)recentSamples.push_back(sample);
-            }
-            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes;
-            prepTimes.reserve(recentSamples.size());
-            runTimes.reserve(recentSamples.size());
-            postTimes.reserve(recentSamples.size());
-            dispatchWaitTimes.reserve(recentSamples.size());
-            for(const auto& sample:recentSamples) {
-                prepTimes.push_back(sample.preprocessMs);
-                runTimes.push_back(sample.inferenceMs);
-                postTimes.push_back(sample.postprocessMs);
-                dispatchWaitTimes.push_back(sample.dispatchWaitMs);
-            }
-            auto percentile=[](std::vector<double> values,double q) {
-                if(values.empty())return 0.0;
-                std::sort(values.begin(),values.end());
-                const size_t index=std::min(values.size()-1,
-                    static_cast<size_t>(q*static_cast<double>(values.size()-1)));
-                return values[index];
-            };
-            auto maximum=[](const std::vector<double>& values) {
-                return values.empty()?0.0:*std::max_element(values.begin(),values.end());
-            };
-            const double prepP50=percentile(prepTimes,0.50);
-            const double prepP95=percentile(prepTimes,0.95);
-            const double prepMax=maximum(prepTimes);
-            const double runP50=percentile(runTimes,0.50);
-            const double runP95=percentile(runTimes,0.95);
-            const double runP99=percentile(runTimes,0.99);
-            const double runMax=maximum(runTimes);
-            const double postP95=percentile(postTimes,0.95);
-            const double postMax=maximum(postTimes);
-            const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
-            const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
-            const double dispatchWaitMax=maximum(dispatchWaitTimes);
-            static bool logInitialized=false;
-            static std::ofstream perfLog;
-            if(!logInitialized) {
-                logInitialized=true;
-                try {
-                    const auto folder=std::filesystem::absolute("logs");
-                    std::filesystem::create_directories(folder);
-                    SYSTEMTIME st{};
-                    GetLocalTime(&st);
-                    std::ostringstream fileName;
-                    fileName<<"perf_"<<std::setfill('0')<<std::setw(4)<<st.wYear
-                        <<std::setw(2)<<st.wMonth<<std::setw(2)<<st.wDay<<"_"
-                        <<std::setw(2)<<st.wHour<<std::setw(2)<<st.wMinute
-                        <<std::setw(2)<<st.wSecond<<".txt";
-                    const auto filePath=folder/fileName.str();
-                    perfLog.open(filePath,std::ios::out|std::ios::trunc);
-                    if(perfLog)std::cout<<"[LOG] Performance log: "<<filePath.string()<<std::endl;
-                } catch(const std::exception& e) {
-                    std::cerr<<"[LOG] Could not create log: "<<e.what()<<std::endl;
-                }
-            }
-            std::ostringstream perfLine;
-            perfLine<<"[PERF] WGCFrame/s="<<frameCount
-                <<" | Readback/s="<<readbackCount
-                <<" | Inference/s="<<inferCount
-                <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
-                <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
-                <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
-                <<" | InferEndAge="<<inferEndAge<<"ms"
-                <<" | SchedulerTick/s="<<(eventDispatch?0:consumerCount)
-                <<" | PendingOverwrite/s="<<overwritePerSecond
-                <<" | SupersededResults/s="<<supersededPerSecond
-                <<" | ActiveWorkers="<<inferenceWorkerCount
-                <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
-                <<" | WGCBufferCount="<<wgcBufferCount
-                <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
-                <<" | MailboxAgeNow="<<mailboxAge<<"ms"
-                <<" | ReadbackAge="<<readbackAge<<"ms"
-                <<" | WGCSubmitAvg="<<ms<<"ms"
-                <<" | CallbackWorkAvg="<<callbackWorkMs<<"ms"
-                <<" | Preprocess="<<prep<<"ms"
-                <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
-                <<" | Inference="<<infer<<"ms"
-                <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
-                <<" | Postprocess="<<post<<"ms"
-                <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
-                <<" | PreprocessBackend="<<preprocessPathName
-                <<" | InputMean="<<inputMean
-                <<" | InputMax="<<inputMax
-                <<" | OutputAbsMax="<<outputAbsMax
-                <<" | Detections="<<detCount
-                <<" | TopScore="<<std::setprecision(5)<<topScore
-                <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
-                    <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
-                <<" | CaptureMode="<<captureModeName
-                <<" | CaptureTarget="<<captureTargetName
-                <<" | Provider="<<providerName
-                // Compositor/event gaps can grow when the source display is static;
-                // they are not equivalent to the GPU inference duration.
-                <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
-                <<" | WGCEventGapMax="<<cbmax<<"ms"
-                <<" | ReadbackSkipped="<<skipped
-                <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
-                <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
-                <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
-                <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
-                <<" | RMBDownEvents="<<assistRawDownEvents.load()
-                <<" | RMBUpEvents="<<assistRawUpEvents.load()
-                <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
-                <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":"NONE");})()
-                <<" | TargetFound="<<(assistTargetFound.load()?1:0)
-                <<" | TargetClass="<<assistTargetClass.load()
-                <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
-                <<" | UDPPacketsSent="<<assistUpdates.load()
-                <<" | UDPZeroPackets="<<assistZeroPackets.load()
-                <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
-                <<" | UDPNoMoveSuppressed="<<assistNoMoveSuppressed.load()
-                <<" | UDPStaleTargetSuppressed="<<assistStaleTargetSuppressed.load()
-                <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
-                <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
-                <<" | UDPSendErrors="<<assistSendFailures.load();
-            if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
-            if(readbackFailed)perfLine<<" | READBACK_ERROR";
-            std::cout<<perfLine.str()<<std::endl;
-            if(perfLog)perfLog<<perfLine.str()<<std::endl;
-        }
-    }
-    void paint(HDC dc,RECT const& rc) {
-        FillRect(dc,&rc,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        std::shared_ptr<const std::vector<uint8_t>> framePixels;
-        std::vector<YoloDetection> frameDetections;
-        std::optional<std::pair<double,double>> frameAim;
-        int frameAimClass=-1;
-        int imageW=0,imageH=0;
-        {
-            // Copy a coherent preview snapshot quickly; never hold the capture
-            // mailbox lock during StretchDIBits, Rectangle or text rendering.
-            std::lock_guard<std::mutex> l(mtx);
-            framePixels=pixels;
-            frameDetections=detections;
-            frameAim=latestAimPoint;
-            frameAimClass=latestAimClass;
-            if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
-               std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
-                frameDetections.clear();
-                frameAim.reset();
-                frameAimClass=-1;
-            }
-            imageW=pw;imageH=ph;
-        }
-        if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
-            SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
-            RECT r=rc;DrawTextW(dc,L"Waiting for capture frame...",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-            return;
-        }
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth=imageW;bi.bmiHeader.biHeight=-imageH;
-        bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
-        const int viewW=rc.right-rc.left,viewH=rc.bottom-rc.top;
-        SetStretchBltMode(dc,COLORONCOLOR);
-        StretchDIBits(dc,0,0,viewW,viewH,0,0,imageW,imageH,
-            framePixels->data(),&bi,DIB_RGB_COLORS,SRCCOPY);
-        HPEN pen=CreatePen(PS_SOLID,2,RGB(0,255,80));
-        HGDIOBJ oldPen=SelectObject(dc,pen);
-        HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
-        SetBkMode(dc,TRANSPARENT);
-        for(const auto& det:frameDetections) {
-            int x1=static_cast<int>(det.x1*viewW/416.0f);
-            int y1=static_cast<int>(det.y1*viewH/416.0f);
-            int x2=static_cast<int>(det.x2*viewW/416.0f);
-            int y2=static_cast<int>(det.y2*viewH/416.0f);
-            Rectangle(dc,x1,y1,x2,y2);
-            wchar_t label[80]{};
-            swprintf_s(label,L"ID %d  %.0f%%",det.classId,det.confidence*100.0f);
-            SetTextColor(dc,RGB(0,255,80));
-            TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
-        }
-        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
-        if(frameAim) {
-            const int ax=static_cast<int>(frameAim->first*viewW/416.0);
-            const int ay=static_cast<int>(frameAim->second*viewH/416.0);
-            HPEN aimPen=CreatePen(PS_SOLID,3,RGB(255,64,64));
-            HGDIOBJ oldAimPen=SelectObject(dc,aimPen);
-            HGDIOBJ oldAimBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
-            MoveToEx(dc,ax-12,ay,nullptr);LineTo(dc,ax+13,ay);
-            MoveToEx(dc,ax,ay-12,nullptr);LineTo(dc,ax,ay+13);
-            Ellipse(dc,ax-6,ay-6,ax+7,ay+7);
-            wchar_t aimLabel[64]{};
-            swprintf_s(aimLabel,L"NEAREST %s",frameAimClass==1?L"HEAD":L"BODY");
-            SetTextColor(dc,RGB(255,80,80));
-            TextOutW(dc,std::min(viewW-120,ax+10),std::max(0,ay-24),
-                aimLabel,static_cast<int>(wcslen(aimLabel)));
-            SelectObject(dc,oldAimBrush);SelectObject(dc,oldAimPen);DeleteObject(aimPen);
-        }
-        SetTextColor(dc,RGB(255,255,0));
-        RECT label{8,8,viewW-8,40};
-        DrawTextW(dc,L"YOLO26s DirectML | 1/2/3 ROI | D diagnostic | S save | ESC exit",-1,&label,DT_SINGLELINE);
-    }
-    bool save() {
-        std::shared_ptr<const std::vector<uint8_t>> framePixels;
-        int imageW=0,imageH=0;
-        {
-            std::lock_guard<std::mutex> l(mtx);
-            framePixels=pixels;
-            imageW=pw;imageH=ph;
-        }
-        if(!framePixels||framePixels->empty())return false;
-        std::filesystem::create_directories(L"captures");
-        SYSTEMTIME st{};GetLocalTime(&st);
-        std::wstringstream n;
-        n<<L"captures\\roi_"<<st.wYear<<st.wMonth<<st.wDay<<L"_"
-         <<st.wHour<<st.wMinute<<st.wSecond<<L".bmp";
-        BITMAPFILEHEADER a{};BITMAPINFOHEADER b{};
-        a.bfType=0x4D42;a.bfOffBits=sizeof(a)+sizeof(b);
-        a.bfSize=a.bfOffBits+static_cast<DWORD>(framePixels->size());
-        b.biSize=sizeof(b);b.biWidth=imageW;b.biHeight=-imageH;b.biPlanes=1;
-        b.biBitCount=32;b.biCompression=BI_RGB;b.biSizeImage=static_cast<DWORD>(framePixels->size());
-        std::ofstream f(std::filesystem::path(n.str()),std::ios::binary);
-        if(!f)return false;
-        f.write(reinterpret_cast<const char*>(&a),sizeof(a));
-        f.write(reinterpret_cast<const char*>(&b),sizeof(b));
-        f.write(reinterpret_cast<const char*>(framePixels->data()),static_cast<std::streamsize>(framePixels->size()));
-        return f.good();
-    }
-};
-Engine* engine=nullptr;
-std::atomic<bool> globalHookRmbDown{false};
-std::atomic<bool> globalHookReady{false};
-std::atomic<DWORD> globalHookThreadId{0};
-std::atomic<bool> stopInputStateThread{false};
-std::thread globalMouseHookThread;
-std::thread inputStateThread;
-std::mutex globalHookInitMutex;
-std::condition_variable globalHookInitCv;
-bool globalHookInitComplete=false;
-
-LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
-    // Dedicated hook thread callback: no I/O, locks, logging or PID work.
-    if(code==HC_ACTION) {
-        if(message==WM_RBUTTONDOWN || message==WM_NCRBUTTONDOWN)
-            globalHookRmbDown.store(true,std::memory_order_release);
-        else if(message==WM_RBUTTONUP || message==WM_NCRBUTTONUP)
-            globalHookRmbDown.store(false,std::memory_order_release);
-    }
-    return CallNextHookEx(nullptr,code,message,data);
-}
-
-void globalMouseHookThreadMain() {
-    MSG msg{};
-    PeekMessageW(&msg,nullptr,WM_USER,WM_USER,PM_NOREMOVE); // create this thread's message queue
-    globalHookThreadId.store(GetCurrentThreadId(),std::memory_order_release);
-    HHOOK hook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
-    globalHookReady.store(hook!=nullptr,std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(globalHookInitMutex);
-        globalHookInitComplete=true;
-    }
-    globalHookInitCv.notify_all();
-    if(!hook) {
-        std::cerr<<"[INPUT] WH_MOUSE_LL install failed; Win32 error="<<GetLastError()
-                 <<"; using Raw Input fallback."<<std::endl;
-        return;
-    }
-    std::cout<<"[INPUT] WH_MOUSE_LL installed on dedicated message-loop thread."<<std::endl;
-    while(GetMessageW(&msg,nullptr,0,0)>0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    UnhookWindowsHookEx(hook);
-    globalHookRmbDown.store(false,std::memory_order_release);
-    globalHookReady.store(false,std::memory_order_release);
-}
-
-void stopGlobalRmbFallback() {
-    stopInputStateThread.store(true,std::memory_order_release);
-    if(inputStateThread.joinable())inputStateThread.join();
-    const DWORD hookTid=globalHookThreadId.load(std::memory_order_acquire);
-    if(hookTid)PostThreadMessageW(hookTid,WM_QUIT,0,0);
-    if(globalMouseHookThread.joinable())globalMouseHookThread.join();
-    globalHookReady.store(false,std::memory_order_release);
-    globalHookThreadId.store(0,std::memory_order_release);
-}
-
-bool startGlobalRmbFallback() {
-    {
-        std::lock_guard<std::mutex> lock(globalHookInitMutex);
-        globalHookInitComplete=false;
-    }
-    globalHookRmbDown.store(false,std::memory_order_release);
-    globalHookReady.store(false,std::memory_order_release);
-    globalHookThreadId.store(0,std::memory_order_release);
-    stopInputStateThread.store(false,std::memory_order_release);
-    globalMouseHookThread=std::thread(globalMouseHookThreadMain);
-    {
-        std::unique_lock<std::mutex> lock(globalHookInitMutex);
-        globalHookInitCv.wait_for(lock,std::chrono::milliseconds(1500),[] {
-            return globalHookInitComplete;
-        });
-    }
-    if(!globalHookReady.load(std::memory_order_acquire)) {
-        if(globalMouseHookThread.joinable())globalMouseHookThread.join();
-        globalHookThreadId.store(0,std::memory_order_release);
-        std::cout<<"[INPUT] Active source=RAWINPUT fallback."<<std::endl;
-        return false;
-    }
-    inputStateThread=std::thread([] {
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        bool lastDown=false;
-        while(!stopInputStateThread.load(std::memory_order_acquire)) {
-            const bool down=globalHookRmbDown.load(std::memory_order_acquire);
-            if(down!=lastDown && engine)
-                engine->setRmbHeld(down,nullptr,RmbInputSource::LowLevelHook);
-            lastDown=down;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    });
-    std::cout<<"[INPUT] Active source=LLHOOK; Raw Input diagnostic only; no GetAsyncKeyState polling."
-             <<std::endl;
-    return true;
-}
-
-struct GlobalRmbFallbackGuard {
-    ~GlobalRmbFallbackGuard(){stopGlobalRmbFallback();}
-};
-
-bool registerGlobalRawMouse(HWND target) {
-    RAWINPUTDEVICE device{};
-    device.usUsagePage=0x01; // HID_USAGE_PAGE_GENERIC
-    device.usUsage=0x02;     // HID_USAGE_GENERIC_MOUSE
-    device.dwFlags=RIDEV_INPUTSINK;
-    device.hwndTarget=target;
-    if(!RegisterRawInputDevices(&device,1,sizeof(device))) {
-        const DWORD error=GetLastError();
-        std::cerr<<"[INPUT] RegisterRawInputDevices failed; Win32 error="<<error<<std::endl;
-        return false;
-    }
-    std::cout<<"[INPUT] Global Raw Input mouse sink registered (RIDEV_INPUTSINK)."
-             <<" Foreground-window gate: OFF."<<std::endl;
-    return true;
-}
-LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
-    switch(m) {
-    case WM_INPUT: {
-        UINT bytes=0;
-        const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
-        if(GetRawInputData(input,RID_INPUT,nullptr,&bytes,sizeof(RAWINPUTHEADER))==0 &&
-           bytes>=sizeof(RAWINPUT)) {
-            std::vector<BYTE> rawData(bytes);
-            const UINT copied=GetRawInputData(input,RID_INPUT,rawData.data(),&bytes,
-                                               sizeof(RAWINPUTHEADER));
-            if(copied==bytes) {
-                const auto* raw=reinterpret_cast<const RAWINPUT*>(rawData.data());
-                if(raw->header.dwType==RIM_TYPEMOUSE) {
-                    if(engine)engine->noteRawMouseMessage();
-                    const USHORT flags=raw->data.mouse.usButtonFlags;
-                    // LLHOOK is authoritative when installed; Raw Input is the fallback.
-                    if(engine&&!globalHookReady.load(std::memory_order_acquire)) {
-                        if(flags&RI_MOUSE_RIGHT_BUTTON_DOWN)
-                            engine->setRmbHeld(true,raw->header.hDevice,RmbInputSource::RawInput);
-                        if(flags&RI_MOUSE_RIGHT_BUTTON_UP)
-                            engine->setRmbHeld(false,raw->header.hDevice,RmbInputSource::RawInput);
-                    }
-                }
-            }
-        }
-        // Required by Windows for foreground RIM_INPUT cleanup; harmless for INPUTSINK.
-        return DefWindowProcW(w,m,p,l);
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};HDC dc=BeginPaint(w,&ps);
-        RECT r{};GetClientRect(w,&r);
-        if(engine)engine->paint(dc,r);
-        EndPaint(w,&ps);return 0;
-    }
-    case WM_KEYDOWN:
-        if(engine) {
-            if(p=='1')engine->resize(256);
-            else if(p=='2')engine->resize(320);
-            else if(p=='3')engine->resize(416);
-            else if(p==VK_OEM_PLUS||p==VK_ADD)engine->resize(engine->roi()+32);
-            else if(p==VK_OEM_MINUS||p==VK_SUBTRACT)engine->resize(engine->roi()-32);
-            else if(p=='S')MessageBoxW(w,engine->save()?L"Saved ROI BMP in captures folder.":L"No frame to save.",L"Capture",MB_OK);
-            else if(p=='D')engine->toggleDiagnostic();
-            else if(p==VK_ESCAPE)DestroyWindow(w);
-        }
-        return 0;
-    case WM_TIMER:if(engine)engine->title();return 0;
-    case WM_DESTROY:PostQuitMessage(0);return 0;
-    }
-    return DefWindowProcW(w,m,p,l);
-}
-int wmain(int argc,wchar_t** argv) {
-    try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
-        int monitor=0,roi=416,ox=0,oy=0;
-        for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
-        bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
-             preferOpenVino=true,noPreview=false,captureWindow=false;
-        std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2;
-        bool eventDispatch=true,assistArm=false;
-        int udpPort=46792;
-        std::string udpIp="192.168.77.2";
-        PidSettings pidSettings;
-        std::filesystem::path modelPath=std::filesystem::absolute(argv[0]).parent_path()/L"cs1.6-26s-416-fp16.onnx";
-        for(int i=1;i<argc;++i) {
-            std::wstring a=argv[i];
-            if(a==L"--list-monitors")list=true;
-            else if(a==L"--list-windows")listWindows=true;
-            else if(a==L"--capture"&&i+1<argc) {
-                captureMode=lowerWide(argv[++i]);
-                if(captureMode==L"window")captureWindow=true;
-                else if(captureMode==L"monitor")captureWindow=false;
-                else throw std::runtime_error("--capture must be monitor or window");
-            }
-            else if(a==L"--window-process"&&i+1<argc)windowProcess=argv[++i];
-            else if(a==L"--window-title"&&i+1<argc)windowTitle=argv[++i];
-            else if(a==L"--monitor"&&i+1<argc)monitor=std::stoi(argv[++i]);
-            else if(a==L"--roi"&&i+1<argc)roi=std::stoi(argv[++i]);
-            else if(a==L"--offset-x"&&i+1<argc)ox=std::stoi(argv[++i]);
-            else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
-            else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
-            else if(a==L"--cpu")cpu=true;
-            else if(a==L"--no-preview")noPreview=true;
-            else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
-            else if(a==L"--wgc-buffers"&&i+1<argc) {
-                wgcBuffers=std::stoi(argv[++i]);
-                if(wgcBuffers<1||wgcBuffers>3)
-                    throw std::runtime_error("--wgc-buffers must be 1, 2, or 3");
-            }
-            else if(a==L"--dispatch"&&i+1<argc) {
-                std::wstring mode=lowerWide(argv[++i]);
-                if(mode==L"event")eventDispatch=true;
-                else if(mode==L"poll")eventDispatch=false;
-                else throw std::runtime_error("--dispatch must be event or poll");
-            }
-            else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
-            else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
-            else if(a==L"--assist-arm")assistArm=true;
-            else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
-            else if(a==L"--pid-ki-x"&&i+1<argc)pidSettings.kiX=std::stod(argv[++i]);
-            else if(a==L"--pid-kd-x"&&i+1<argc)pidSettings.kdX=std::stod(argv[++i]);
-            else if(a==L"--pid-kp-y"&&i+1<argc)pidSettings.kpY=std::stod(argv[++i]);
-            else if(a==L"--pid-ki-y"&&i+1<argc)pidSettings.kiY=std::stod(argv[++i]);
-            else if(a==L"--pid-kd-y"&&i+1<argc)pidSettings.kdY=std::stod(argv[++i]);
-            else if(a==L"--pid-deadzone"&&i+1<argc)pidSettings.deadzone=std::stod(argv[++i]);
-            else if(a==L"--pid-max"&&i+1<argc)pidSettings.maxMove=std::stod(argv[++i]);
-            else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
-            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
-            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
-            else if(a==L"--aim-head-enabled"&&i+1<argc)pidSettings.enableHead=(std::stoi(argv[++i])!=0);
-            else if(a==L"--aim-body-enabled"&&i+1<argc)pidSettings.enableBody=(std::stoi(argv[++i])!=0);
-            else if(a==L"--aim-head-priority"&&i+1<argc)pidSettings.headPriority=std::stoi(argv[++i]);
-            else if(a==L"--aim-body-priority"&&i+1<argc)pidSettings.bodyPriority=std::stoi(argv[++i]);
-            else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
-            else if(a==L"--ov-requests"&&i+1<argc) {
-                ovWorkers=std::stoi(argv[++i]);
-                if(ovWorkers!=1&&ovWorkers!=2)
-                    throw std::runtime_error("--ov-requests must be 1 or 2");
-            }
-            else if(a==L"--backend"&&i+1<argc) {
-                std::wstring backend=argv[++i];
-                if(backend==L"openvino")preferOpenVino=true;
-                else if(backend==L"directml")preferOpenVino=false;
-                else throw std::runtime_error("--backend must be openvino or directml");
-            }
-            else if(a==L"--dml-queue"&&i+1<argc) {
-                std::wstring mode=argv[++i];
-                if(mode==L"high")highPriorityDmlQueue=true;
-                else if(mode==L"normal")highPriorityDmlQueue=false;
-                else throw std::runtime_error("--dml-queue must be high or normal");
-            }
-            else throw std::runtime_error("Invalid command-line arguments");
-        }
-        for(size_t i=0;i<ms.size();++i)
-            std::wcout<<i<<L": "<<ms[i].name<<L" "<<ms[i].r.right-ms[i].r.left<<L"x"
-                <<ms[i].r.bottom-ms[i].r.top<<(ms[i].primary?L" [primary]":L"")<<L"\n";
-        if(list)return 0;
-        if(listWindows) {
-            printTopLevelWindows();
-            return 0;
-        }
-        if(monitor<0||monitor>=static_cast<int>(ms.size()))
-            throw std::runtime_error("Bad monitor index");
-
-        HWND targetWindow=nullptr;
-        std::wstring targetTitle,targetProcess;
-        Monitor captureMonitor=ms[monitor];
-        if(captureWindow) {
-            auto candidates=enumerateTopLevelWindows();
-            const auto wantedProcess=lowerWide(windowProcess);
-            const auto wantedTitle=lowerWide(windowTitle);
-            auto found=std::find_if(candidates.begin(),candidates.end(),[&](const WindowCandidate& w) {
-                const bool processMatches=lowerWide(w.process)==wantedProcess;
-                const bool titleMatches=wantedTitle.empty()||
-                    lowerWide(w.title).find(wantedTitle)!=std::wstring::npos;
-                return processMatches&&titleMatches;
-            });
-            if(found==candidates.end()) {
-                std::wcerr<<L"[WGC] Could not find a visible window for process "
-                    <<windowProcess<<L". Available windows:\n";
-                printTopLevelWindows();
-                throw std::runtime_error(
-                    "Game window not found. Run CS 1.6 first; use --list-windows to check its process name.");
-            }
-            targetWindow=found->hwnd;
-            targetTitle=found->title;
-            targetProcess=found->process;
-            const HMONITOR targetMonitor=MonitorFromWindow(targetWindow,MONITOR_DEFAULTTONEAREST);
-            const auto monitorIt=std::find_if(ms.begin(),ms.end(),
-                [&](const Monitor& m){return m.h==targetMonitor;});
-            if(monitorIt==ms.end())
-                throw std::runtime_error("Could not identify the monitor containing the game window.");
-            captureMonitor=*monitorIt;
-            std::wcout<<L"[WGC] Selected largest matching game window: "
-                <<targetProcess<<L" | "<<targetTitle<<L"\n";
-        }
-        const wchar_t* cls=L"WGCMonitorROIWindow";
-        WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);
-        wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
-        if(!RegisterClassW(&wc))throw std::runtime_error("RegisterClassW failed");
-        HWND window=CreateWindowW(cls,L"WGC Monitor ROI",
-            WS_OVERLAPPEDWINDOW|(noPreview?0:WS_VISIBLE),
-            ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
-            nullptr,nullptr,wc.hInstance,nullptr);
-        if(!window)throw std::runtime_error("CreateWindowW failed");
-        if(!noPreview) {
-            // Prevent the monitor capture feed from capturing its own preview.
-            // This is supported on Windows 10 2004+ for an owned top-level HWND.
-            if(SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE))
-                std::cout<<"[PREVIEW] Excluded own preview window from WGC monitor capture."<<std::endl;
-            else
-                std::cout<<"[PREVIEW] Display affinity unavailable; continuing normally."<<std::endl;
-        } else {
-            std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
-        }
-        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
-        GlobalRmbFallbackGuard rmbFallbackGuard;
-        if(assistArm) {
-            e.configureUdp(udpIp,udpPort,pidSettings);
-            if(!registerGlobalRawMouse(window))
-                throw std::runtime_error("Could not register global Raw Input mouse listener. Check the Windows input subsystem and run the program normally (not as a service).");
-            const bool hookReady=startGlobalRmbFallback();
-            if(!hookReady)
-                std::cout<<"[INPUT] Control input fallback: RIDEV_INPUTSINK / WM_INPUT."<<std::endl;
-        }
-        e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
-            modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.24] Stable input + no-zero-UDP + priority target selector"
-            <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
-            <<" | WGC buffers="<<wgcBuffers
-            <<" | OpenVINO requests="<<ovWorkers
-            <<" | Global RMB tracking="<<(assistArm?"ARMED":"DISABLED")<<std::endl;
-        SetTimer(window,1,350,nullptr);
-        MSG msg{};
-        while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-        KillTimer(window,1);stopGlobalRmbFallback();e.stop();engine=nullptr;
-        return 0;
-    }catch(winrt::hresult_error const& e){
-        MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);return 2;
-    }catch(std::exception const& e){
-        MessageBoxA(nullptr,e.what(),"WGC error",MB_OK|MB_ICONERROR);return 1;
-    }
-}

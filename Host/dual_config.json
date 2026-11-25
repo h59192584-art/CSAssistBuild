@@ -22,5 +22,8 @@
   "enable_head": true,
   "enable_body": true,
   "head_priority": "1",
-  "body_priority": "2"
+  "body_priority": "2",
+  "hotkey": "mouse-right",
+  "hotkey_mode": "hold",
+  "crosshair_enabled": false
 }

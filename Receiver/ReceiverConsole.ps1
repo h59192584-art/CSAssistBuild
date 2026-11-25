@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# CSAssist V1.24 Receiver - tokenless direct Ethernet UDP to MAKCU serial.
+# CSAssist V1.25 Receiver - tokenless direct Ethernet UDP to MAKCU serial.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -36,7 +36,7 @@ public sealed class CSAssistReceiver : IDisposable {
   try{serial.Open();udp=new UdpClient(new IPEndPoint(IPAddress.Parse(localIp),port));udp.Client.ReceiveTimeout=180;}
   catch{if(udp!=null){udp.Close();udp=null;}if(serial!=null){try{if(serial.IsOpen)serial.Close();}catch{}serial.Dispose();serial=null;}throw;}
   lastSequence=-1;lastArrival=DateTime.MinValue;Interlocked.Exchange(ref received,0);Interlocked.Exchange(ref accepted,0);Interlocked.Exchange(ref dropped,0);Interlocked.Exchange(ref moved,0);Interlocked.Exchange(ref zero,0);Interlocked.Exchange(ref stale,0);Interlocked.Exchange(ref errors,0);
-  reason="";armed=true;running=true;thread=new Thread(Loop);thread.IsBackground=true;thread.Name="CSAssist V1.24 UDP receiver";thread.Start();Interlocked.Exchange(ref last,"Serial port open. Armed.");
+  reason="";armed=true;running=true;thread=new Thread(Loop);thread.IsBackground=true;thread.Name="CSAssist V1.25 UDP receiver";thread.Start();Interlocked.Exchange(ref last,"Serial port open. Armed.");
  }
  private void Loop(){
   while(running){
@@ -69,7 +69,7 @@ $script:log=Join-Path $root ('logs\receiver_'+(Get-Date -Format 'yyyyMMdd_HHmmss
 function Log([string]$s){('{0} {1}' -f (Get-Date -Format 'HH:mm:ss.fff'),$s)|Add-Content -LiteralPath $script:log -Encoding UTF8}
 function Label($p,$t,$x,$y,$w=100){$a=New-Object Windows.Forms.Label;$a.Text=$t;$a.SetBounds($x,$y,$w,24);$p.Controls.Add($a);return $a}
 function Box($p,$t,$x,$y,$w=150){$a=New-Object Windows.Forms.TextBox;$a.Text=$t;$a.SetBounds($x,$y,$w,26);$p.Controls.Add($a);return $a}
-$form=New-Object Windows.Forms.Form;$form.Text='CSAssist V1.24 | 副机 UDP / MAKCU 接收器';$form.ClientSize=New-Object Drawing.Size(830,500);$form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9)
+$form=New-Object Windows.Forms.Form;$form.Text='CSAssist V1.25 | 副机 UDP / MAKCU 接收器';$form.ClientSize=New-Object Drawing.Size(830,500);$form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9)
 $net=New-Object Windows.Forms.GroupBox;$net.Text='直连网线网络（无 Token）';$net.SetBounds(15,15,800,115);$form.Controls.Add($net)
 [void](Label $net '主机 IPv4' 15 35 100);$sender=Box $net $cfg.sender_ip 115 31 155
 [void](Label $net '副机 IPv4' 290 35 100);$local=Box $net $cfg.receiver_ip 390 31 155

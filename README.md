@@ -1,4 +1,4 @@
-# CSAssist V1.24 — Stable global input, target selection and zero-suppressed UDP
+# CSAssist V1.25 — Event-driven global hotkeys, adaptive PID and optional crosshair tracking
 
 Windows 11 x64 detection prototype for Intel Arc: Windows Graphics Capture (WGC), D3D11 ROI crop,
 AVX2 preprocessing, OpenVINO GPU inference, and automatic per-second performance logs.
@@ -86,6 +86,15 @@ Interpretation:
 - If 3 buffers gives highest Readback/s but older frames, the optimal choice depends on end-to-end age.
 - Compare Inference/s together with P95/P99 and InferEndAge; do not select by throughput alone.
 
+## V1.25 changes
+
+1. Global input now supports mouse buttons and keyboard hotkeys through dedicated low-level hooks. A bounded SPSC queue plus event wakeup replaces the 1ms polling thread.
+2. Hold and toggle activation modes are available through `--assist-hotkey-mode hold|toggle`.
+3. PID derivative filtering and output smoothing are time-adaptive; conditional integration reduces windup under a configured max-step clamp.
+4. UDP PID sender accepts an explicit crosshair origin while retaining the legacy center-origin overload.
+5. Optional HSV/connected-component crosshair tracking is disabled by default. Enable with `--crosshair-enable`, then press F8 in the captured game to sample the reticle. The preview shows red screen center and cyan observed reticle. The tracker is fail-closed: no valid track means no control datagram.
+6. Stale inference results no longer update the target lock state. PID history resets on class changes or large target jumps.
+
 ## V1.24 changes
 
 1. Global right-button state now comes from one authoritative source at a time. WH_MOUSE_LL runs on
@@ -112,3 +121,19 @@ tracked in this repository. The ONNX model remains private and is not committed.
 
 This remains local accessibility software for the user's own offline/BOT test environment. It does
 not auto-fire, inspect game memory, or bypass anti-cheat.
+
+
+## V1.25 usage
+
+Example: `WGCMonitorROI.exe --assist-arm --assist-hotkey mouse-right --assist-hotkey-mode hold --udp-ip 192.168.77.2 --udp-port 46792`.
+Supported mouse hotkeys: `mouse-left`, `mouse-right`, `mouse-middle`, `mouse-x1`, `mouse-x2`. Supported keyboard hotkeys include `key-f1` through `key-f12`, `key-space`, `key-tab`, `key-shift`, `key-leftshift`, `key-ctrl`, `key-leftctrl`, `key-alt`, letters and digits. Chords use `+`, for example `key-ctrl+f9`, `key-ctrl+shift+f9`, or `key-alt+q`. The host GUI hotkey field is editable.
+
+Crosshair tracking is opt-in. Use `--crosshair-enable`; press F8 for the reference implementation's 1.5-second color sample. Colored and achromatic reticles are supported, but highly similar scene colors may still cause false matches. Review `crosshair_hsv.dat` and the live preview overlay. When tracking is enabled but no valid reticle is found, UDP control output is suppressed rather than assuming screen center.
+
+V1.25 is an experimental build. Keep V1.24 as a rollback option and compare the same game scene, ROI, backend and frame cap before judging latency or tracking stability.
+
+## V1.25 runtime caveats
+
+- F8 samples candidate reticle color from the central 41x41 pixels of the ROI for 1.5 seconds. Calibrate while the reticle is near the ROI center and before recoil moves it away; after calibration the tracker follows off-center movement. If the reticle is already outside that patch during sampling, do not enable crosshair-relative output until a valid sample is acquired.
+- Raw Input is now registered only when the selected mouse low-level hook fails. A working keyboard hook no longer depends on mouse Raw Input registration.
+- Crosshair tracking is experimental and HSV matching can confuse similarly colored scene/UI elements. Verify the cyan observed-reticle overlay before enabling it for control.

@@ -1,0 +1,26 @@
+CSAssist V1.25 regression test results
+Date: 2026-11-25
+
+Environment: Linux C++20 compiler, portable test shims (test-only).
+
+[PASS] PID/UDP regression tests
+- zero-delta packet suppression
+- non-zero movement output
+- optional max-step clamp (0 = no user-configured cap)
+- crosshair-relative origin calculation
+- bounded integral under sustained saturation
+
+[PASS] Crosshair tracker regression tests
+- synthetic off-center red reticle detection at (230,195) in a 416x416 frame
+- two-frame coast window
+- fail-closed after the coast window
+
+[NOT RUN] Windows/MSVC full application build
+[NOT RUN] Windows Graphics Capture runtime validation
+[NOT RUN] global mouse/keyboard hook runtime validation on the user's Windows 11 host
+[NOT RUN] end-to-end UDP + serial receiver validation across the two PCs
+
+The portable shims only validate the pure PID/UDP formatting logic and crosshair image algorithm.
+They do not validate actual Win32 hooks, WGC, OpenVINO GPU execution, Winsock transmission, or the
+mouse passthrough hardware. Keep V1.24 available for rollback until the Windows build and runtime
+checks are completed.

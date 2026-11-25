@@ -25,6 +25,7 @@ find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 add_executable(WGCMonitorROI
   src/main.cpp
   src/openvino_detector.h
+  src/crosshair_detector.h
   src/pid_udp.h
   src/yolo_detector.h
   src/preprocess.h
@@ -48,10 +49,17 @@ add_custom_command(TARGET WGCMonitorROI POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy
     "${DML_RUNTIME_DLL}" "$<TARGET_FILE_DIR:WGCMonitorROI>/DirectML.dll")
 
-# V1.24 regression tests for PID output and the CSCTRL2 UDP sender.
+# V1.25 regression tests for adaptive PID, crosshair-relative origin, and CSCTRL2 UDP sender.
 add_executable(pid_udp_tests tests/pid_udp_tests.cpp src/pid_udp.h)
 target_compile_features(pid_udp_tests PRIVATE cxx_std_20)
 target_compile_options(pid_udp_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(pid_udp_tests PRIVATE ws2_32)
 enable_testing()
 add_test(NAME pid_udp_zero_suppression COMMAND pid_udp_tests)
+
+# V1.25 synthetic HSV/connected-component reticle regression test.
+add_executable(crosshair_tracker_tests tests/crosshair_tracker_tests.cpp src/crosshair_detector.h)
+target_compile_features(crosshair_tracker_tests PRIVATE cxx_std_20)
+target_compile_options(crosshair_tracker_tests PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(crosshair_tracker_tests PRIVATE user32)
+add_test(NAME crosshair_tracker_detection_and_coast COMMAND crosshair_tracker_tests)

@@ -2,7 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-// V1.24: no zero-delta network packets; optional max-step cap (0 = unlimited).
+// V1.25: time-adaptive PID filtering, anti-windup, crosshair-relative error, and zero-delta suppression.
 // Direct-cable LAN packet: CSCTRL2|sequence|dx|dy|sender_unix_ms.
 // No firing, keyboard injection, process memory inspection or anti-cheat interaction.
 #include <winsock2.h>
@@ -21,7 +21,8 @@ struct PidSettings {
     double kpY=0.12,kiY=0.0,kdY=0.0;
     double deadzone=1.5;
     double maxMove=0.0; // 0 = no user-configured step clamp; packet remains int16-safe.
-    double smooth=0.45; // EMA alpha: 1=raw, lower=more smoothing.
+    double smooth=0.45; // EMA alpha calibrated at 60 Hz; converted to time-adaptive alpha.
+    double derivativeFilterMs=8.0;
     double headY=0.50;
     double bodyY=0.30;
     double minConfidence=0.35;
@@ -35,12 +36,14 @@ class BoundedPidAxis {
     double integral_=0.0;
     double previousError_=0.0;
     double previousOutput_=0.0;
+    double filteredDerivative_=0.0;
     bool hasPrevious_=false;
 public:
     void reset() {
         integral_=0.0;
         previousError_=0.0;
         previousOutput_=0.0;
+        filteredDerivative_=0.0;
         hasPrevious_=false;
     }
 
@@ -56,19 +59,36 @@ public:
             return 0.0;
         }
 
-        const double derivative=hasPrevious_?(error-previousError_)/dt:0.0;
-        integral_=std::clamp(integral_+error*dt,-500.0,500.0);
-        const double raw=kp*error+ki*integral_+kd*derivative;
+        const double derivativeRaw=hasPrevious_?(error-previousError_)/dt:0.0;
+        const double derivativeTau=std::clamp(settings.derivativeFilterMs,1.0,100.0)/1000.0;
+        const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
+        filteredDerivative_ += derivativeAlpha*(derivativeRaw-filteredDerivative_);
+
+        const double candidateIntegral=std::clamp(integral_+error*dt,-500.0,500.0);
+        double raw=kp*error+ki*candidateIntegral+kd*filteredDerivative_;
         if(!std::isfinite(raw)) {
             reset();
             return 0.0;
         }
 
+        // Conditional integration: do not wind the integral further into saturation.
+        if(settings.maxMove>0.0 &&
+           ((raw>settings.maxMove && error>0.0) || (raw< -settings.maxMove && error<0.0))) {
+            raw=kp*error+ki*integral_+kd*filteredDerivative_;
+        } else {
+            integral_=candidateIntegral;
+        }
+
         double commanded=raw;
         if(settings.maxMove>0.0)
             commanded=std::clamp(commanded,-settings.maxMove,settings.maxMove);
+        commanded=std::clamp(commanded,-32767.0,32767.0);
 
-        const double alpha=std::clamp(settings.smooth,0.0,1.0);
+        // Preserve the old smooth=alpha behaviour at 60 Hz while making it
+        // independent of inference FPS.
+        const double userAlpha=std::clamp(settings.smooth,0.0,1.0);
+        const double alpha=(userAlpha>=1.0)?1.0:
+            (userAlpha<=0.0?0.0:1.0-std::pow(1.0-userAlpha,dt/(1.0/60.0)));
         const double output=alpha*commanded+(1.0-alpha)*previousOutput_;
         previousError_=error;
         previousOutput_=output;
@@ -151,8 +171,15 @@ public:
     }
 
     UdpSendResult send(double targetX,double targetY,int width,int height) {
+        if(width<=0||height<=0) { reset(); return UdpSendResult::Failed; }
+        return send(targetX,targetY,static_cast<double>(width)*0.5,
+                    static_cast<double>(height)*0.5);
+    }
+
+    UdpSendResult send(double targetX,double targetY,double originX,double originY) {
         using clock=std::chrono::steady_clock;
-        if(width<=0||height<=0||!std::isfinite(targetX)||!std::isfinite(targetY)) {
+        if(!std::isfinite(targetX)||!std::isfinite(targetY)||
+           !std::isfinite(originX)||!std::isfinite(originY)) {
             reset();
             return UdpSendResult::Failed;
         }
@@ -162,8 +189,8 @@ public:
             ?std::chrono::duration<double>(now-lastUpdate_).count():0.01;
         lastUpdate_=now;
 
-        const double ex=targetX-static_cast<double>(width)*0.5;
-        const double ey=targetY-static_cast<double>(height)*0.5;
+        const double ex=targetX-originX;
+        const double ey=targetY-originY;
         lastErrorX_=ex;
         lastErrorY_=ey;
 
