@@ -2,7 +2,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -14,10 +16,11 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef _WIN32
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
     std::wstring portName_;
-    DWORD baud_=0;
+    uint32_t baud_=0;
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
@@ -41,7 +44,7 @@ class MakcuSerialSender {
         if(name.rfind(L"\\\\.\\",0)==0) return name;
         return L"\\\\.\\"+name;
     }
-    bool openAt(DWORD baud) {
+    bool openAt(uint32_t baud) {
         if(port_!=INVALID_HANDLE_VALUE) { CloseHandle(port_); port_=INVALID_HANDLE_VALUE; }
         port_=CreateFileW(devicePath(portName_).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
                           OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -122,14 +125,14 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,DWORD baud=0)
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0)
         : portName_(widen(portName)) {
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
             throw std::runtime_error("MAKCU baud must be auto, 4000000 or 115200");
-        const DWORD rates[2]={4000000,115200};
+        const uint32_t rates[2]={4000000,115200};
         bool identified=false;
-        for(DWORD rate:rates) {
+        for(uint32_t rate:rates) {
             if(baud!=0 && baud!=rate) continue;
             if(!openAt(rate)) continue;
             const std::string reply=queryVersion();
@@ -178,7 +181,7 @@ public:
         cv_.notify_one();
         return true;
     }
-    DWORD baud() const { return baud_; }
+    uint32_t baud() const { return baud_; }
     std::string firmwareReply() const { return firmware_; }
     bool failed() const { return failed_.load(std::memory_order_acquire); }
     uint64_t accepted() const { return accepted_.load(std::memory_order_relaxed); }
@@ -186,3 +189,18 @@ public:
     uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
     uint64_t writeErrors() const { return writeErrors_.load(std::memory_order_relaxed); }
 };
+
+#else
+class MakcuSerialSender {
+public:
+    explicit MakcuSerialSender(const std::string&,uint32_t=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    bool sendMove(int,int) { return false; }
+    uint32_t baud() const { return 0; }
+    std::string firmwareReply() const { return {}; }
+    bool failed() const { return true; }
+    uint64_t accepted() const { return 0; }
+    uint64_t written() const { return 0; }
+    uint64_t expired() const { return 0; }
+    uint64_t writeErrors() const { return 0; }
+};
+#endif
