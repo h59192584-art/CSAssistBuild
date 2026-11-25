@@ -27,6 +27,7 @@ add_executable(WGCMonitorROI
   src/openvino_detector.h
   src/crosshair_detector.h
   src/pid_udp.h
+  src/makcu_serial.h
   src/yolo_detector.h
   src/preprocess.h
   src/preprocess.cpp
