@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.Drawing
 $root=Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe=Join-Path $root 'WGCMonitorROI.exe'
 $cfgPath=Join-Path $root 'dual_config.json'
-$defaults=[ordered]@{receiver_ip='192.168.77.2';port=46792;roi=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;hotkey='mouse-right';hotkey_mode='hold';crosshair_enabled=$false;kp_x='0.12';ki_x='0';kd_x='0';kp_y='0.12';ki_y='0';kd_y='0';deadzone='1.5';max_move='0';smooth='0.45';confidence='0.35';head_y='0.5';body_y='0.3';enable_head=$true;enable_body=$true;head_priority='1';body_priority='2'}
+$defaults=[ordered]@{receiver_ip='192.168.77.2';port=46792;roi=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;hotkey='mouse-right';hotkey_mode='hold';crosshair_enabled=$false;output_mode='udp';makcu_port='COM5';makcu_baud='auto';kp_x='0.12';ki_x='0';kd_x='0';kp_y='0.12';ki_y='0';kd_y='0';deadzone='1.5';max_move='0';smooth='0.45';confidence='0.35';head_y='0.5';body_y='0.3';enable_head=$true;enable_body=$true;head_priority='1';body_priority='2'}
 try{$cfg=Get-Content $cfgPath -Raw -Encoding UTF8|ConvertFrom-Json}catch{$cfg=[pscustomobject]$defaults}
 foreach($k in $defaults.Keys){if($null -eq $cfg.$k){$cfg|Add-Member -NotePropertyName $k -NotePropertyValue $defaults[$k] -Force}}
 $script:child=$null;$script:started=[datetime]::MinValue
@@ -22,11 +22,11 @@ function Stop-Core{
  try{$full=[IO.Path]::GetFullPath($exe);Get-CimInstance Win32_Process -Filter "Name='WGCMonitorROI.exe'" -ErrorAction SilentlyContinue|ForEach-Object{try{if($_.ExecutablePath -and [IO.Path]::GetFullPath($_.ExecutablePath)-ieq$full){& "$env:SystemRoot\System32\taskkill.exe" /PID $_.ProcessId /T /F 2>$null|Out-Null}}catch{}}}catch{}
 }
 function Save-Cfg{
- $o=[ordered]@{receiver_ip=$ip.Text;port=[int]$port.Text;roi=[int]$roi.SelectedItem;capture=[string]$capture.SelectedItem;buffers=[int]$buffers.SelectedItem;backend=[string]$backend.SelectedItem;requests=[int]$requests.SelectedItem;preview=[bool]$preview.Checked;kp_x=$kpx.Text;ki_x=$kix.Text;kd_x=$kdx.Text;kp_y=$kpy.Text;ki_y=$kiy.Text;kd_y=$kdy.Text;deadzone=$dead.Text;max_move=$maxMove.Text;smooth=$smooth.Text;confidence=$confidence.Text;head_y=$headY.Text;body_y=$bodyY.Text;enable_head=[bool]$head.Checked;enable_body=[bool]$body.Checked;head_priority=$headPriority.Text;body_priority=$bodyPriority.Text;hotkey=[string]$hotkey.Text;hotkey_mode=[string]$hotkeyMode.SelectedItem;crosshair_enabled=[bool]$crosshair.Checked}
+ $o=[ordered]@{receiver_ip=$ip.Text;port=[int]$port.Text;roi=[int]$roi.SelectedItem;capture=[string]$capture.SelectedItem;buffers=[int]$buffers.SelectedItem;backend=[string]$backend.SelectedItem;requests=[int]$requests.SelectedItem;preview=[bool]$preview.Checked;kp_x=$kpx.Text;ki_x=$kix.Text;kd_x=$kdx.Text;kp_y=$kpy.Text;ki_y=$kiy.Text;kd_y=$kdy.Text;deadzone=$dead.Text;max_move=$maxMove.Text;smooth=$smooth.Text;confidence=$confidence.Text;head_y=$headY.Text;body_y=$bodyY.Text;enable_head=[bool]$head.Checked;enable_body=[bool]$body.Checked;head_priority=$headPriority.Text;body_priority=$bodyPriority.Text;hotkey=[string]$hotkey.Text;hotkey_mode=[string]$hotkeyMode.SelectedItem;crosshair_enabled=[bool]$crosshair.Checked;output_mode=[string]$outputMode.SelectedItem;makcu_port=$makcuPort.Text;makcu_baud=[string]$makcuBaud.SelectedItem}
  ($o|ConvertTo-Json -Depth 4)|Set-Content -LiteralPath $cfgPath -Encoding UTF8
 }
 Stop-Core
-$form=New-Object Windows.Forms.Form;$form.Text='CSAssist V1.25 主机控制台';$form.ClientSize=New-Object Drawing.Size(970,910);$form.MinimumSize=New-Object Drawing.Size(986,949);$form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9);$form.BackColor=[Drawing.Color]::FromArgb(245,247,251)
+$form=New-Object Windows.Forms.Form;$form.Text='CSAssist V1.26 主机控制台';$form.ClientSize=New-Object Drawing.Size(970,910);$form.MinimumSize=New-Object Drawing.Size(986,949);$form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9);$form.BackColor=[Drawing.Color]::FromArgb(245,247,251)
 
 $g=New-Object Windows.Forms.GroupBox;$g.Text='采集与模型';$g.SetBounds(15,12,940,120);$form.Controls.Add($g)
 [void](L $g 'ONNX 模型' 15 31 90);$model=T $g (Join-Path $root 'cs1.6-26s-416-fp16.onnx') 105 27 650
@@ -38,10 +38,12 @@ $browse=New-Object Windows.Forms.Button;$browse.Text='浏览...';$browse.SetBoun
 [void](L $g 'Request' 690 75 55);$requests=S $g @('1','2') $cfg.requests 745 70 60
 $preview=C $g '显示实时预览窗口' $cfg.preview 15 98 180
 
-$net=New-Object Windows.Forms.GroupBox;$net.Text='主机 → 副机：直连网线 / UDP（无 Token）';$net.SetBounds(15,140,940,70);$form.Controls.Add($net)
+$net=New-Object Windows.Forms.GroupBox;$net.Text='控制输出：双机 UDP / MAKCU 主机直连（无 Token）';$net.SetBounds(15,140,940,70);$form.Controls.Add($net)
 [void](L $net '副机 IPv4' 15 30 75);$ip=T $net $cfg.receiver_ip 90 26 160
 [void](L $net 'UDP端口' 275 30 65);$port=T $net $cfg.port 340 26 80
-[void](L $net '只有热键、目标和准星条件满足且 PID 非零时才发送数据。' 455 30 470)
+[void](L $net '输出' 445 30 40);$outputMode=S $net @('udp','makcu') $cfg.output_mode 485 26 85
+[void](L $net 'MAKCU COM' 585 30 80);$comItems=@([IO.Ports.SerialPort]::GetPortNames())+@('COM5');$comItems=@($comItems|Select-Object -Unique);$makcuPort=SF $net $comItems $cfg.makcu_port 665 26 85
+[void](L $net '波特率' 760 30 55);$makcuBaud=S $net @('auto','4000000','115200') $cfg.makcu_baud 815 26 105
 
 $tg=New-Object Windows.Forms.GroupBox;$tg.Text='目标识别开关与优先级（数字越小越优先）';$tg.SetBounds(15,218,940,82);$form.Controls.Add($tg)
 $head=C $tg '启用头部（类别1）' $cfg.enable_head 15 28 180
@@ -67,7 +69,7 @@ $crosshair=C $pg '启用准星识别（F8采样）' $cfg.crosshair_enabled 485 1
 
 $start=New-Object Windows.Forms.Button;$start.Text='启动主机推理';$start.SetBounds(16,503,155,40);$form.Controls.Add($start)
 $stop=New-Object Windows.Forms.Button;$stop.Text='停止推理';$stop.SetBounds(180,503,110,40);$form.Controls.Add($stop)
-$test=New-Object Windows.Forms.Button;$test.Text='手动 UDP 连通性测试';$test.SetBounds(300,503,190,40);$form.Controls.Add($test)
+$test=New-Object Windows.Forms.Button;$test.Text='测试输出设备';$test.SetBounds(300,503,190,40);$form.Controls.Add($test)
 $status=L $form '状态：未启动' 510 511 440
 $diag=New-Object Windows.Forms.GroupBox;$diag.Text='实时诊断';$diag.SetBounds(15,553,940,90);$form.Controls.Add($diag)
 $physical=L $diag '全局输入：-' 15 25 180;$core=L $diag '核心热键状态：-' 205 25 180;$targetState=L $diag '目标：-' 395 25 180;$udpState=L $diag 'UDP：-' 585 25 330
@@ -79,8 +81,93 @@ $start.Add_Click({
  try{
   if($script:child -and -not$script:child.HasExited){throw '推理已在运行，请先停止。'}
   if(-not(Test-Path $exe)){throw '缺少 WGCMonitorROI.exe。'};if(-not(Test-Path $model.Text)){throw '找不到 ONNX 模型。'}
-  $addr=[Net.IPAddress]::None;if(-not[Net.IPAddress]::TryParse($ip.Text,[ref]$addr)-or$addr.AddressFamily-ne[Net.Sockets.AddressFamily]::InterNetwork){throw '副机 IPv4 地址无效。'}
-  $p=[int](N $port 'UDP端口' 1 65535);$mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
+  $selectedOutput=[string]$outputMode.SelectedItem
+  if($selectedOutput -eq 'udp'){$addr=[Net.IPAddress]::None;if(-not[Net.IPAddress]::TryParse($ip.Text,[ref]$addr)-or$addr.AddressFamily-ne[Net.Sockets.AddressFamily]::InterNetwork){throw '副机 IPv4 地址无效。'};$p=[int](N $port 'UDP端口' 1 65535)}
+  else{if($makcuPort.Text -notmatch '^COM[1-9][0-9]*$mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
+  $hy=N $headY '头部位置' 0 1;$by=N $bodyY '身体位置' 0 1;$cf=N $confidence '置信度' 0 1
+  $hp=[int](N $headPriority '头部优先级' 1 1000);$bp=[int](N $bodyPriority '身体优先级' 1 1000)
+  foreach($e in @(@($kpx,'KpX'),@($kix,'KiX'),@($kdx,'KdX'),@($kpy,'KpY'),@($kiy,'KiY'),@($kdy,'KdY'))){[void](N $e[0] $e[1] -1000 1000)}
+  $argsList=@('--capture',[string]$capture.SelectedItem,'--roi',[string]$roi.SelectedItem,'--model',('"' + $model.Text.Replace('"','\"') + '"'),'--backend',[string]$backend.SelectedItem,'--ov-requests',[string]$requests.SelectedItem,'--dispatch','event','--wgc-buffers',[string]$buffers.SelectedItem,'--output-mode',$selectedOutput)
+  if($selectedOutput -eq 'udp'){$argsList+=@('--udp-ip',$ip.Text,'--udp-port',[string]$p)}else{$argsList+=@('--makcu-port',$makcuPort.Text,'--makcu-baud',[string]$makcuBaud.SelectedItem)}
+  if($assist.Checked){$argsList+=@('--assist-arm','--assist-hotkey',[string]$hotkey.Text,'--assist-hotkey-mode',[string]$hotkeyMode.SelectedItem,'--pid-kp-x',$kpx.Text,'--pid-ki-x',$kix.Text,'--pid-kd-x',$kdx.Text,'--pid-kp-y',$kpy.Text,'--pid-ki-y',$kiy.Text,'--pid-kd-y',$kdy.Text,'--pid-deadzone',[string]$dz,'--pid-max',[string]$mx,'--pid-smooth',[string]$sm,'--aim-head-y',[string]$hy,'--aim-body-y',[string]$by,'--aim-conf',[string]$cf,'--aim-head-enabled',[string][int]$head.Checked,'--aim-body-enabled',[string][int]$body.Checked,'--aim-head-priority',[string]$hp,'--aim-body-priority',[string]$bp)}
+  if($crosshair.Checked){$argsList+='--crosshair-enable'}
+  if(-not$preview.Checked){$argsList+='--no-preview'}
+  $psi=New-Object Diagnostics.ProcessStartInfo;$psi.FileName=$exe;$psi.WorkingDirectory=$root;$psi.Arguments=($argsList -join ' ');$psi.UseShellExecute=$true;$psi.CreateNoWindow=$false;$psi.WindowStyle='Normal'
+  Save-Cfg;$script:started=Get-Date;$script:child=[Diagnostics.Process]::Start($psi);$status.Text='运行中：'+$backend.SelectedItem+' / EVENT / '+$requests.SelectedItem+' request';$debug.Text='WGCMonitorROI.exe '+$psi.Arguments
+ }catch{[Windows.Forms.MessageBox]::Show($_.Exception.Message,'启动失败','OK','Error')|Out-Null}
+})
+$stop.Add_Click({Stop-Core;$status.Text='状态：已停止'})
+$test.Add_Click({try{if([string]$outputMode.SelectedItem -eq 'makcu'){if($makcuPort.Text -notmatch '^COM[1-9][0-9]*
+function V([string]$line,[string]$key){$m=[regex]::Match($line,'(?:^|\s)'+[regex]::Escape($key)+'=([^\s|]+)');if($m.Success){return $m.Groups[1].Value};return '-'}
+$timer=New-Object Windows.Forms.Timer;$timer.Interval=350
+$timer.Add_Tick({
+ try{
+  $physical.Text='热键配置：'+[string]$hotkey.Text
+  if($script:child -and $script:child.HasExited){$status.Text='推理进程已退出，代码 '+$script:child.ExitCode;$script:child=$null}
+  if($script:started -eq [datetime]::MinValue){return}
+  $dir=Join-Path $root 'logs';if(-not(Test-Path $dir)){return}
+  $log=Get-ChildItem $dir -Filter 'perf_*.txt' -File -ErrorAction SilentlyContinue|Where-Object{$_.CreationTime -ge $script:started.AddSeconds(-2)}|Sort-Object LastWriteTime -Descending|Select-Object -First 1
+  if(-not$log){return};$recent=@(Get-Content $log.FullName -Tail 80);$line=$recent|Where-Object{$_ -match '^\[PERF\]'}|Select-Object -Last 1
+  if($line){$rmb=V $line 'RMBHeld';$found=V $line 'TargetFound';$sent=V $line 'UDPPacketsSent';$noTarget=V $line 'UDPNoTargetSuppressed';$noMove=V $line 'UDPNoMoveSuppressed';$stale=V $line 'UDPStaleTargetSuppressed';$core.Text='核心热键状态：'+$rmb;$targetState.Text='目标：'+$(if($found -eq '1'){'有效'}else{'无'});$udpState.Text='发送 '+$sent+' | 无目标抑制 '+$noTarget+' | 零移动 '+$noMove+' | 过期 '+$stale
+   if($rmb -eq '1' -and $found -eq '1'){$summary.Text='热键和目标已满足；仅 PID 产生非零整数移动量才会发送。'}else{$summary.Text='等待热键、目标或有效准星；条件不满足时不发送 UDP。'}
+   $status.Text='运行中 | WGC '+(V $line 'WGCFrame/s')+'/s | 推理 '+(V $line 'Inference/s')+'/s | UDP错误 '+(V $line 'UDPSendErrors')}
+  $debug.Text='日志：'+$log.Name+[Environment]::NewLine+(($recent|Where-Object{$_ -match '^\[(INPUT|CONTROL|PERF|ERROR)\]'}|Select-Object -Last 12)-join ([Environment]::NewLine+[Environment]::NewLine))
+ }catch{}
+})
+$timer.Start()
+$form.Add_FormClosing({$timer.Stop();Stop-Core;try{Save-Cfg}catch{}})
+[void]$form.ShowDialog()){throw 'MAKCU COM 端口格式无效，例如 COM5。'}}$mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
+  $hy=N $headY '头部位置' 0 1;$by=N $bodyY '身体位置' 0 1;$cf=N $confidence '置信度' 0 1
+  $hp=[int](N $headPriority '头部优先级' 1 1000);$bp=[int](N $bodyPriority '身体优先级' 1 1000)
+  foreach($e in @(@($kpx,'KpX'),@($kix,'KiX'),@($kdx,'KdX'),@($kpy,'KpY'),@($kiy,'KiY'),@($kdy,'KdY'))){[void](N $e[0] $e[1] -1000 1000)}
+  $argsList=@('--capture',[string]$capture.SelectedItem,'--roi',[string]$roi.SelectedItem,'--model',('"' + $model.Text.Replace('"','\"') + '"'),'--backend',[string]$backend.SelectedItem,'--ov-requests',[string]$requests.SelectedItem,'--dispatch','event','--wgc-buffers',[string]$buffers.SelectedItem,'--udp-ip',$ip.Text,'--udp-port',[string]$p)
+  if($assist.Checked){$argsList+=@('--assist-arm','--assist-hotkey',[string]$hotkey.Text,'--assist-hotkey-mode',[string]$hotkeyMode.SelectedItem,'--pid-kp-x',$kpx.Text,'--pid-ki-x',$kix.Text,'--pid-kd-x',$kdx.Text,'--pid-kp-y',$kpy.Text,'--pid-ki-y',$kiy.Text,'--pid-kd-y',$kdy.Text,'--pid-deadzone',[string]$dz,'--pid-max',[string]$mx,'--pid-smooth',[string]$sm,'--aim-head-y',[string]$hy,'--aim-body-y',[string]$by,'--aim-conf',[string]$cf,'--aim-head-enabled',[string][int]$head.Checked,'--aim-body-enabled',[string][int]$body.Checked,'--aim-head-priority',[string]$hp,'--aim-body-priority',[string]$bp)}
+  if($crosshair.Checked){$argsList+='--crosshair-enable'}
+  if(-not$preview.Checked){$argsList+='--no-preview'}
+  $psi=New-Object Diagnostics.ProcessStartInfo;$psi.FileName=$exe;$psi.WorkingDirectory=$root;$psi.Arguments=($argsList -join ' ');$psi.UseShellExecute=$true;$psi.CreateNoWindow=$false;$psi.WindowStyle='Normal'
+  Save-Cfg;$script:started=Get-Date;$script:child=[Diagnostics.Process]::Start($psi);$status.Text='运行中：'+$backend.SelectedItem+' / EVENT / '+$requests.SelectedItem+' request';$debug.Text='WGCMonitorROI.exe '+$psi.Arguments
+ }catch{[Windows.Forms.MessageBox]::Show($_.Exception.Message,'启动失败','OK','Error')|Out-Null}
+})
+$stop.Add_Click({Stop-Core;$status.Text='状态：已停止'})
+$test.Add_Click({try{$p=[int](N $port 'UDP端口' 1 65535);$u=New-Object Net.Sockets.UdpClient;$packet='CSCTRL2|0|0|0|'+([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds());$b=[Text.Encoding]::ASCII.GetBytes($packet);[void]$u.Send($b,$b.Length,$ip.Text,$p);$u.Close();[Windows.Forms.MessageBox]::Show('手动诊断包已发送，不会移动鼠标。','UDP测试')|Out-Null}catch{[Windows.Forms.MessageBox]::Show($_.Exception.Message,'UDP测试失败')|Out-Null}})
+function V([string]$line,[string]$key){$m=[regex]::Match($line,'(?:^|\s)'+[regex]::Escape($key)+'=([^\s|]+)');if($m.Success){return $m.Groups[1].Value};return '-'}
+$timer=New-Object Windows.Forms.Timer;$timer.Interval=350
+$timer.Add_Tick({
+ try{
+  $physical.Text='热键配置：'+[string]$hotkey.Text
+  if($script:child -and $script:child.HasExited){$status.Text='推理进程已退出，代码 '+$script:child.ExitCode;$script:child=$null}
+  if($script:started -eq [datetime]::MinValue){return}
+  $dir=Join-Path $root 'logs';if(-not(Test-Path $dir)){return}
+  $log=Get-ChildItem $dir -Filter 'perf_*.txt' -File -ErrorAction SilentlyContinue|Where-Object{$_.CreationTime -ge $script:started.AddSeconds(-2)}|Sort-Object LastWriteTime -Descending|Select-Object -First 1
+  if(-not$log){return};$recent=@(Get-Content $log.FullName -Tail 80);$line=$recent|Where-Object{$_ -match '^\[PERF\]'}|Select-Object -Last 1
+  if($line){$rmb=V $line 'RMBHeld';$found=V $line 'TargetFound';$sent=V $line 'UDPPacketsSent';$noTarget=V $line 'UDPNoTargetSuppressed';$noMove=V $line 'UDPNoMoveSuppressed';$stale=V $line 'UDPStaleTargetSuppressed';$core.Text='核心热键状态：'+$rmb;$targetState.Text='目标：'+$(if($found -eq '1'){'有效'}else{'无'});$udpState.Text='发送 '+$sent+' | 无目标抑制 '+$noTarget+' | 零移动 '+$noMove+' | 过期 '+$stale
+   if($rmb -eq '1' -and $found -eq '1'){$summary.Text='热键和目标已满足；仅 PID 产生非零整数移动量才会发送。'}else{$summary.Text='等待热键、目标或有效准星；条件不满足时不发送 UDP。'}
+   $status.Text='运行中 | WGC '+(V $line 'WGCFrame/s')+'/s | 推理 '+(V $line 'Inference/s')+'/s | UDP错误 '+(V $line 'UDPSendErrors')}
+  $debug.Text='日志：'+$log.Name+[Environment]::NewLine+(($recent|Where-Object{$_ -match '^\[(INPUT|CONTROL|PERF|ERROR)\]'}|Select-Object -Last 12)-join ([Environment]::NewLine+[Environment]::NewLine))
+ }catch{}
+})
+$timer.Start()
+$form.Add_FormClosing({$timer.Stop();Stop-Core;try{Save-Cfg}catch{}})
+[void]$form.ShowDialog()){throw 'MAKCU COM 端口格式无效，例如 COM5。'};$testArgs=@('--makcu-test','--makcu-port',$makcuPort.Text,'--makcu-baud',[string]$makcuBaud.SelectedItem);Start-Process -FilePath $exe -ArgumentList $testArgs -WorkingDirectory $root -Wait|Out-Null;[Windows.Forms.MessageBox]::Show('连接测试进程已结束。请检查命令行中的 [MAKCU TEST] 或错误信息。','MAKCU 测试')|Out-Null}else{$p=[int](N $port 'UDP端口' 1 65535);$u=New-Object Net.Sockets.UdpClient;$packet='CSCTRL2|0|0|0|'+([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds());$b=[Text.Encoding]::ASCII.GetBytes($packet);[void]$u.Send($b,$b.Length,$ip.Text,$p);$u.Close();[Windows.Forms.MessageBox]::Show('手动诊断包已发送，不会移动鼠标。','UDP测试')|Out-Null}}catch{[Windows.Forms.MessageBox]::Show($_.Exception.Message,'输出设备测试失败')|Out-Null}})
+function V([string]$line,[string]$key){$m=[regex]::Match($line,'(?:^|\s)'+[regex]::Escape($key)+'=([^\s|]+)');if($m.Success){return $m.Groups[1].Value};return '-'}
+$timer=New-Object Windows.Forms.Timer;$timer.Interval=350
+$timer.Add_Tick({
+ try{
+  $physical.Text='热键配置：'+[string]$hotkey.Text
+  if($script:child -and $script:child.HasExited){$status.Text='推理进程已退出，代码 '+$script:child.ExitCode;$script:child=$null}
+  if($script:started -eq [datetime]::MinValue){return}
+  $dir=Join-Path $root 'logs';if(-not(Test-Path $dir)){return}
+  $log=Get-ChildItem $dir -Filter 'perf_*.txt' -File -ErrorAction SilentlyContinue|Where-Object{$_.CreationTime -ge $script:started.AddSeconds(-2)}|Sort-Object LastWriteTime -Descending|Select-Object -First 1
+  if(-not$log){return};$recent=@(Get-Content $log.FullName -Tail 80);$line=$recent|Where-Object{$_ -match '^\[PERF\]'}|Select-Object -Last 1
+  if($line){$rmb=V $line 'RMBHeld';$found=V $line 'TargetFound';$sent=V $line 'UDPPacketsSent';$noTarget=V $line 'UDPNoTargetSuppressed';$noMove=V $line 'UDPNoMoveSuppressed';$stale=V $line 'UDPStaleTargetSuppressed';$core.Text='核心热键状态：'+$rmb;$targetState.Text='目标：'+$(if($found -eq '1'){'有效'}else{'无'});$udpState.Text='发送 '+$sent+' | 无目标抑制 '+$noTarget+' | 零移动 '+$noMove+' | 过期 '+$stale
+   if($rmb -eq '1' -and $found -eq '1'){$summary.Text='热键和目标已满足；仅 PID 产生非零整数移动量才会发送。'}else{$summary.Text='等待热键、目标或有效准星；条件不满足时不发送 UDP。'}
+   $status.Text='运行中 | WGC '+(V $line 'WGCFrame/s')+'/s | 推理 '+(V $line 'Inference/s')+'/s | UDP错误 '+(V $line 'UDPSendErrors')}
+  $debug.Text='日志：'+$log.Name+[Environment]::NewLine+(($recent|Where-Object{$_ -match '^\[(INPUT|CONTROL|PERF|ERROR)\]'}|Select-Object -Last 12)-join ([Environment]::NewLine+[Environment]::NewLine))
+ }catch{}
+})
+$timer.Start()
+$form.Add_FormClosing({$timer.Stop();Stop-Core;try{Save-Cfg}catch{}})
+[void]$form.ShowDialog()){throw 'MAKCU COM 端口格式无效，例如 COM5。'}}$mx=N $maxMove '最大步长' 0 32767;$dz=N $dead '死区' 0 416;$sm=N $smooth '平滑' 0 1
   $hy=N $headY '头部位置' 0 1;$by=N $bodyY '身体位置' 0 1;$cf=N $confidence '置信度' 0 1
   $hp=[int](N $headPriority '头部优先级' 1 1000);$bp=[int](N $bodyPriority '身体优先级' 1 1000)
   foreach($e in @(@($kpx,'KpX'),@($kix,'KiX'),@($kdx,'KdX'),@($kpy,'KpY'),@($kiy,'KiY'),@($kdy,'KdY'))){[void](N $e[0] $e[1] -1000 1000)}
