@@ -241,6 +241,10 @@ class Engine {
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
+    std::atomic<uint64_t> assistRawInputForegroundMessages{0},assistRawInputBackgroundMessages{0};
+    std::atomic<uint64_t> assistRawInputReadErrors{0};
+    std::atomic<uint64_t> assistRawButtonDownObserved{0},assistRawButtonUpObserved{0};
+    std::atomic<uint64_t> assistHookButtonDownObserved{0},assistHookButtonUpObserved{0};
     std::atomic<int> assistLastInputSource{0};
     std::atomic<bool> assistConfigured{false};
     std::atomic<uint64_t> assistCrosshairSuppressed{0};
@@ -1060,8 +1064,23 @@ public:
         std::cout<<"[CROSSHAIR] Enabled. Press F8 in the game for a 1.5s HSV sample; "
                  <<"no fresh valid track means control output is suppressed."<<std::endl;
     }
+    void noteRawInputDelivery(UINT inputCode) {
+        if(inputCode==RIM_INPUT)assistRawInputForegroundMessages.fetch_add(1,std::memory_order_relaxed);
+        else if(inputCode==RIM_INPUTSINK)assistRawInputBackgroundMessages.fetch_add(1,std::memory_order_relaxed);
+    }
+    void noteRawInputReadError() {
+        assistRawInputReadErrors.fetch_add(1,std::memory_order_relaxed);
+    }
     void noteRawMouseMessage(){
         assistRawMouseMessages.fetch_add(1,std::memory_order_relaxed);
+    }
+    void noteRawMouseButtonEdge(bool down) {
+        if(down)assistRawButtonDownObserved.fetch_add(1,std::memory_order_relaxed);
+        else assistRawButtonUpObserved.fetch_add(1,std::memory_order_relaxed);
+    }
+    void noteHookMouseButtonEdge(bool down) {
+        if(down)assistHookButtonDownObserved.fetch_add(1,std::memory_order_relaxed);
+        else assistHookButtonUpObserved.fetch_add(1,std::memory_order_relaxed);
     }
     bool assistHotkeyIsHeld() const {
         return assistHotkeyDown.load(std::memory_order_acquire);
@@ -1284,6 +1303,10 @@ public:
                 <<" | CrosshairSuppressed="<<assistCrosshairSuppressed.load()
                 <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
+                <<" | RawInputForeground/Background="<<assistRawInputForegroundMessages.load()<<"/"<<assistRawInputBackgroundMessages.load()
+                <<" | RawInputReadErrors="<<assistRawInputReadErrors.load()
+                <<" | RawButtonEdgesDown/Up="<<assistRawButtonDownObserved.load()<<"/"<<assistRawButtonUpObserved.load()
+                <<" | HookButtonEdgesDown/Up="<<assistHookButtonDownObserved.load()<<"/"<<assistHookButtonUpObserved.load()
                 <<" | RMBDownEvents="<<assistRawDownEvents.load()
                 <<" | RMBUpEvents="<<assistRawUpEvents.load()
                 <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
@@ -1466,18 +1489,8 @@ std::array<bool,256> globalKeyboardDown{};
 bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
-int mouseHotkeyVirtualKey() {
-    switch(gAssistHotkey.kind) {
-    case AssistHotkeyKind::MouseLeft: return VK_LBUTTON;
-    case AssistHotkeyKind::MouseRight: return VK_RBUTTON;
-    case AssistHotkeyKind::MouseMiddle: return VK_MBUTTON;
-    case AssistHotkeyKind::MouseX1: return VK_XBUTTON1;
-    case AssistHotkeyKind::MouseX2: return VK_XBUTTON2;
-    case AssistHotkeyKind::Keyboard: break;
-    }
-    return 0;
-}
-// Direct state publication avoids the old queue -> worker -> control-mutex path.
+// Mouse hotkeys are published only by Raw Input; keyboard hotkeys only by LL keyboard hook.
+// This avoids cross-thread duplicate-edge races between two independent mouse event streams.
 void publishPhysicalHotkey(bool down,RmbInputSource source) {
     // LLHOOK and Raw Input are redundant sources. A single physical-state
     // atomic deduplicates the same edge regardless of which source arrives first.
@@ -1513,7 +1526,9 @@ LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
         }
         case AssistHotkeyKind::Keyboard: break;
         }
-        if(match)publishPhysicalHotkey(down,RmbInputSource::LowLevelHook);
+        // Observe LLHOOK independently, but do not use it to drive mouse-hotkey state.
+        // Raw Input is the single authoritative mouse source (same proven path as V1.19).
+        if(match&&engine)engine->noteHookMouseButtonEdge(down);
     }
     return CallNextHookEx(nullptr,code,message,data);
 }
@@ -1626,8 +1641,12 @@ bool startGlobalRmbFallback() {
         std::cout<<"[INPUT] Low-level hook unavailable; using Raw Input fallback for mouse hotkeys only."<<std::endl;
         return false;
     }
-    std::cout<<"[INPUT] Direct atomic hotkey dispatch active; no event queue or state worker."
-             <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
+    if(isMouseHotkey())
+        std::cout<<"[INPUT] LL mouse hook active for diagnostics only; Raw Input drives mouse hotkey state."
+                 <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
+    else
+        std::cout<<"[INPUT] Direct atomic keyboard hotkey dispatch active; no event queue or state worker."
+                 <<" | mode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")<<std::endl;
     return true;
 }
 
@@ -1719,8 +1738,10 @@ bool registerGlobalRawMouse(HWND target) {
 LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
     switch(m) {
     case WM_INPUT: {
-        // Mouse RAWINPUT has a fixed-size payload. Avoid heap allocation and a
-        // second size-query for every mouse movement message.
+        // Keep the V1.19 Raw Input path authoritative for mouse hotkeys.
+        // In particular, do not gate a valid RAWMOUSE edge with GetAsyncKeyState:
+        // that second state query can disagree with a queued input edge.
+        if(engine)engine->noteRawInputDelivery(static_cast<UINT>(GET_RAWINPUT_CODE_WPARAM(p)));
         alignas(RAWINPUT) std::array<BYTE,sizeof(RAWINPUT)> rawData{};
         UINT bytes=static_cast<UINT>(rawData.size());
         const HRAWINPUT input=reinterpret_cast<HRAWINPUT>(l);
@@ -1733,16 +1754,13 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
                 if(engine&&isMouseHotkey()) {
                     bool down=false;
                     if(rawInputHotkeyTransition(raw->data.mouse.usButtonFlags,down)) {
-                        // Raw Input is the independent backup. It can be delayed
-                        // behind the UI queue, so verify the current physical state
-                        // before publishing to avoid replaying a stale edge.
-                        const int vk=mouseHotkeyVirtualKey();
-                        const bool physicalNow=vk!=0 && ((GetAsyncKeyState(vk)&0x8000)!=0);
-                        if(physicalNow==down)
-                            publishPhysicalHotkey(down,RmbInputSource::RawInput);
+                        engine->noteRawMouseButtonEdge(down);
+                        publishPhysicalHotkey(down,RmbInputSource::RawInput);
                     }
                 }
             }
+        } else if(engine) {
+            engine->noteRawInputReadError();
         }
         return DefWindowProcW(w,m,p,l);
     }
@@ -1961,19 +1979,17 @@ int wmain(int argc,wchar_t** argv) {
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
             if(isMouseHotkey()) {
                 const bool rawReady=registerGlobalRawMouse(window);
-                if(!rawReady && !hookReady)
-                    throw std::runtime_error("Both global mouse hook and Raw Input registration failed. Check Windows input permissions.");
-                if(rawReady && hookReady)
-                    std::cout<<"[INPUT] Redundant mouse hotkey sources active: LLHOOK + Raw Input; duplicate edges are atomically deduplicated."<<std::endl;
-                else if(rawReady)
-                    std::cout<<"[INPUT] Raw Input is the active mouse hotkey fallback."<<std::endl;
+                if(!rawReady)
+                    throw std::runtime_error("Raw Input registration failed. Mouse hotkey requires the Raw Input path; see the Win32 error above.");
+                if(hookReady)
+                    std::cout<<"[INPUT] Mouse hotkey source: Raw Input authoritative; LLHOOK diagnostic only."<<std::endl;
                 else
-                    std::cout<<"[INPUT] Raw Input backup unavailable; continuing with LLHOOK only."<<std::endl;
+                    std::cout<<"[INPUT] Mouse hotkey source: Raw Input authoritative; LLHOOK diagnostic unavailable."<<std::endl;
             }
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.27] Lock-free global hotkeys + redundant Raw Input + adaptive PID + optional crosshair tracking + MAKCU direct serial"
+        std::cout<<"[V1.27.1] Raw Input authoritative mouse hotkeys + LLHOOK diagnostics + adaptive PID + optional crosshair tracking + MAKCU direct serial"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
