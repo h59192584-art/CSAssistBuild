@@ -130,6 +130,48 @@ std::string wideToUtf8(const std::wstring& value) {
     return result;
 }
 
+DWORD processIntegrityRid(HANDLE process) {
+    HANDLE token=nullptr;
+    if(!OpenProcessToken(process,TOKEN_QUERY,&token))return 0xFFFFFFFFu;
+    DWORD needed=0;
+    GetTokenInformation(token,TokenIntegrityLevel,nullptr,0,&needed);
+    if(needed==0) {
+        CloseHandle(token);
+        return 0xFFFFFFFFu;
+    }
+    std::vector<BYTE> buffer(needed);
+    DWORD rid=0xFFFFFFFFu;
+    if(GetTokenInformation(token,TokenIntegrityLevel,buffer.data(),needed,&needed)) {
+        const auto* label=reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
+        if(label->Label.Sid) {
+            const PUCHAR count=GetSidSubAuthorityCount(label->Label.Sid);
+            if(count&&*count) {
+                const PDWORD sub=GetSidSubAuthority(label->Label.Sid,static_cast<DWORD>(*count-1));
+                if(sub)rid=*sub;
+            }
+        }
+    }
+    CloseHandle(token);
+    return rid;
+}
+DWORD processIntegrityRidByPid(DWORD pid) {
+    if(!pid)return 0xFFFFFFFFu;
+    if(pid==GetCurrentProcessId())return processIntegrityRid(GetCurrentProcess());
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process)return 0xFFFFFFFFu;
+    const DWORD rid=processIntegrityRid(process);
+    CloseHandle(process);
+    return rid;
+}
+const char* integrityLevelName(DWORD rid) {
+    if(rid==0xFFFFFFFFu)return "UNKNOWN";
+    if(rid>=SECURITY_MANDATORY_SYSTEM_RID)return "SYSTEM";
+    if(rid>=SECURITY_MANDATORY_HIGH_RID)return "HIGH";
+    if(rid>=SECURITY_MANDATORY_MEDIUM_RID)return "MEDIUM";
+    if(rid>=SECURITY_MANDATORY_LOW_RID)return "LOW";
+    return "UNTRUSTED";
+}
+
 enum class RmbInputSource : int { RawInput=0, LowLevelHook=1, AsyncPoll=2 };
 const char* rmbInputSourceName(RmbInputSource source) {
     switch(source) {
@@ -1119,11 +1161,9 @@ public:
         if(held) {
             if(source==RmbInputSource::RawInput)assistRawDownEvents.fetch_add(1,std::memory_order_relaxed);
             else if(source==RmbInputSource::LowLevelHook)assistHookDownEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistPollDownEvents.fetch_add(1,std::memory_order_relaxed);
         } else {
             if(source==RmbInputSource::RawInput)assistRawUpEvents.fetch_add(1,std::memory_order_relaxed);
             else if(source==RmbInputSource::LowLevelHook)assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
-            else assistPollUpEvents.fetch_add(1,std::memory_order_relaxed);
         }
         assistHotkeyResetPending.store(true,std::memory_order_release);
         if(held) {
@@ -1145,6 +1185,21 @@ public:
         float topScore=0;
         std::array<float,6> rawRow0{};
         const auto now=std::chrono::steady_clock::now();
+        static auto integritySampleAt=std::chrono::steady_clock::time_point{};
+        static DWORD foregroundPidCache=0,foregroundIntegrityCache=0xFFFFFFFFu,hostIntegrityCache=0xFFFFFFFFu;
+        static std::string foregroundExeCache="UNKNOWN";
+        if(integritySampleAt.time_since_epoch().count()==0 ||
+           now-integritySampleAt>=std::chrono::seconds(1)) {
+            const HWND foreground=GetForegroundWindow();
+            foregroundPidCache=0;
+            if(foreground)GetWindowThreadProcessId(foreground,&foregroundPidCache);
+            foregroundExeCache=foreground?wideToUtf8(processNameForWindow(foreground)):"NONE";
+            foregroundIntegrityCache=processIntegrityRidByPid(foregroundPidCache);
+            hostIntegrityCache=processIntegrityRid(GetCurrentProcess());
+            integritySampleAt=now;
+        }
+        const bool uipiMismatch=foregroundIntegrityCache!=0xFFFFFFFFu &&
+            hostIntegrityCache!=0xFFFFFFFFu && foregroundIntegrityCache>hostIntegrityCache;
         const auto cutoff=now-std::chrono::seconds(1);
         {
             std::lock_guard<std::mutex> l(mtx);
@@ -1311,6 +1366,11 @@ public:
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
                 <<" | CaptureMode="<<captureModeName
                 <<" | CaptureTarget="<<captureTargetName
+                <<" | ForegroundExe="<<foregroundExeCache
+                <<" | ForegroundPID="<<foregroundPidCache
+                <<" | HostIntegrity="<<integrityLevelName(hostIntegrityCache)
+                <<" | ForegroundIntegrity="<<integrityLevelName(foregroundIntegrityCache)
+                <<" | UIPIMismatch="<<(uipiMismatch?1:0)
                 <<" | Provider="<<providerName
                 // Compositor/event gaps can grow when the source display is static;
                 // they are not equivalent to the GPU inference duration.
@@ -2114,7 +2174,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.27.2] Async-state mouse hotkey polling + Raw Input/LLHOOK diagnostics + adaptive PID + optional crosshair tracking + MAKCU direct serial"
+        std::cout<<"[V1.27.2] Async-state mouse hotkey polling + UIPI diagnostics + Raw Input/LLHOOK telemetry + adaptive PID + optional crosshair tracking + MAKCU direct serial"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
