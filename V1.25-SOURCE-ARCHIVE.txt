@@ -1,0 +1,7 @@
+CSAssist V1.25 source snapshot is stored in four Base64 segments in this branch:
+- CSAssist-V1.25-Source.part1.txt
+- CSAssist-V1.25-Source.part2.txt
+- CSAssist-V1.25-Source.part3.txt
+- CSAssist-V1.25-Source.part4.txt
+
+The Windows Actions workflow concatenates and decodes these segments into CSAssist-V1.25-Source.zip, extracts the complete source tree, then builds and tests it. The resulting workflow publishes both the Windows runtime package and a normal ZIP source archive as artifacts.
