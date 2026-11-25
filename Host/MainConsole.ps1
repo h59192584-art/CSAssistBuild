@@ -72,7 +72,7 @@ $stop=New-Object Windows.Forms.Button;$stop.Text='停止推理';$stop.SetBounds(
 $test=New-Object Windows.Forms.Button;$test.Text='测试输出设备';$test.SetBounds(300,503,190,40);$form.Controls.Add($test)
 $status=L $form '状态：未启动' 510 511 440
 $diag=New-Object Windows.Forms.GroupBox;$diag.Text='实时诊断';$diag.SetBounds(15,553,940,90);$form.Controls.Add($diag)
-$physical=L $diag '全局输入：-' 15 25 180;$core=L $diag '核心热键状态：-' 205 25 180;$targetState=L $diag '目标：-' 395 25 180;$udpState=L $diag 'UDP：-' 585 25 330
+$physical=L $diag '全局输入：-' 15 25 180;$core=L $diag '核心热键状态：-' 205 25 180;$targetState=L $diag '目标：-' 395 25 180;$udpState=L $diag '输出：-' 585 25 330
 $summary=L $diag '只有热键有效、目标有效且 PID 输出非零时才发送；启用准星后须先按 F8 采样。' 15 55 900
 [void](L $form '关键日志（自动读取 logs/perf_*.txt）：' 15 653 600)
 $debug=New-Object Windows.Forms.TextBox;$debug.SetBounds(15,678,940,205);$debug.Multiline=$true;$debug.ReadOnly=$true;$debug.ScrollBars='Both';$debug.WordWrap=$false;$debug.Font=New-Object Drawing.Font('Consolas',8);$form.Controls.Add($debug)
@@ -108,8 +108,8 @@ $timer.Add_Tick({
   $dir=Join-Path $root 'logs';if(-not(Test-Path $dir)){return}
   $log=Get-ChildItem $dir -Filter 'perf_*.txt' -File -ErrorAction SilentlyContinue|Where-Object{$_.CreationTime -ge $script:started.AddSeconds(-2)}|Sort-Object LastWriteTime -Descending|Select-Object -First 1
   if(-not$log){return};$recent=@(Get-Content $log.FullName -Tail 80);$line=$recent|Where-Object{$_ -match '^\[PERF\]'}|Select-Object -Last 1
-  if($line){$rmb=V $line 'RMBHeld';$found=V $line 'TargetFound';$sent=V $line 'UDPPacketsSent';$noTarget=V $line 'UDPNoTargetSuppressed';$noMove=V $line 'UDPNoMoveSuppressed';$stale=V $line 'UDPStaleTargetSuppressed';$core.Text='核心热键状态：'+$rmb;$targetState.Text='目标：'+$(if($found -eq '1'){'有效'}else{'无'});$udpState.Text='发送 '+$sent+' | 无目标抑制 '+$noTarget+' | 零移动 '+$noMove+' | 过期 '+$stale
-   if($rmb -eq '1' -and $found -eq '1'){$summary.Text='热键和目标已满足；仅 PID 产生非零整数移动量才会发送。'}else{$summary.Text='等待热键、目标或有效准星；条件不满足时不发送 UDP。'}
+  if($line){$rmb=V $line 'RMBHeld';$found=V $line 'TargetFound';$sent=V $line 'UDPPacketsSent';$noTarget=V $line 'UDPNoTargetSuppressed';$noMove=V $line 'UDPNoMoveSuppressed';$stale=V $line 'UDPStaleTargetSuppressed';$core.Text='核心热键状态：'+$rmb;$targetState.Text='目标：'+$(if($found -eq '1'){'有效'}else{'无'});if((V $line 'OutputMode') -eq 'MAKCU_SERIAL'){$udpState.Text='MAKCU 排队 '+(V $line 'MakcuQueued')+' | 已写入 '+(V $line 'MakcuWritten')+' | 过期 '+(V $line 'MakcuExpired')+' | 错误 '+(V $line 'MakcuWriteErrors')}else{$udpState.Text='UDP发送 '+$sent+' | 无目标抑制 '+$noTarget+' | 零移动 '+$noMove+' | 过期 '+$stale}
+   if($rmb -eq '1' -and $found -eq '1'){$summary.Text='热键和目标已满足；仅 PID 产生非零整数移动量才会发送。'}else{$summary.Text='等待热键、目标或有效准星；条件不满足时不发送移动命令。'}
    $status.Text='运行中 | WGC '+(V $line 'WGCFrame/s')+'/s | 推理 '+(V $line 'Inference/s')+'/s | UDP错误 '+(V $line 'UDPSendErrors')}
   $debug.Text='日志：'+$log.Name+[Environment]::NewLine+(($recent|Where-Object{$_ -match '^\[(INPUT|CONTROL|PERF|ERROR)\]'}|Select-Object -Last 12)-join ([Environment]::NewLine+[Environment]::NewLine))
  }catch{}
