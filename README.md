@@ -1,4 +1,4 @@
-# CSAssist V1.25 — Event-driven global hotkeys, adaptive PID and optional crosshair tracking
+# CSAssist V1.26 — Event-driven global hotkeys, adaptive PID and optional crosshair tracking
 
 Windows 11 x64 detection prototype for Intel Arc: Windows Graphics Capture (WGC), D3D11 ROI crop,
 AVX2 preprocessing, OpenVINO GPU inference, and automatic per-second performance logs.
@@ -137,3 +137,19 @@ V1.25 is an experimental build. Keep V1.24 as a rollback option and compare the 
 - F8 samples candidate reticle color from the central 41x41 pixels of the ROI for 1.5 seconds. Calibrate while the reticle is near the ROI center and before recoil moves it away; after calibration the tracker follows off-center movement. If the reticle is already outside that patch during sampling, do not enable crosshair-relative output until a valid sample is acquired.
 - Raw Input is now registered only when the selected mouse low-level hook fails. A working keyboard hook no longer depends on mouse Raw Input registration.
 - Crosshair tracking is experimental and HSV matching can confuse similarly colored scene/UI elements. Verify the cyan observed-reticle overlay before enabling it for control.
+## V1.26 MAKCU direct serial output
+
+V1.26 adds a selectable output backend while preserving the V1.25 UDP path.
+
+- UDP mode remains the default and is unchanged.
+- MAKCU mode opens the USB2 CH343 COM port directly from the host PC. USB1 remains connected to the gaming PC and USB3 to the physical mouse.
+- The serial backend probes 4,000,000 baud and then 115,200 baud in Auto mode. Explicit fixed-rate selection is available.
+- Device identity is checked with `km.version()` before any movement command is accepted. If identity cannot be verified, startup fails closed and no movement command is sent.
+- The backend disables command echo after identification, then sends relative movement using `km.move(x,y)\r\n`.
+- A dedicated serial worker and a single bounded/coalescing relative-delta slot keep serial writes off the inference thread. Pending movement older than 40 ms is discarded rather than replayed late.
+- The GUI exposes output mode, COM port and baud selection, plus a MAKCU connection test that does not issue mouse movement.
+- Only one application may own USB2/COM at a time. Close MAKCU Toolkit, serial terminals and other COM clients before connecting CSAssist.
+- Direct mode does not require the secondary PC or UDP receiver. The physical mouse remains connected to USB3; USB1 goes to the gaming PC; USB2 goes to the host running CSAssist.
+- Actual hardware/firmware validation remains required. Auto detection is based on the official text identity response; firmware variants with non-standard replies may require a fixed baud selection or protocol adjustment.
+
+Recommended first test: leave output mode at UDP until ready, then stop V1.25/V1.26 and the receiver, connect all three MAKCU ports as above, select MAKCU + Auto + the USB2 COM port, click Test Output Device, and only then start inference with the normal hotkey. Keep V1.25 available for rollback.
