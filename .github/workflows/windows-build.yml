@@ -91,7 +91,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run V1.24 PID/UDP regression tests
+      - name: Run V1.25 PID/UDP and crosshair regression tests
         shell: pwsh
         run: |
           ctest --test-dir build -C Release --output-on-failure
@@ -265,7 +265,7 @@ jobs:
           name: CSAssist-V1.24-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V1.24 source archive
+      - name: Upload V1.25 source archive
         uses: actions/upload-artifact@v4
         with:
           name: CSAssist-V1.24-Source
