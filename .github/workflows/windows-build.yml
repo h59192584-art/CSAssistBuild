@@ -149,6 +149,7 @@ jobs:
           Optional crosshair tracking is OFF by default. Enable it in the host GUI, then press F8 to sample the visible reticle color for 1.5 seconds. Confirm the cyan preview marker before relying on it.
           PID smoothing is time-adaptive, derivative is low-pass filtered, and integral windup is limited. Crosshair tracking fails closed when no fresh reticle track is available.
           Logs are written to logs\perf_*.txt. Review the input, target, crosshair, UDP or MAKCU serial queue counters after each test.
+          If perf logs show UIPIMismatch=1 (foreground game integrity higher than CSAssist), close the normal host GUI and launch Host\00_管理员启动.bat, then re-test. This is an optional UAC-elevated launcher.
           Run_Monitor_Event2_1Req.bat is the recommended event-driven monitor baseline. Other Run_Monitor_* files are capture/performance diagnostics.
           This build does not bundle your model or personal MAKCU driver settings. Preserve V1.24 separately for rollback.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
