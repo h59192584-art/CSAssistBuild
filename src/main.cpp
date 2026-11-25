@@ -228,6 +228,9 @@ class Engine {
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
     std::atomic<bool> assistHotkeyResetPending{false};
+    std::atomic<uint64_t> assistHotkeyDownAtMs{0};
+    std::atomic<bool> assistFirstOutputPending{false};
+    std::atomic<double> assistHotkeyToFirstOutputMs{-1.0};
     std::atomic<bool> assistTargetFound{false};
     std::atomic<int> assistTargetClass{-1};
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
@@ -773,6 +776,12 @@ class Engine {
                             assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
                             if(result==UdpSendResult::Sent) {
                                 assistUpdates.fetch_add(1,std::memory_order_relaxed);
+                                if(assistFirstOutputPending.exchange(false,std::memory_order_acq_rel)) {
+                                    const uint64_t downAt=assistHotkeyDownAtMs.load(std::memory_order_acquire);
+                                    const uint64_t now=GetTickCount64();
+                                    if(now>=downAt)assistHotkeyToFirstOutputMs.store(
+                                        static_cast<double>(now-downAt),std::memory_order_relaxed);
+                                }
                             } else if(result==UdpSendResult::NoMovement) {
                                 assistNoMoveSuppressed.fetch_add(1,std::memory_order_relaxed);
                             } else {
@@ -1071,6 +1080,13 @@ public:
             else assistHookUpEvents.fetch_add(1,std::memory_order_relaxed);
         }
         assistHotkeyResetPending.store(true,std::memory_order_release);
+        if(held) {
+            assistHotkeyDownAtMs.store(GetTickCount64(),std::memory_order_release);
+            assistHotkeyToFirstOutputMs.store(-1.0,std::memory_order_relaxed);
+            assistFirstOutputPending.store(true,std::memory_order_release);
+        } else {
+            assistFirstOutputPending.store(false,std::memory_order_release);
+        }
         if(controlSender)controlSender->setOutputArmed(held);
     }
     void title() {
@@ -1258,6 +1274,7 @@ public:
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
                 <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
+                <<" | HotkeyToFirstOutputMs="<<assistHotkeyToFirstOutputMs.load()
                 <<" | CrosshairEnabled="<<(crosshairEnabled.load()?1:0)
                 <<" | CrosshairFound="<<(crosshairFound.load()?1:0)
                 <<" | CrosshairXY="<<crosshairX.load()<<","<<crosshairY.load()
@@ -1288,6 +1305,7 @@ public:
                         <<" | MakcuQueued="<<controlSender->outputAccepted()
                         <<" | MakcuWritten="<<controlSender->outputWritten()
                         <<" | MakcuExpired="<<controlSender->outputExpired()
+                        <<" | MakcuCancelled="<<controlSender->outputCancelled()
                         <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors();
             } else {
                 perfLine<<" | OutputMode=UDP";
