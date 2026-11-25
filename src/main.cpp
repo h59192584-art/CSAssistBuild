@@ -1587,9 +1587,12 @@ bool globalKeyboardComboActive=false;
 
 bool isMouseHotkey() { return gAssistHotkey.kind!=AssistHotkeyKind::Keyboard; }
 int mouseHotkeyVirtualKey() {
+    // GetAsyncKeyState reports physical mouse buttons. Respect Windows'
+    // logical left/right swap so "Mouse Right" means the user's right button.
+    const bool swapped=GetSystemMetrics(SM_SWAPBUTTON)!=0;
     switch(gAssistHotkey.kind) {
-    case AssistHotkeyKind::MouseLeft: return VK_LBUTTON;
-    case AssistHotkeyKind::MouseRight: return VK_RBUTTON;
+    case AssistHotkeyKind::MouseLeft: return swapped?VK_RBUTTON:VK_LBUTTON;
+    case AssistHotkeyKind::MouseRight: return swapped?VK_LBUTTON:VK_RBUTTON;
     case AssistHotkeyKind::MouseMiddle: return VK_MBUTTON;
     case AssistHotkeyKind::MouseX1: return VK_XBUTTON1;
     case AssistHotkeyKind::MouseX2: return VK_XBUTTON2;
