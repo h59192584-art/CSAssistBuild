@@ -41,7 +41,7 @@ target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 set_source_files_properties(src/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 
 target_include_directories(WGCMonitorROI PRIVATE "${ORT_INCLUDE_DIR}" "${DML_INCLUDE_DIR}")
-target_link_libraries(WGCMonitorROI PRIVATE d3d11 d3d12 dxgi windowsapp user32 gdi32 ole32 ws2_32 "${ORT_LIBRARY}" "${DML_LIBRARY}" openvino::runtime)
+target_link_libraries(WGCMonitorROI PRIVATE d3d11 d3d12 dxgi windowsapp user32 gdi32 ole32 advapi32 ws2_32 "${ORT_LIBRARY}" "${DML_LIBRARY}" openvino::runtime)
 
 add_custom_command(TARGET WGCMonitorROI POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
