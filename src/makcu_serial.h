@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 
 class MakcuSerialSender {
