@@ -1955,7 +1955,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.26] Event-driven global hotkeys + adaptive PID + optional crosshair tracking + MAKCU direct serial"
+        std::cout<<"[V1.27] Lock-free global hotkeys + redundant Raw Input + adaptive PID + optional crosshair tracking + MAKCU direct serial"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
