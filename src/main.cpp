@@ -1799,6 +1799,7 @@ void mouseHotkeyPollerMain() {
             HANDLE waits[2]={mouseHotkeyPollerStopEvent,timer};
             const DWORD result=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
             if(result==WAIT_OBJECT_0)break;
+            if(result!=WAIT_OBJECT_0+1)Sleep(1);
         } else {
             Sleep(1);
         }
