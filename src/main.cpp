@@ -1091,6 +1091,9 @@ class Engine {
     }
 
 public:
+    void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
+        startRuntimeConfigWatcher(path);
+    }
     Engine(int s,int ox,int oy,bool showPreview,int previewHz,int frameBuffers,bool useEventDispatch)
         :previewEnabled(showPreview),
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
@@ -2347,7 +2350,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        e.startRuntimeConfigWatcher(runtimeConfigPath);
+        e.activateRuntimeConfigWatcher(runtimeConfigPath);
         std::cout<<"[V1.28.0] Live runtime config + seven-class aim points + timestamp prediction + adaptive PID + crosshair calibration + dynamic model input size"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")

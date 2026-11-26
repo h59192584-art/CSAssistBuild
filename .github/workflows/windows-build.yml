@@ -215,7 +215,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
-      - name: Stage V1.27.2 host/receiver UI and source archive
+      - name: Stage V1.28.0 host/receiver UI and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -237,10 +237,12 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.27.2-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.28.0-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
+          Copy-Item "test_shims" $sourceRoot -Recurse -Force
+          Copy-Item "docs" $sourceRoot -Recurse -Force
           Copy-Item "Host" $sourceRoot -Recurse -Force
           Copy-Item "Receiver" $sourceRoot -Recurse -Force
           Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
@@ -252,12 +254,12 @@ jobs:
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.27.2-Complete-Build
+          name: CSAssist-V1.28.0-Complete-Build
           path: package/*
           if-no-files-found: error
       - name: Upload V1.27.2 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.27.2-Source
+          name: CSAssist-V1.28.0-Source
           path: CSAssist-V1.27.2-Source.zip
           if-no-files-found: error
