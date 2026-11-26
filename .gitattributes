@@ -1,0 +1,2 @@
+# Keep the portable regression runner executable in Git Bash and Linux shells.
+*.sh text eol=lf

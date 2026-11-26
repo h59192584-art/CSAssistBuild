@@ -241,7 +241,7 @@ jobs:
           Copy-Item "docs" $sourceRoot -Recurse -Force
           Copy-Item "Host" $sourceRoot -Recurse -Force
           Copy-Item "Receiver" $sourceRoot -Recurse -Force
-          Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
+          Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
           $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.29.0-Source.zip"
