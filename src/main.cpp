@@ -189,6 +189,29 @@ const wchar_t* detectionClassName(int classId) {
     return classId>=0&&classId<7?names[classId]:L"UNKNOWN";
 }
 
+// WGC SystemRelativeTime is a QPC timestamp in 100 ns units. Map it onto
+// steady_clock using a paired QPC/steady sample so frame age includes the
+// compositor-to-FrameArrived delivery interval, not just callback execution.
+std::chrono::steady_clock::time_point qpc100nsToSteady(int64_t ticks) {
+    using clock=std::chrono::steady_clock;
+    const auto steadyNow=clock::now();
+    if(ticks<=0)return steadyNow;
+    static const long double frequency=[] {
+        LARGE_INTEGER f{};
+        return QueryPerformanceFrequency(&f)&&f.QuadPart>0
+            ?static_cast<long double>(f.QuadPart):0.0L;
+    }();
+    LARGE_INTEGER qpcNow{};
+    if(frequency<=0.0L||!QueryPerformanceCounter(&qpcNow))return steadyNow;
+    const long double frameQpc=static_cast<long double>(ticks)*frequency/10000000.0L;
+    const long double deltaSeconds=(static_cast<long double>(qpcNow.QuadPart)-frameQpc)/frequency;
+    if(!std::isfinite(static_cast<double>(deltaSeconds))||
+       deltaSeconds< -0.005L||deltaSeconds>1.0L)return steadyNow;
+    const auto age=std::chrono::duration_cast<clock::duration>(
+        std::chrono::duration<long double>(std::max(0.0L,deltaSeconds)));
+    return steadyNow-age;
+}
+
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
@@ -230,6 +253,7 @@ class Engine {
     std::deque<TimingSample> timingSamples;
     std::deque<std::chrono::steady_clock::time_point> callbackSamples;
     std::deque<std::chrono::steady_clock::time_point> newFrameSamples;
+    std::deque<std::pair<std::chrono::steady_clock::time_point,double>> wgcCallbackLagSamples;
     struct ConsumerSample {
         std::chrono::steady_clock::time_point when;
         bool fresh;
@@ -1306,12 +1330,19 @@ class Engine {
             auto f=sender.TryGetNextFrame();
             if(!f)return;
             const int64_t compositorTicks=f.SystemRelativeTime().count();
+            const auto capturedAt=qpc100nsToSteady(compositorTicks);
+            const double callbackLagMs=std::max(0.0,
+                std::chrono::duration<double,std::milli>(callbackNow-capturedAt).count());
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                newFrameSamples.push_back(callbackNow);
+                newFrameSamples.push_back(capturedAt);
                 while(!newFrameSamples.empty() &&
                     callbackNow-newFrameSamples.front()>std::chrono::seconds(2))
                     newFrameSamples.pop_front();
+                wgcCallbackLagSamples.push_back({callbackNow,callbackLagMs});
+                while(!wgcCallbackLagSamples.empty() &&
+                    callbackNow-wgcCallbackLagSamples.front().first>std::chrono::seconds(2))
+                    wgcCallbackLagSamples.pop_front();
                 timingSamples.push_back({callbackNow,compositorTicks});
                 while(!timingSamples.empty() &&
                     callbackNow-timingSamples.front().callback>std::chrono::seconds(2))
@@ -1364,7 +1395,7 @@ class Engine {
                         slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
                     ctx->End(slots[chosen].query.get());
                     slots[chosen].pending=true;
-                    slots[chosen].capturedAt=callbackNow;
+                    slots[chosen].capturedAt=capturedAt;
                     nextSlot=(chosen+1)%SlotCount;
                     // DONOTFLUSH polling below must have submitted GPU commands.
                     // Flush is asynchronous; it does not wait for the GPU to finish.
@@ -1649,6 +1680,7 @@ public:
         int w,h,r;
         double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
         double wgcGapP50=0,wgcGapP95=0,wgcGapMax=0;
+        double wgcCallbackLagP50=0,wgcCallbackLagP95=0,wgcCallbackLagMax=0;
         double inputMean,inputMax,outputAbsMax;
         size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
@@ -1729,6 +1761,15 @@ public:
                 wgcGapP50=wgcFrameGaps[static_cast<size_t>(0.50*(wgcFrameGaps.size()-1))];
                 wgcGapP95=wgcFrameGaps[static_cast<size_t>(0.95*(wgcFrameGaps.size()-1))];
                 wgcGapMax=wgcFrameGaps.back();
+            }
+            std::vector<double> callbackLagTimes;
+            for(const auto& sample:wgcCallbackLagSamples)
+                if(sample.first>=cutoff)callbackLagTimes.push_back(sample.second);
+            if(!callbackLagTimes.empty()) {
+                std::sort(callbackLagTimes.begin(),callbackLagTimes.end());
+                wgcCallbackLagP50=callbackLagTimes[static_cast<size_t>(0.50*(callbackLagTimes.size()-1))];
+                wgcCallbackLagP95=callbackLagTimes[static_cast<size_t>(0.95*(callbackLagTimes.size()-1))];
+                wgcCallbackLagMax=callbackLagTimes.back();
             }
             for(size_t i=1;i<callbackSamples.size();++i) {
                 if(callbackSamples[i]>=cutoff) {
@@ -1906,6 +1947,8 @@ public:
                 // they are not equivalent to the GPU inference duration.
                 <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
                 <<" | WGCFrameGap(P50/P95/Max)="<<wgcGapP50<<"/"<<wgcGapP95<<"/"<<wgcGapMax<<"ms"
+                <<" | WGCCallbackLag(P50/P95/Max)="<<wgcCallbackLagP50<<"/"<<wgcCallbackLagP95<<"/"<<wgcCallbackLagMax<<"ms"
+                <<" | CaptureTimestampSource=SystemRelativeTime_QPC"
                 <<" | WGCEventGapMax="<<cbmax<<"ms"
                 <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
