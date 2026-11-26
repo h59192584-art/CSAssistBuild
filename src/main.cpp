@@ -2648,7 +2648,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.33.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.34.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

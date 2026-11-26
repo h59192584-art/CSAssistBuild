@@ -1,3 +1,7 @@
+# CSAssist V1.34.0 — Offline calibration laboratory
+
+See [V1.34 guide](V1.34.0-Guide.md). Offline bounded parameter search, independent simulated validation, optional external bench CSV identification, reports and draft profiles. No capture or device output during calibration.
+
 # CSAssist V1.33.0 — D3D11 shared input, callback pipeline and calibrated INT8
 
 See [V1.33 guide](V1.33.0-Guide.md). Includes a D3D11 Remote Tensor input path, bounded OpenVINO callback dispatcher/completion workers, and offline NNCF PTQ tool; GPU interoperability requires an actual Intel GPU.
