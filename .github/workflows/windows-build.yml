@@ -50,6 +50,19 @@ jobs:
           Write-Host "DirectML include: $($inc.DirectoryName)"
           Write-Host "DirectML library: $($lib.FullName)"
           Write-Host "DirectML runtime: $($dll.FullName)"
+      - name: Download Khronos OpenCL headers required by D3D11 interop
+        shell: pwsh
+        run: |
+          $headers = Join-Path $env:RUNNER_TEMP "OpenCL-Headers"
+          $clhpp = Join-Path $env:RUNNER_TEMP "OpenCL-CLHPP"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git $headers
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-Headers checkout failed" }
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-CLHPP.git $clhpp
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-CLHPP checkout failed" }
+          "OPENCL_HEADERS_DIR=$headers" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENCL_CPP_INCLUDE_DIR=$(Join-Path $clhpp 'include')" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if (-not (Test-Path (Join-Path $headers "CL\cl.h"))) { throw "Khronos cl.h missing" }
+          if (-not (Test-Path (Join-Path $clhpp "include\CL\cl2.hpp"))) { throw "Khronos cl2.hpp missing" }
       - name: Download official OpenVINO 2026.4.1 native Windows C++ runtime
         shell: pwsh
         run: |
@@ -79,7 +92,7 @@ jobs:
           Get-ChildItem $runtime.DirectoryName -File | Select-Object Name,Length
 
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Run native V1.38 regression tests
