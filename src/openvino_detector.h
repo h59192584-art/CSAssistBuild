@@ -43,12 +43,12 @@ class OpenVinoDetector {
     int inputSize_=416;
     int outputRows_=300;
     std::string precisionName_="AUTO";
-    std::string queuePriorityName_="LOW";
-    std::string queueThrottleName_="HIGH";
+    std::string queuePriorityName_="MEDIUM";
+    std::string queueThrottleName_="MEDIUM";
     float confidenceThreshold_=0.01f;
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="low",const std::string& queueThrottle="high",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false) {
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {

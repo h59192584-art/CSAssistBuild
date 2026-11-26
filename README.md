@@ -1,6 +1,6 @@
-# CSAssist V1.38.0 — D3D11 remote-context correction and detection diagnostics
+# CSAssist V1.38.0 — D3D11 interop correction, V1.27.1 performance baseline and detection diagnostics
 
-See [V1.38 guide](V1.38.0-Guide.md). Corrects OpenVINO's D3D11 remote context to use the documented D3DContext API rather than passing an ID3D11Device through VA_SHARED, and adds per-stage model-output diagnostics.
+See [V1.38 guide](V1.38.0-Guide.md). Corrects the D3D11 remote-context API, restores neutral OpenVINO queue scheduling and synchronous inference as defaults (matching V1.27.1), fixes the legacy console's idle-FPS validation ceiling, and adds per-stage model-output diagnostics.
 
 # CSAssist V1.36.0 — Diagnostics and reliability
 

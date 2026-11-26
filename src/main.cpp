@@ -2545,7 +2545,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
-        std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
+        std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;

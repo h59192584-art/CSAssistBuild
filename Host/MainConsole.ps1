@@ -8,7 +8,7 @@ $exe=Join-Path $root 'WGCMonitorROI.exe'
 $cfgPath=Join-Path $root 'dual_config.json'
 $runtimePath=Join-Path $root 'runtime_params.ini'
 $defaults=[ordered]@{
- receiver_ip='192.168.77.2';port=46792;roi=416;model_size=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;idle_inference_fps=180;active_inference_fps=180;ov_queue_priority='low';ov_queue_throttle='high'
+ receiver_ip='192.168.77.2';port=46792;roi=416;model_size=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;idle_inference_fps=180;active_inference_fps=180;ov_queue_priority='medium';ov_queue_throttle='medium'
  model=(Join-Path $root 'cs1.6-26s-416-fp16.onnx')
  hotkey='mouse-right';hotkey_mode='hold';crosshair_enabled=$false;crosshair_mode='sampled-hsv';crosshair_search_radius=36;crosshair_min_pixels=3;crosshair_h_min=0;crosshair_h_max=179;crosshair_s_min=100;crosshair_s_max=255;crosshair_v_min=100;crosshair_v_max=255;crosshair_rgb_r=0;crosshair_rgb_g=255;crosshair_rgb_b=0;crosshair_rgb_tolerance=45;output_mode='udp';makcu_port='COM5';makcu_baud='auto'
  kp_x='0.12';ki_x='0';kd_x='0';kp_y='0.12';ki_y='0';kd_y='0';deadzone='1.5';max_move='0';smooth='0.45';confidence='0.35';derivative_filter_ms='8'
@@ -24,6 +24,7 @@ $defaults=[ordered]@{
 try{$cfg=Get-Content $cfgPath -Raw -Encoding UTF8|ConvertFrom-Json}catch{$cfg=[pscustomobject]$defaults}
 foreach($k in $defaults.Keys){if($null -eq $cfg.$k){$cfg|Add-Member -NotePropertyName $k -NotePropertyValue $defaults[$k] -Force}}
 if([string]$cfg.idle_inference_fps -eq '15' -and [string]$cfg.active_inference_fps -eq '60'){$cfg.idle_inference_fps=180;$cfg.active_inference_fps=180}
+if([string]$cfg.ov_queue_priority -eq 'low' -and [string]$cfg.ov_queue_throttle -eq 'high'){$cfg.ov_queue_priority='medium';$cfg.ov_queue_throttle='medium'}
 $script:child=$null;$script:started=[datetime]::MinValue
 function L($p,$t,$x,$y,$w=100){$a=New-Object Windows.Forms.Label;$a.Text=$t;$a.SetBounds($x,$y,$w,24);$p.Controls.Add($a);return $a}
 function T($p,$v,$x,$y,$w=70){$a=New-Object Windows.Forms.TextBox;$a.Text=[string]$v;$a.SetBounds($x,$y,$w,26);$p.Controls.Add($a);return $a}
@@ -119,7 +120,7 @@ function Save-Cfg {
  [void](Num $confidence.Text '全局置信度' 0 1);[void](Num $derivative.Text '微分滤波' 1 100)
  [void](Num $latency.Text '额外延迟' 0 80);[void](Num $maxPrediction.Text '最大预测' 0 80);[void](Num $maxLead.Text '最大提前' 0 64)
  [void](Num $velocityAlpha.Text '速度平滑' 0.01 1);[void](Num $maxSpeed.Text '最大目标速度' 50 10000)
- [void](Num $idleFps.Text '闲置推理FPS' 1 60);[void](Num $activeFps.Text '触发推理FPS' 1 180)
+ [void](Num $idleFps.Text '闲置推理FPS' 1 180);[void](Num $activeFps.Text '触发推理FPS' 1 180)
  [void](Num $crosshairRadius.Text '准星搜索半径' 4 200);[void](Num $crosshairMinPixels.Text '准星最少像素' 1 100)
  foreach($pair in @(@($crosshairHMin.Text,'Hmin',0,179),@($crosshairHMax.Text,'Hmax',0,179),@($crosshairSMin.Text,'Smin',0,255),@($crosshairSMax.Text,'Smax',0,255),@($crosshairVMin.Text,'Vmin',0,255),@($crosshairVMax.Text,'Vmax',0,255),@($crosshairR.Text,'RGB R',0,255),@($crosshairG.Text,'RGB G',0,255),@($crosshairB.Text,'RGB B',0,255),@($crosshairRgbTolerance.Text,'RGB容差',0,442))){[void](Num $pair[0] $pair[1] $pair[2] $pair[3])}
  if((Num $crosshairSMin.Text 'Smin' 0 255) -gt (Num $crosshairSMax.Text 'Smax' 0 255) -or (Num $crosshairVMin.Text 'Vmin' 0 255) -gt (Num $crosshairVMax.Text 'Vmax' 0 255)){throw '准星 HSV 的 S/V 最小值不能大于最大值。'}
