@@ -1,3 +1,7 @@
+# CSAssist V1.36.0 — Diagnostics and reliability
+
+See [V1.36 guide](V1.36.0-Guide.md). Standard Windows highestAvailable UAC manifest, permission diagnostics, read-only benchmark, config revision verification, non-overlapping result windows and persistent reports. Benchmark is not an input-control test.
+
 # CSAssist V1.35.0 — Read-only performance measurement
 
 See [V1.35 guide](V1.35.0-Guide.md). Timestamped measurement windows, diagnostics, software-only calibration inputs and quality checks. Physical device response is not inferred from software timings.

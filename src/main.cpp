@@ -296,7 +296,11 @@ class Engine {
     std::deque<std::chrono::steady_clock::time_point> readbackSamples;
     double readbackAgeMs=0;
     std::atomic<uint64_t> readbackSkipped{0};
-    bool readbackFailed=false;
+    std::atomic<bool> readbackFailed{false};
+    std::atomic<int> appliedConfigRevision{0};
+    int benchmarkFps=0;
+    std::vector<InferenceRunSample> reportSamples;
+    bool reportOverflow=false;
     static constexpr int ConsumerHz=180;
     int wgcBufferCount=3;
     bool eventDispatch=true;
@@ -459,6 +463,7 @@ class Engine {
                             if(next.roi!=roi())resize(next.roi);
                             if(next.crosshairEnabled!=crosshairEnabled.load(std::memory_order_acquire))
                                 setCrosshairEnabled(next.crosshairEnabled);
+                            appliedConfigRevision.store(next.revision,std::memory_order_release);
                             std::cout<<"[CONFIG] Live settings applied | revision="<<next.revision<<" | ROI="<<roi()
                                      <<" | prediction="<<(next.pid.predictionEnabled?"ON":"OFF")
                                      <<" | crosshair="<<(next.crosshairEnabled?"ON":"OFF")
@@ -716,7 +721,7 @@ class Engine {
         const int requested=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
             idleInferenceFps.load(std::memory_order_acquire),1,180);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
-        const int cap=resourceGovernor.effectiveCap(requested,GetTickCount64());
+        const int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
         currentInferenceCapFps.store(cap,std::memory_order_relaxed);
         if(!rateGate.allow(clock::now(),cap,active)){inferenceRateSkipped.fetch_add(1,std::memory_order_relaxed);return false;}
         return true;
@@ -909,6 +914,7 @@ class Engine {
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
                         {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge});
+                    if(reportSamples.size()<4096)reportSamples.push_back(inferenceRunSamples.back());else reportOverflow=true;
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
                         inferenceSamples.pop_front();
@@ -1306,6 +1312,7 @@ class Engine {
     }
 
 public:
+    void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1648,6 +1655,7 @@ public:
         static auto lastConsoleReport=std::chrono::steady_clock::time_point{};
         if(lastConsoleReport.time_since_epoch().count()==0 ||
             now-lastConsoleReport>=std::chrono::seconds(1)) {
+            const auto previousReport=lastConsoleReport;
             lastConsoleReport=now;
             static uint64_t previousOverwriteCount=0;
             const uint64_t overwriteTotal=inferenceFrameOverwrites.load();
@@ -1658,11 +1666,16 @@ public:
             const uint64_t supersededPerSecond=supersededTotal-previousSupersededCount;
             previousSupersededCount=supersededTotal;
             std::vector<InferenceRunSample> recentSamples;
+            static uint64_t previousWindowTick=0;
+            uint64_t windowTick=0;bool overflow=false;
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                for(const auto& sample:inferenceRunSamples)
-                    if(sample.when>=cutoff)recentSamples.push_back(sample);
+                windowTick=GetTickCount64();
+                recentSamples.swap(reportSamples);overflow=reportOverflow;reportOverflow=false;
             }
+            const uint64_t windowMs=previousWindowTick?windowTick-previousWindowTick:0;
+            previousWindowTick=windowTick;
+            const double windowFps=windowMs&&!overflow?1000.0*recentSamples.size()/windowMs:0.0;
             std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
             prepTimes.reserve(recentSamples.size());
             runTimes.reserve(recentSamples.size());
@@ -1721,7 +1734,12 @@ public:
             std::ostringstream perfLine;
             static uint64_t perfSequence=0;
             perfLine<<"[PERF] WGCFrame/s="<<frameCount
-                <<" | PerfTickMs="<<GetTickCount64()
+                <<" | PerfTickMs="<<windowTick
+                <<" | PerfWindowMs="<<windowMs
+                <<" | WindowInferenceFPS="<<std::fixed<<std::setprecision(3)<<windowFps
+                <<" | PerfOverflow="<<(overflow?1:0)
+                <<" | ConfigRevision="<<appliedConfigRevision.load(std::memory_order_acquire)
+                <<" | BenchmarkFPS="<<benchmarkFps
                 <<" | PerfSequence="<<++perfSequence
                 <<" | CaptureRoi="<<roi()
                 <<" | RunSamples="<<recentSamples.size()
@@ -2419,6 +2437,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
         bool ovAsync=false,ovRemote=false,ovInt8=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
+        int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         uint32_t makcuBaud=0;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
@@ -2490,6 +2509,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
+            else if(a==L"--benchmark-fps"&&i+1<argc){benchmarkFps=std::stoi(argv[++i]);if(benchmarkFps!=60&&benchmarkFps!=120&&benchmarkFps!=180)throw std::runtime_error("Benchmark FPS must be 60, 120 or 180");}
             else if(a==L"--assist-arm")assistArm=true;
             else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
             else if(a==L"--assist-hotkey-mode"&&i+1<argc)assistHotkeyMode=lowerWide(argv[++i]);
@@ -2557,6 +2577,7 @@ int wmain(int argc,wchar_t** argv) {
         } else if(std::filesystem::exists(runtimeConfigPath)) {
             std::cerr<<"[CONFIG] Startup config rejected; CLI/default settings kept: "<<runtimeConfigError<<std::endl;
         }
+        if(benchmarkFps&&(assistArm||makcuTest))throw std::runtime_error("Benchmark must run without device output");
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
@@ -2632,6 +2653,7 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        e.setBenchmarkFps(benchmarkFps);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -2660,7 +2682,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.35.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.36.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
