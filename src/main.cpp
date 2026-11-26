@@ -282,7 +282,7 @@ class Engine {
     std::chrono::steady_clock::time_point inferenceDispatchedAt{};
     std::atomic<uint64_t> inferenceFrameOverwrites{0};
     std::atomic<uint64_t> inferenceRateSkipped{0};
-    std::atomic<int> idleInferenceFps{15},activeInferenceFps{60},currentInferenceCapFps{15};
+    std::atomic<int> idleInferenceFps{180},activeInferenceFps{180},currentInferenceCapFps{180};
     std::mutex inferenceRateMtx;
     FrameRateGate rateGate;
     ResourceGovernor resourceGovernor;
@@ -354,12 +354,29 @@ class Engine {
     std::atomic<double> crosshairX{208.0},crosshairY{208.0},crosshairScore{0.0};
     std::atomic<int> crosshairPixels{0};
     std::atomic<double> crosshairUpdateMs{0.0};
+    std::atomic<uint64_t> crosshairProcessedFrames{0},crosshairQueueOverwrites{0},crosshairCenterFallbacks{0};
+    std::atomic<bool> crosshairOriginUsingReticle{false};
     std::atomic<bool> crosshairConfigured{false};
     std::atomic<int> crosshairSampleH{0},crosshairSampleS{0},crosshairSampleV{0};
     std::mutex crosshairMtx;
     std::unique_ptr<CrosshairTracker> crosshairTracker;
     std::filesystem::path crosshairConfigPath;
     std::chrono::steady_clock::time_point crosshairLastCapturedAt{};
+    struct CrosshairSnapshot {
+        std::chrono::steady_clock::time_point capturedAt{};
+        bool configured=false,found=false;
+        double x=0.0,y=0.0,score=0.0;
+        int pixels=0,hue=0,saturation=0,value=0;
+    };
+    std::thread crosshairThread;
+    std::mutex crosshairQueueMtx;
+    std::condition_variable crosshairCv;
+    bool crosshairPending=false;
+    std::shared_ptr<const std::vector<uint8_t>> crosshairQueuedPixels;
+    int crosshairQueuedWidth=0,crosshairQueuedHeight=0;
+    std::chrono::steady_clock::time_point crosshairQueuedAt{};
+    std::mutex crosshairSnapshotMtx;
+    std::deque<CrosshairSnapshot> crosshairSnapshots;
     std::mutex settingsMtx;
     PidSettings runtimePidSettings;
     std::thread runtimeConfigThread;
@@ -408,7 +425,17 @@ class Engine {
             if(controlSender)controlSender->reset();
             hasLastPidTarget=false;
         }
+        {
+            std::lock_guard<std::mutex> queueLock(crosshairQueueMtx);
+            crosshairPending=false;
+            crosshairQueuedPixels.reset();
+        }
+        {
+            std::lock_guard<std::mutex> snapshotLock(crosshairSnapshotMtx);
+            crosshairSnapshots.clear();
+        }
         crosshairFound.store(false,std::memory_order_relaxed);
+        crosshairOriginUsingReticle.store(false,std::memory_order_relaxed);
         crosshairScore.store(0.0,std::memory_order_relaxed);
         crosshairPixels.store(0,std::memory_order_relaxed);
         std::cout<<"[CROSSHAIR] Live setting: "<<(enabled?"ON":"OFF")
@@ -585,6 +612,98 @@ class Engine {
         return buffer;
     }
 
+    void enqueueCrosshairFrame(const std::shared_ptr<const std::vector<uint8_t>>& frame,
+        int width,int height,std::chrono::steady_clock::time_point capturedAt) {
+        if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty())return;
+        {
+            std::lock_guard<std::mutex> lock(crosshairQueueMtx);
+            if(crosshairPending&&crosshairQueuedAt>capturedAt)return;
+            if(crosshairPending)crosshairQueueOverwrites.fetch_add(1,std::memory_order_relaxed);
+            crosshairQueuedPixels=frame;
+            crosshairQueuedWidth=width;
+            crosshairQueuedHeight=height;
+            crosshairQueuedAt=capturedAt;
+            crosshairPending=true;
+        }
+        crosshairCv.notify_one();
+    }
+
+    // Crosshair work is deliberately isolated from YOLO inference. The queue
+    // has capacity one and always keeps the newest available capture frame.
+    void crosshairLoop() {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_NORMAL);
+        while(!stopping.load(std::memory_order_acquire)) {
+            std::shared_ptr<const std::vector<uint8_t>> frame;
+            int width=0,height=0;
+            std::chrono::steady_clock::time_point capturedAt{};
+            {
+                std::unique_lock<std::mutex> lock(crosshairQueueMtx);
+                crosshairCv.wait(lock,[this]{return stopping.load(std::memory_order_acquire)||crosshairPending;});
+                if(stopping.load(std::memory_order_acquire))break;
+                frame=std::move(crosshairQueuedPixels);
+                width=crosshairQueuedWidth;height=crosshairQueuedHeight;
+                capturedAt=crosshairQueuedAt;
+                crosshairPending=false;
+            }
+            if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty()||width<=0||height<=0)continue;
+            CrosshairSnapshot snapshot;
+            snapshot.capturedAt=capturedAt;
+            {
+                std::lock_guard<std::mutex> lock(crosshairMtx);
+                if(!crosshairTracker||capturedAt<=crosshairLastCapturedAt)continue;
+                const auto started=std::chrono::steady_clock::now();
+                double x=width*0.5,y=height*0.5;
+                crosshairTracker->updateBgra(frame->data(),width,height,x,y);
+                snapshot.configured=crosshairTracker->configured();
+                snapshot.found=crosshairTracker->tracking()&&crosshairTracker->lostFrames()<=2;
+                snapshot.x=x;snapshot.y=y;
+                snapshot.score=crosshairTracker->confidence();
+                snapshot.pixels=crosshairTracker->pixelCount();
+                snapshot.hue=crosshairTracker->sampleHue();
+                snapshot.saturation=crosshairTracker->sampleSaturation();
+                snapshot.value=crosshairTracker->sampleValue();
+                crosshairLastCapturedAt=capturedAt;
+                crosshairUpdateMs.store(std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-started).count(),std::memory_order_relaxed);
+            }
+            crosshairConfigured.store(snapshot.configured,std::memory_order_relaxed);
+            crosshairFound.store(snapshot.found,std::memory_order_relaxed);
+            crosshairX.store(snapshot.x,std::memory_order_relaxed);
+            crosshairY.store(snapshot.y,std::memory_order_relaxed);
+            crosshairScore.store(snapshot.score,std::memory_order_relaxed);
+            crosshairPixels.store(snapshot.pixels,std::memory_order_relaxed);
+            crosshairSampleH.store(snapshot.hue,std::memory_order_relaxed);
+            crosshairSampleS.store(snapshot.saturation,std::memory_order_relaxed);
+            crosshairSampleV.store(snapshot.value,std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(crosshairSnapshotMtx);
+                crosshairSnapshots.push_back(snapshot);
+                while(crosshairSnapshots.size()>12)crosshairSnapshots.pop_front();
+            }
+            crosshairProcessedFrames.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
+
+    // Use only a reticle observation from this frame or an earlier nearby frame.
+    // If no reticle is visible/configured/fresh, ROI center remains a valid origin.
+    bool crosshairOriginForFrame(std::chrono::steady_clock::time_point capturedAt,
+        int frameW,int frameH,double& originX,double& originY) {
+        originX=208.0;originY=208.0;
+        if(!crosshairEnabled.load(std::memory_order_acquire)||frameW<=0||frameH<=0)return false;
+        CrosshairSnapshot snapshot;
+        bool haveSnapshot=false;
+        {
+            std::lock_guard<std::mutex> lock(crosshairSnapshotMtx);
+            for(auto it=crosshairSnapshots.rbegin();it!=crosshairSnapshots.rend();++it) {
+                if(it->capturedAt<=capturedAt) {snapshot=*it;haveSnapshot=true;break;}
+            }
+        }
+        if(!haveSnapshot||!snapshot.found||capturedAt-snapshot.capturedAt>std::chrono::milliseconds(50))return false;
+        originX=snapshot.x*416.0/static_cast<double>(frameW);
+        originY=snapshot.y*416.0/static_cast<double>(frameH);
+        return true;
+    }
+
     // Set the shared predicate under each waiter mutex before notifying.
     // This also wakes workers when no new desktop frames are arriving.
     void requestWorkerStop() {
@@ -593,6 +712,7 @@ class Engine {
         gpuWorkCv.notify_all();
         {std::lock_guard<std::mutex> lock(inferenceMtx);}
         inferenceCv.notify_all();
+        crosshairCv.notify_all();
     }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
@@ -686,6 +806,8 @@ class Engine {
                         }
                     }
                     if(published) {
+                        enqueueCrosshairFrame(frameData,static_cast<int>(completedWidth),
+                            static_cast<int>(completedHeight),capturedAt);
                         if(eventDispatch)
                             enqueueInferenceFrame(frameData,static_cast<int>(completedWidth),
                                 static_cast<int>(completedHeight),capturedAt,completedAt);
@@ -805,43 +927,14 @@ class Engine {
                     done-capturedAt).count();
                 const PidSettings cfg=runtimeSettingsSnapshot();
 
-                // Update the independent crosshair tracker only for monotonically newer frames.
-                // WGC readback is BGRA; the V1.29 tracker reads it directly.
-                bool crosshairReady=!crosshairEnabled.load(std::memory_order_acquire);
-                bool crosshairFrameAligned=framePixels!=nullptr||!crosshairEnabled.load(std::memory_order_acquire);
-                // Detector coordinates are always 416x416; WGC ROI may be 256/320/416.
+                // Read a recent reticle observation produced by the independent worker.
+                // Missing/stale reticle observations intentionally fall back to ROI center.
                 double aimOriginX=208.0,aimOriginY=208.0;
-                if(crosshairEnabled.load(std::memory_order_acquire) && crosshairTracker && framePixels) {
-                    std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
-                    if(capturedAt>crosshairLastCapturedAt) {
-                        const auto crosshairStart=clock::now();
-                        // Read WGC BGRA directly; the tracker scans only its local search patch.
-                        double cx=frameW*0.5,cy=frameH*0.5;
-                        crosshairTracker->updateBgra(framePixels->data(),frameW,frameH,cx,cy);
-                        crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
-                        crosshairSampleH.store(crosshairTracker->sampleHue(),std::memory_order_relaxed);
-                        crosshairSampleS.store(crosshairTracker->sampleSaturation(),std::memory_order_relaxed);
-                        crosshairSampleV.store(crosshairTracker->sampleValue(),std::memory_order_relaxed);
-                        crosshairLastCapturedAt=capturedAt;
-                        const bool found=crosshairTracker->tracking() &&
-                            crosshairTracker->lostFrames()<=2;
-                        crosshairFound.store(found,std::memory_order_relaxed);
-                        crosshairX.store(cx,std::memory_order_relaxed);
-                        crosshairY.store(cy,std::memory_order_relaxed);
-                        crosshairScore.store(crosshairTracker->confidence(),std::memory_order_relaxed);
-                        crosshairPixels.store(crosshairTracker->pixelCount(),std::memory_order_relaxed);
-                        crosshairUpdateMs.store(std::chrono::duration<double,std::milli>(
-                            clock::now()-crosshairStart).count(),std::memory_order_relaxed);
-                        crosshairFrameAligned=true;
-                    } else if(capturedAt<crosshairLastCapturedAt) {
-                        crosshairFrameAligned=false;
-                    }
-                    crosshairReady=crosshairFrameAligned&&crosshairFound.load(std::memory_order_relaxed);
-                    if(crosshairReady) {
-                        aimOriginX=crosshairX.load(std::memory_order_relaxed)*416.0/frameW;
-                        aimOriginY=crosshairY.load(std::memory_order_relaxed)*416.0/frameH;
-                    }
-                }
+                const bool reticleFound=crosshairOriginForFrame(capturedAt,frameW,frameH,aimOriginX,aimOriginY);
+                crosshairOriginUsingReticle.store(crosshairEnabled.load(std::memory_order_acquire)&&reticleFound,
+                    std::memory_order_relaxed);
+                if(crosshairEnabled.load(std::memory_order_acquire)&&!reticleFound)
+                    crosshairCenterFallbacks.fetch_add(1,std::memory_order_relaxed);
 
                 // Priority-first target selection with same-class spatial lock.
                 std::optional<std::pair<double,double>> aim;
@@ -901,8 +994,7 @@ class Engine {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // Preserve V1.15 latest-frame ordering and statistics.
-                    isLatest=capturedAt>=lastDetectionFrameTime &&
-                        (!crosshairEnabled.load(std::memory_order_acquire)||crosshairFrameAligned);
+                    isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
                         detections=std::move(results);
                         latestAimPoint=previewAim;
@@ -974,8 +1066,8 @@ class Engine {
                     lockedTargetAt=done;
                 }
 
-                // Fail-closed output: held hotkey + fresh target + valid crosshair
-                // (when enabled) + non-zero quantized movement are required.
+                // Fail-closed output: held hotkey + fresh target + non-zero quantized movement are required.
+                // Crosshair tracking is optional; missing observations use ROI center.
                 if(controlSender && isLatest && !stopping.load(std::memory_order_acquire)) {
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
@@ -993,10 +1085,6 @@ class Engine {
                         hasLastPidTarget=false;
                     } else if(!aim) {
                         assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
-                        controlSender->reset();
-                        hasLastPidTarget=false;
-                    } else if(crosshairEnabled.load(std::memory_order_acquire) && !crosshairReady) {
-                        assistCrosshairSuppressed.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
                     } else if(std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count()>100.0) {
@@ -1436,6 +1524,7 @@ public:
         subscribed=true;
         session.StartCapture();
         readbackThread=std::thread([this]{readbackLoop();});
+        crosshairThread=std::thread([this]{crosshairLoop();});
         if(callbackPipeline){
             completionThread=std::thread([this]{asyncCompletionLoop();});
             inferenceThreads.emplace_back([this]{asyncDispatchLoop();});
@@ -1454,6 +1543,7 @@ public:
         inferenceThreads.clear();
         if(completionThread.joinable())completionThread.join();
         if(readbackThread.joinable())readbackThread.join();
+        if(crosshairThread.joinable())crosshairThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
             if(session)session.Close();
@@ -1814,6 +1904,10 @@ public:
                 <<" | CrosshairScore="<<crosshairScore.load()
                 <<" | CrosshairPixels="<<crosshairPixels.load()
                 <<" | CrosshairUpdate="<<crosshairUpdateMs.load()<<"ms"
+                <<" | CrosshairProcessed="<<crosshairProcessedFrames.load()
+                <<" | CrosshairQueueOverwrites="<<crosshairQueueOverwrites.load()
+                <<" | CrosshairOrigin="<<(crosshairOriginUsingReticle.load()?"RETICLE":"ROI_CENTER")
+                <<" | CrosshairCenterFallbacks="<<crosshairCenterFallbacks.load()
                 <<" | CrosshairSuppressed="<<assistCrosshairSuppressed.load()
                 <<" | RMBHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | RawMouseMsgs="<<assistRawMouseMessages.load()
@@ -2682,7 +2776,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.36.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.37.0] Independent crosshair worker + ROI-center fallback + 180 FPS inference ceiling + simplified controls"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

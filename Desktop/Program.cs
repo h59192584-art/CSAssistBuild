@@ -20,7 +20,7 @@ using Microsoft.Win32;
 using IOPath=System.IO.Path;
 namespace CSAssist.Desktop {
  internal static class Program {
-  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V136",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
+  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V137",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
  }
  internal sealed class Telemetry {
   public DateTime At=DateTime.Now;public Dictionary<string,string> Fields=new Dictionary<string,string>();
@@ -41,9 +41,9 @@ namespace CSAssist.Desktop {
   public MainWindow(){root=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);MessageBox.Show("原配置无法加载，保留原文件。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 1.36.0 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 1.37.0 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
-   header.Children.Add(new TextBlock{Text="CSAssist  1.36",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
+   header.Children.Add(new TextBlock{Text="CSAssist  1.37",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
    status=new TextBlock{Text="就绪",TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0),MaxWidth=260};header.Children.Add(status);
    var footer=new TextBlock{Text="F5 启动 / F6 停止 / Ctrl+S 保存  ·  模型和后端为启动配置，标有 实时 的参数可热更新",Margin=new Thickness(16,8,16,8),TextWrapping=TextWrapping.Wrap};DockPanel.SetDock(footer,Dock.Bottom);shell.Children.Add(footer);shell.Children.Add(tabs);
@@ -57,18 +57,104 @@ namespace CSAssist.Desktop {
   StackPanel Page(string name,string title,string sub){var p=new StackPanel{Margin=new Thickness(22,15,22,20)};p.Children.Add(new TextBlock{Text=title,FontSize=24,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,6)});p.Children.Add(Txt(sub));tabs.Items.Add(new TabItem{Header=new TextBlock{Text=name,Margin=new Thickness(10,12,10,12)},Content=new ScrollViewer{Content=p,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled}});return p;}
   static string PermissionLabel(){using(var id=System.Security.Principal.WindowsIdentity.GetCurrent()){return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator)?"管理员令牌":"普通用户令牌";}}
   void BuildOverview(){var p=Page("运行总览","运行总览","常用操作与实时运行状态。性能数字来自核心程序，而不是预估值。");var grid=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};foreach(var pair in new[]{new[]{"WGCFrame/s","采集 FPS"},new[]{"Inference/s","推理 FPS"},new[]{"Inference","推理耗时"},new[]{"InferEndAge","完成时画面年龄"}}){var b=new Border{BorderBrush=Brushes.LightSteelBlue,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(6),Padding=new Thickness(16),Margin=new Thickness(0,0,10,10)};var st=new StackPanel();st.Children.Add(Txt(pair[1]));var v=Txt("—",30);metrics[pair[0]]=v;st.Children.Add(v);b.Child=st;grid.Children.Add(b);}p.Children.Add(grid);gpuStatus=Txt("GPU 监测：等待采样");p.Children.Add(gpuStatus);applyStatus=Txt("配置：未应用");p.Children.Add(applyStatus);modelStatus=Txt("模型：尚未检查");p.Children.Add(modelStatus);permissionStatus=Txt("当前权限："+PermissionLabel()+"；全局输入不保证跨安全桌面。");p.Children.Add(permissionStatus);var row=new WrapPanel();row.Children.Add(Btn("打开模型目录",()=>OpenFolder(IOPath.Combine(root,"Models"))));row.Children.Add(Btn("打开日志目录",()=>OpenFolder(IOPath.Combine(host,"logs"))));row.Children.Add(Btn("高级旧版界面（须停止）",()=>{if(Running())throw new Exception("请先停止推理");Process.Start(new ProcessStartInfo{FileName="powershell.exe",Arguments="-NoProfile -ExecutionPolicy Bypass -File "+Quote(IOPath.Combine(host,"MainConsole.ps1")),WorkingDirectory=host,UseShellExecute=true});Close();}));p.Children.Add(row);p.Children.Add(Txt("提示：设备输出默认关闭，模型与参数预检可在不连接设备时进行。"));}
-  void BuildSettings(){var m=Page("采集 / 模型","采集与模型","模型路径可选择；输入形状自动读取。ROI 和模型输入是两个不同的参数。");var r=Page("资源 / 显示","资源与显示","自动限频依据系统 GPU 负载；回调流水线可独立开关；GPU 输入共享在无 CPU 预览/准星时使用。");var x=Page("准星设置","准星设置","保留已有颜色检测参数。实时修改后，须等核心确认。");var c=Page("控制 / 类别","控制与类别","保留原有配置项，参数范围与核心校验一致。");var d=Page("设备 / 快捷键","设备与快捷键","设备输出启动时生效，默认关闭；仅用于自行控制的离线测试。 ");foreach(var group in Settings.Specs.GroupBy(s=>s.Group)){StackPanel p=group.Key=="采集与模型"?m:group.Key=="资源与显示"?r:group.Key=="准星设置"?x:group.Key=="设备与快捷键"?d:c;var exp=new Expander{Header=group.Key,IsExpanded=!group.Key.StartsWith("类别 / ")||group.Key.Contains("BODY")||group.Key.Contains("HEAD"),Margin=new Thickness(0,6,0,7)};var list=new StackPanel{Margin=new Thickness(4,5,0,0)};foreach(var spec in group)list.Children.Add(Field(spec));exp.Content=list;p.Children.Add(exp);}var row=new WrapPanel();row.Children.Add(Btn("选择 ONNX / IR",()=>{var o=new OpenFileDialog{Filter="ONNX / IR 模型 (*.onnx;*.xml)|*.onnx;*.xml|ONNX (*.onnx)|*.onnx|OpenVINO IR (*.xml)|*.xml",CheckFileExists=true};if(o.ShowDialog()==true){((TextBox)edits["model"]).Text=o.FileName;_ = InspectModel();}}));row.Children.Add(Btn("检查模型",(Func<Task>)InspectModel));row.Children.Add(Btn("打开 INT8 校准工具",()=>{var path=IOPath.Combine(root,"Tools","Quantize-INT8.bat");if(!File.Exists(path))throw new FileNotFoundException("量化工具缺失");Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true,WorkingDirectory=IOPath.GetDirectoryName(path)});}));m.Children.Add(row);var details=Txt("256 / 320 / 416，固定 FP32 输入与输出。只检查结构，不代表模型精度或驱动兼容性已验证。");m.Children.Add(details);}
-  FrameworkElement Field(Spec s){var g=new Grid{Margin=new Thickness(0,3,0,3)};g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(185)});g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});var l=Txt(s.Label+(s.Live?" · 实时":""));l.VerticalAlignment=VerticalAlignment.Center;g.Children.Add(l);Control e;if(s.Bool)e=new CheckBox{VerticalAlignment=VerticalAlignment.Center,MinHeight=32,Content="启用 / 关闭",Foreground=Brushes.Black,Background=Brushes.White};else if(s.Options!=null){var cb=new ComboBox{MinHeight=34,ItemsSource=s.Options};e=cb;}else e=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2)};e.ToolTip=string.IsNullOrEmpty(s.Tip)?(s.Live?"运行中可应用":"下次启动生效"):s.Tip;e.AutomationPropertiesName(s.Label);Grid.SetColumn(e,1);g.Children.Add(e);edits.Add(s.Key,e);return g;}
+  void BuildSettings(){
+   var m=Page("采集 / 模型","采集与模型","选择模型、采集源和 ROI。模型文件与输入尺寸必须匹配。");
+   var r=Page("资源 / 显示","性能与显示","日常只需设置预览。其他性能选项已收起，默认无需修改。");
+   var x=Page("准星设置","准星设置","可选功能。未检测到准星时自动使用 ROI 中心，不会阻止目标选择。");
+   var c=Page("控制 / 类别","控制与类别","每个数值旁的 − / + 按钮按最小实用单位调整；修改后点击保存 / 应用。");
+   var d=Page("设备 / 快捷键","设备与快捷键","设备输出默认关闭。只有在你自己的离线测试环境中才需要启用。");
+   foreach(var group in Settings.Specs.GroupBy(s=>s.Group)){
+    if(group.Key=="资源与显示"){
+     var common=new Expander{Header="常用显示设置",IsExpanded=true,Margin=new Thickness(0,6,0,7)};
+     var commonList=new StackPanel{Margin=new Thickness(4,5,0,0)};
+     foreach(var spec in group.Where(s=>s.Key=="preview"||s.Key=="preview_fps"))commonList.Children.Add(Field(spec));
+     common.Content=commonList;r.Children.Add(common);
+     r.Children.Add(Txt("推荐：保持推理帧率上限 180 FPS、GPU 自动限频关闭。这样不会被旧版 15 / 60 FPS 默认值限制。"));
+     var advanced=new Expander{Header="高级性能设置（一般不需要修改）",IsExpanded=false,Margin=new Thickness(0,6,0,7)};
+     var advancedList=new StackPanel{Margin=new Thickness(4,5,0,0)};
+     foreach(var spec in group.Where(s=>s.Key!="preview"&&s.Key!="preview_fps"))advancedList.Children.Add(Field(spec));
+     advanced.Content=advancedList;r.Children.Add(advanced);
+     continue;
+    }
+    StackPanel page=group.Key=="采集与模型"?m:group.Key=="准星设置"?x:group.Key=="设备与快捷键"?d:c;
+    var exp=new Expander{Header=group.Key,IsExpanded=!group.Key.StartsWith("类别 / ")||group.Key.Contains("BODY")||group.Key.Contains("HEAD"),Margin=new Thickness(0,6,0,7)};
+    var list=new StackPanel{Margin=new Thickness(4,5,0,0)};
+    foreach(var spec in group)list.Children.Add(Field(spec));
+    exp.Content=list;page.Children.Add(exp);
+   }
+   var row=new WrapPanel();
+   row.Children.Add(Btn("选择 ONNX / IR",()=>{var o=new OpenFileDialog{Filter="ONNX / IR 模型 (*.onnx;*.xml)|*.onnx;*.xml|ONNX (*.onnx)|*.onnx|OpenVINO IR (*.xml)|*.xml",CheckFileExists=true};if(o.ShowDialog()==true){((TextBox)edits["model"]).Text=o.FileName;_ = InspectModel();}}));
+   row.Children.Add(Btn("检查模型",(Func<Task>)InspectModel));
+   row.Children.Add(Btn("打开 INT8 校准工具",()=>{var path=IOPath.Combine(root,"Tools","Quantize-INT8.bat");if(!File.Exists(path))throw new FileNotFoundException("量化工具缺失");Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true,WorkingDirectory=IOPath.GetDirectoryName(path)});}));
+   m.Children.Add(row);m.Children.Add(Txt("模型输入支持 256 / 320 / 416。只检查结构，不代表模型精度或驱动兼容性已验证。"));
+  }
+  FrameworkElement Field(Spec s){
+   bool adjustable=s.Min.HasValue&&(s.Group=="控制参数"||s.Group.StartsWith("类别 / "));
+   var g=new Grid{Margin=new Thickness(0,3,0,3)};
+   g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(185)});
+   g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+   if(adjustable){g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(38)});g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(38)});}
+   var l=Txt(s.Label+(s.Live?" · 实时":""));l.VerticalAlignment=VerticalAlignment.Center;g.Children.Add(l);
+   Control e;
+   if(s.Bool)e=new CheckBox{VerticalAlignment=VerticalAlignment.Center,MinHeight=32,Content="启用 / 关闭",Foreground=Brushes.Black,Background=Brushes.White};
+   else if(s.Options!=null)e=new ComboBox{MinHeight=34,ItemsSource=s.Options};
+   else e=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2)};
+   e.ToolTip=string.IsNullOrEmpty(s.Tip)?(s.Live?"运行中可应用":"下次启动生效"):s.Tip;e.AutomationPropertiesName(s.Label);Grid.SetColumn(e,1);g.Children.Add(e);
+   if(adjustable&&e is TextBox box){
+    double step=StepSize(s);
+    var minus=new Button{Content="−",MinWidth=34,MinHeight=32,Padding=new Thickness(0),Margin=new Thickness(2,0,2,0),FontSize=17,ToolTip="每次减少 "+step.ToString("0.###",C)};
+    minus.Click+=(sender,args)=>StepNumeric(box,s,-1);Grid.SetColumn(minus,2);g.Children.Add(minus);
+    var plus=new Button{Content="+",MinWidth=34,MinHeight=32,Padding=new Thickness(0),Margin=new Thickness(2,0,2,0),FontSize=17,ToolTip="每次增加 "+step.ToString("0.###",C)};
+    plus.Click+=(sender,args)=>StepNumeric(box,s,1);Grid.SetColumn(plus,3);g.Children.Add(plus);
+   }
+   edits.Add(s.Key,e);return g;
+  }
+  double StepSize(Spec s){
+   if(s.Int)return 1.0;
+   if(s.Key.StartsWith("ki_")||s.Key.StartsWith("kd_"))return 0.001;
+   switch(s.Key){
+    case "deadzone":return 0.1;
+    case "max_target_speed":return 10.0;
+    case "max_move":case "derivative_filter_ms":case "latency_comp_ms":case "max_prediction_ms":case "max_lead_px":return 1.0;
+    case "smooth":case "confidence":case "velocity_alpha":return 0.01;
+    default:return 0.01;
+   }
+  }
+  void StepNumeric(TextBox box,Spec s,int direction){
+   double value;
+   if(!double.TryParse(box.Text,NumberStyles.Float,C,out value)||double.IsNaN(value)||double.IsInfinity(value))value=double.Parse(s.Default,C);
+   value=Math.Max(s.Min.Value,Math.Min(s.Max.Value,value+direction*StepSize(s)));
+   box.Text=s.Int?Math.Round(value).ToString("0",C):value.ToString("0.###",C);
+   box.CaretIndex=box.Text.Length;
+  }
   void BuildProfiles(){var p=Page("配置管理","配置管理","保存、复制、导入、导出和恢复，更新时不需要重新填写每一项。");profileList=new ComboBox{MinHeight=36,Margin=new Thickness(0,8,0,8)};p.Children.Add(profileList);var row=new WrapPanel();row.Children.Add(Btn("载入所选方案",()=>{if(profileList.SelectedItem==null)throw new Exception("请先选择配置");LoadProfile((string)profileList.SelectedItem);}));row.Children.Add(Btn("另存新方案",()=>{var sd=new SaveFileDialog{InitialDirectory=profiles,Filter="配置 (*.json)|*.json",FileName="方案.json",AddExtension=true};if(sd.ShowDialog()==true){Settings.Save(sd.FileName,Validated());RefreshProfiles();profileStatus.Text="已保存："+sd.FileName;}}));row.Children.Add(Btn("导入 JSON",()=>{var o=new OpenFileDialog{Filter="配置 (*.json)|*.json"};if(o.ShowDialog()==true)LoadProfile(o.FileName);}));row.Children.Add(Btn("导出 JSON",()=>{var sd=new SaveFileDialog{Filter="配置 (*.json)|*.json",FileName="CSAssist-profile.json"};if(sd.ShowDialog()==true)Settings.Save(sd.FileName,Validated());}));p.Children.Add(row);var row2=new WrapPanel();row2.Children.Add(Btn("恢复默认（未应用）",()=>{LoadEdits(Settings.Defaults(host));profileStatus.Text="已恢复默认，点击保存 / 应用才生效。";}));row2.Children.Add(Btn("撤回上一次保存",()=>{LoadEdits(previousSaved);profileStatus.Text="已恢复上一次保存前的值，点击应用确认。";}));row2.Children.Add(Btn("打开配置目录",()=>OpenFolder(profiles)));row2.Children.Add(Btn("检查配置差异",()=>{var now=ReadEdits();var dif=Settings.Specs.Where(s=>now[s.Key]!=lastSaved[s.Key]).Select(s=>s.Label+"："+lastSaved[s.Key]+" → "+now[s.Key]);profileStatus.Text=string.Join("\n",dif.DefaultIfEmpty("没有未保存的修改"));}));p.Children.Add(row2);profileStatus=Txt("配置文件："+config);p.Children.Add(profileStatus);}
   void BuildCalibration(){
-   var p=Page("自动校准","软件性能测量与离线校准","关闭设备输出，启动只读推理后测量；离线校准仅模拟，不产生硬件动作。");
-   studyDuration=new ComboBox{ItemsSource=new[]{30,60,120},SelectedIndex=1,Width=120,HorizontalAlignment=HorizontalAlignment.Left,MinHeight=32};
-   p.Children.Add(Txt("采样时长（秒，另加 5 秒预热）"));p.Children.Add(studyDuration);
-   benchmarkLimit=new ComboBox{ItemsSource=new[]{60,120,180},SelectedIndex=0,Width=120,HorizontalAlignment=HorizontalAlignment.Left,MinHeight=32};p.Children.Add(Txt("独立只读 Benchmark 上限（不连接设备，不用于自动校准）"));p.Children.Add(benchmarkLimit);p.Children.Add(Btn("启动只读 Benchmark",(Func<Task>)(()=>StartCore((int)benchmarkLimit.SelectedItem))));p.Children.Add(Btn("打开历史测量报告",()=>OpenFolder(IOPath.Combine(root,"Measurements"))));
-   var buttons=new WrapPanel();buttons.Children.Add(Btn("开始软件性能测量",StartStudy));buttons.Children.Add(Btn("取消测量",()=>AbortStudy("用户取消")));buttons.Children.Add(Btn("导出测量报告",ExportStudy));p.Children.Add(buttons);
-   studyStatus=Txt("未测量");p.Children.Add(studyStatus);studyDetails=Txt("软件帧龄不等于物理响应延迟。增益和噪声需独立台架测量。");p.Children.Add(studyDetails);
-   p.Children.Add(Btn("打开离线校准实验室",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止推理");var d=Validated();var usable=measured!=null&&measured.Valid&&measured.Benchmark==0&&PerformanceStudy.Same(measured.Config,d)?measured:null;var w=new CalibrationWindow(d,profiles,usable){Owner=this};if(w.ShowDialog()==true&&w.Draft!=null){if(Running()||starting||stopping)throw new InvalidOperationException("核心未停止");LoadEdits(w.Draft);applyStatus.Text="已载入离线建议，尚未保存；设备输出关闭";status.Text=applyStatus.Text;}RefreshProfiles();}));
-   p.Children.Add(Txt("仅配置一致的有效测量会自动提供模拟 FPS；超出 30～180 时保留原值。软件延迟仅作为可选模拟代理，不代表实际响应。"));
+   var p=Page("测试 / 校准","一键性能测试与使用指南","普通使用不需要手动整定 PID。这里主要用于检查推理速度并自动保存报告。");
+   p.Children.Add(Txt("普通用户只需三步：\n1. 确认“设备 / 快捷键”中的设备输出保持关闭。\n2. 点击“启动只读推理”，等待运行总览显示推理 FPS。\n3. 点击“开始测量”，等待测量结束；报告会自动保存在 Measurements 文件夹。"));
+   studyDuration=new ComboBox{ItemsSource=new[]{30,60},SelectedIndex=0,Width=120,HorizontalAlignment=HorizontalAlignment.Left,MinHeight=32};
+   p.Children.Add(Txt("测量时长（秒，默认 30 秒，另加 5 秒预热）"));p.Children.Add(studyDuration);
+   var quick=new WrapPanel();
+   quick.Children.Add(Btn("① 启动只读推理",(Func<Task>)StartReadOnly));
+   quick.Children.Add(Btn("② 开始测量",StartStudy));
+   quick.Children.Add(Btn("取消测量",()=>AbortStudy("用户取消")));
+   quick.Children.Add(Btn("打开报告文件夹",()=>OpenFolder(IOPath.Combine(root,"Measurements"))));
+   p.Children.Add(quick);
+   studyStatus=Txt("未测量");p.Children.Add(studyStatus);
+   studyDetails=Txt("测量只反映软件帧率和帧龄，不等于真实鼠标或设备响应延迟。");p.Children.Add(studyDetails);
+   var advanced=new Expander{Header="高级功能（普通使用不需要）",IsExpanded=false,Margin=new Thickness(0,10,0,7)};
+   var more=new StackPanel{Margin=new Thickness(4,5,0,0)};
+   benchmarkLimit=new ComboBox{ItemsSource=new[]{60,120,180},SelectedIndex=2,Width=120,HorizontalAlignment=HorizontalAlignment.Left,MinHeight=32};
+   more.Children.Add(Txt("固定帧率 Benchmark：用于对比不同帧率上限，不是日常运行模式。"));more.Children.Add(benchmarkLimit);
+   more.Children.Add(Btn("启动只读 Benchmark",(Func<Task>)(()=>StartCore((int)benchmarkLimit.SelectedItem))));
+   more.Children.Add(Btn("导出测量报告",ExportStudy));
+   more.Children.Add(Txt("离线模拟校准需要独立台架 CSV。它不会读取游戏画面，也不能代替真实设备测试；没有台架数据时请不要使用。"));
+   more.Children.Add(Btn("打开离线模拟校准实验室（高级）",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止推理");var d=Validated();var usable=measured!=null&&measured.Valid&&measured.Benchmark==0&&PerformanceStudy.Same(measured.Config,d)?measured:null;var w=new CalibrationWindow(d,profiles,usable){Owner=this};if(w.ShowDialog()==true&&w.Draft!=null){if(Running()||starting||stopping)throw new InvalidOperationException("核心未停止");LoadEdits(w.Draft);applyStatus.Text="已载入离线建议，尚未保存；设备输出关闭";status.Text=applyStatus.Text;}RefreshProfiles();}));
+   advanced.Content=more;p.Children.Add(advanced);
+  }
+  Task StartReadOnly(){
+   if(Running()||starting||stopping)throw new InvalidOperationException("请先停止当前推理，再启动只读测试。");
+   if(Validated()["assist_enabled"]!="false")throw new InvalidOperationException("请先在“设备 / 快捷键”中关闭设备输出，再启动只读测试。");
+   return StartCore(0);
   }
   void StartStudy(){
    if(study!=null)throw new InvalidOperationException("已有测量正在进行");
@@ -83,7 +169,7 @@ namespace CSAssist.Desktop {
   void UpdateStudy(){if(study==null)return;ulong now=GetTickCount64();if(now<study.Begin){studyStatus.Text="预热："+Math.Ceiling((study.Begin-now)/1000.0)+" 秒";return;}if(now<study.End+1500){studyStatus.Text=now<study.End?"测量剩余："+Math.Ceiling((study.End-now)/1000.0)+" 秒":"正在汇总";return;}measured=study.Complete();study=null;studyStatus.Text=measured.Reason;studyDetails.Text=measured.Text.Split(new[]{"原始窗口 CSV"},StringSplitOptions.None)[0];try{string path=IOPath.Combine(root,"Measurements","measurement-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".txt");Settings.Atomic(path,measured.Text);studyStatus.Text+="；报告已自动保存";}catch(Exception ex){studyStatus.Text+="；报告保存失败："+ex.Message;}}
   void ExportStudy(){if(measured==null)throw new InvalidOperationException("没有已完成测量");var s=new SaveFileDialog{Filter="测量报告 (*.txt)|*.txt",FileName="measurement-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt"};if(s.ShowDialog()==true)File.WriteAllText(s.FileName,measured.Text,new UTF8Encoding(true));}
   void BuildPerformance(){var p=Page("性能 / 日志","性能监控","最新 60 个采样点；核心逐秒输出统计。GPU 性能计数器不可用时显示未知。");graph=new Canvas{Height=190,Background=new SolidColorBrush(Color.FromRgb(24,33,47)),ClipToBounds=true,Margin=new Thickness(0,5,0,10)};graph.SizeChanged+=(s,e)=>DrawGraph();p.Children.Add(graph);p.Children.Add(Txt("蓝：采集 FPS   绿：推理 FPS   纵轴自动缩放"));perfDetails=Txt("等待推理启动");p.Children.Add(perfDetails);var row=new WrapPanel();row.Children.Add(Btn("采样 30 秒",()=>{if(!Running())throw new Exception("请先启动推理");sample.Clear();sampleUntil=DateTime.Now.AddSeconds(30);sampleStatus.Text="采样中";}));row.Children.Add(Btn("导出 CSV",()=>Export()));row.Children.Add(Btn("复制诊断日志",()=>Clipboard.SetText(string.Join(Environment.NewLine,logLines))));p.Children.Add(row);sampleStatus=Txt("未采样");p.Children.Add(sampleStatus);logBox=new TextBox{IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.NoWrap,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Height=230,FontFamily=new FontFamily("Consolas"),FontSize=12};p.Children.Add(logBox);}
-  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：新的桌面控制台，保留旧版核心与高级界面。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n自动限频不可用时自动回退固定上限；回调流水线可关闭；GPU Remote Tensor 需要启动自检通过；INT8 需先使用真实图片校准。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V1.36.0-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
+  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认推理上限为 180 FPS，自动 GPU 限频默认关闭；资源高级选项已收起。准星识别独立运行，不占用 YOLO 推理线程。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V1.37.0-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
   void LoadEdits(Dictionary<string,string>d){foreach(var s in Settings.Specs){string v=d[s.Key];if(edits[s.Key] is CheckBox ck)ck.IsChecked=v=="true";else if(edits[s.Key] is ComboBox cb)cb.SelectedItem=v;else ((TextBox)edits[s.Key]).Text=v;}((CheckBox)edits["assist_enabled"]).IsChecked=false;}
   Dictionary<string,string> ReadEdits(){var d=new Dictionary<string,string>();foreach(var s in Settings.Specs){Control e=edits[s.Key];d[s.Key]=e is CheckBox ck?(ck.IsChecked==true?"true":"false"):e is ComboBox cb?(cb.SelectedItem as string??""):((TextBox)e).Text.Trim();}return d;}
   Dictionary<string,string> Validated(){var d=ReadEdits();string err=Settings.Validate(d);if(err!=null)throw new InvalidDataException(err);return d;}
@@ -103,7 +189,7 @@ namespace CSAssist.Desktop {
   void Stop(){AbortStudy("推理停止");if(!Running()){UpdateButtons();return;}if(stopping)return;stopping=true;stopAt=DateTime.Now;status.Text="正在正常停止…";if(stopEvent!=null)stopEvent.Set();UpdateButtons();}
   void Finish(){AbortStudy("核心退出");int code=child.ExitCode;Interlocked.Increment(ref sessionGeneration);ClearMessages();child.Dispose();child=null;if(stopEvent!=null){stopEvent.Dispose();stopEvent=null;}status.Text=stopping?"已停止（退出码 "+code+"）":"核心已退出（退出码 "+code+"）";stopping=false;pendingRevision=0;sessionBenchmark=0;sampleUntil=null;sampleStatus.Text="会话结束，保留 "+sample.Count+" 个采样点";foreach(var metric in metrics.Values)metric.Text="—";applyStatus.Text="核心已退出";UpdateButtons();if(closing)Dispatcher.BeginInvoke(new Action(Close));}
   void UpdateButtons(){bool run=Running();startButton.IsEnabled=!run&&!stopping&&!starting;stopButton.IsEnabled=run&&!stopping;}
-  void Tick(){try{string line;int n=0;bool changed=false;Tuple<int,string> entry;while(n++<300&&messages.TryDequeue(out entry)){Interlocked.Decrement(ref queuedMessages);if(entry.Item1!=sessionGeneration)continue;line=entry.Item2;changed=true;logLines.Enqueue(DateTime.Now.ToString("HH:mm:ss")+" "+line);while(logLines.Count>250)logLines.Dequeue();if(line.StartsWith("[PERF] ")){var t=Telemetry.Parse(line);history.Add(t);if(history.Count>600)history.RemoveAt(0);if(sampleUntil.HasValue)sample.Add(t);study?.Add(t);permissionStatus.Text="桌面："+PermissionLabel()+" | 核心："+t.Get("HostIntegrity")+" | 前台："+t.Get("ForegroundIntegrity")+" | 权限差异："+(t.Get("UIPIMismatch")=="1"?"检测到":"未确认或无");if(!stopping&&Running())status.Text=sessionBenchmark>0?"只读 Benchmark 运行中":"推理运行中";foreach(var kv in metrics)kv.Value.Text=t.Get(kv.Key);perfDetails.Text="后端："+t.Get("Provider")+"\n预处理："+t.Get("Preprocess")+" | 后处理："+t.Get("Postprocess")+"\n推理 P50/P95/P99/Max："+t.Get("InferenceP50/P95/P99/Max")+"\n帧龄："+t.Get("InferEndAge")+" | 读取："+t.Get("Readback/s")+" FPS | 准星："+t.Get("CrosshairFound")+" | 限频："+t.Get("InferenceCapFPS")+" | GPU反馈："+t.Get("GPUObserved")+"% | 自适应有效："+t.Get("GPUAdaptiveFresh")+"\n回调完成："+t.Get("CallbackCompleted")+" | 共享输入就绪："+t.Get("GpuInputReady")+" | GPU 完成："+t.Get("GpuInputCompleted")+" | GPU 池丢弃："+t.Get("GpuPoolDrops");DrawGraph();}else if(line.StartsWith("[CONFIG] Live settings applied")&&pendingRevision!=0&&line.Contains("revision="+pendingRevision.ToString(C)+" |")){bool restart=startedSettings!=null&&Settings.Specs.Any(s=>!s.Live&&lastSaved[s.Key]!=startedSettings[s.Key]);applyStatus.Text="核心确认已应用 #"+pendingRevision+(restart?"；启动项仍需重启":"");pendingRevision=0;}else if(line.StartsWith("[CONFIG] Live update rejected")){applyStatus.Text="核心拒绝更新："+line;pendingRevision=0;}else if(line.StartsWith("[ERROR]")){study?.Invalidate("核心错误");status.Text=line;}}
+  void Tick(){try{string line;int n=0;bool changed=false;Tuple<int,string> entry;while(n++<300&&messages.TryDequeue(out entry)){Interlocked.Decrement(ref queuedMessages);if(entry.Item1!=sessionGeneration)continue;line=entry.Item2;changed=true;logLines.Enqueue(DateTime.Now.ToString("HH:mm:ss")+" "+line);while(logLines.Count>250)logLines.Dequeue();if(line.StartsWith("[PERF] ")){var t=Telemetry.Parse(line);history.Add(t);if(history.Count>600)history.RemoveAt(0);if(sampleUntil.HasValue)sample.Add(t);study?.Add(t);permissionStatus.Text="桌面："+PermissionLabel()+" | 核心："+t.Get("HostIntegrity")+" | 前台："+t.Get("ForegroundIntegrity")+" | 权限差异："+(t.Get("UIPIMismatch")=="1"?"检测到":"未确认或无");if(!stopping&&Running())status.Text=sessionBenchmark>0?"只读 Benchmark 运行中":"推理运行中";foreach(var kv in metrics)kv.Value.Text=t.Get(kv.Key);perfDetails.Text="后端："+t.Get("Provider")+"\n预处理："+t.Get("Preprocess")+" | 后处理："+t.Get("Postprocess")+"\n推理 P50/P95/P99/Max："+t.Get("InferenceP50/P95/P99/Max")+"\n帧龄："+t.Get("InferEndAge")+" | 读取："+t.Get("Readback/s")+" FPS | 准星："+t.Get("CrosshairFound")+"（"+t.Get("CrosshairOrigin")+"） | 准星队列覆盖："+t.Get("CrosshairQueueOverwrites")+" | 限频："+t.Get("InferenceCapFPS")+" | GPU反馈："+t.Get("GPUObserved")+"% | 自适应有效："+t.Get("GPUAdaptiveFresh")+"\n回调完成："+t.Get("CallbackCompleted")+" | 共享输入就绪："+t.Get("GpuInputReady")+" | GPU 完成："+t.Get("GpuInputCompleted")+" | GPU 池丢弃："+t.Get("GpuPoolDrops");DrawGraph();}else if(line.StartsWith("[CONFIG] Live settings applied")&&pendingRevision!=0&&line.Contains("revision="+pendingRevision.ToString(C)+" |")){bool restart=startedSettings!=null&&Settings.Specs.Any(s=>!s.Live&&lastSaved[s.Key]!=startedSettings[s.Key]);applyStatus.Text="核心确认已应用 #"+pendingRevision+(restart?"；启动项仍需重启":"");pendingRevision=0;}else if(line.StartsWith("[CONFIG] Live update rejected")){applyStatus.Text="核心拒绝更新："+line;pendingRevision=0;}else if(line.StartsWith("[ERROR]")){study?.Invalidate("核心错误");status.Text=line;}}
     int dropped=Interlocked.Exchange(ref droppedMessages,0);if(dropped>0){study?.Invalidate("GUI 日志队列发生丢弃");logLines.Enqueue("[UI] 日志队列已丢弃 "+dropped+" 条消息");changed=true;}if(changed){logBox.Text=string.Join(Environment.NewLine,logLines);logBox.ScrollToEnd();}if(pendingRevision!=0&&DateTime.Now-pendingAt>TimeSpan.FromSeconds(15)){applyStatus.Text="未收到核心确认；检查日志（加载模型期间可能延迟）";pendingRevision=0;}if(child!=null&&child.HasExited&&messages.IsEmpty)Finish();else if(stopping&&Running()&&DateTime.Now-stopAt>TimeSpan.FromSeconds(6)){status.Text="正常退出超时，正在强制终止";child.Kill();}if(sampleUntil.HasValue){double left=(sampleUntil.Value-DateTime.Now).TotalSeconds;sampleStatus.Text=left>0?"采样中："+Math.Ceiling(left)+" 秒":"采样完成："+sample.Count+" 个实际统计点";if(left<=0)sampleUntil=null;}UpdateStudy();if(!gpuBusy&&DateTime.Now-gpuAt>TimeSpan.FromSeconds(2)){gpuBusy=true;gpuAt=DateTime.Now;_ = ReadGpu();}}catch(Exception e){status.Text="监控错误："+e.Message;}}
   [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ulong GetTickCount64();
   async Task ReadGpu(){int pid=Running()?child.Id:0;int observed=-1;ulong stamp=0;try{string str=await Task.Run(()=>{var byEngine=new Dictionary<string,double>();double mem=0;bool known=false;using(var q=new ManagementObjectSearcher("SELECT Name,UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine")){foreach(ManagementObject o in q.Get()){using(o){string n=Convert.ToString(o["Name"],C);int i=n.IndexOf("luid_",StringComparison.OrdinalIgnoreCase);if(i<0)continue;string k=n.Substring(i);double v=Convert.ToDouble(o["UtilizationPercentage"],C);double old;byEngine.TryGetValue(k,out old);byEngine[k]=old+v;known=true;}}}try{using(var q=new ManagementObjectSearcher("SELECT DedicatedUsage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory"))foreach(ManagementObject o in q.Get())using(o)mem+=Convert.ToDouble(o["DedicatedUsage"],C);}catch{}if(known){observed=(int)Math.Round(Math.Min(100,Math.Max(0,byEngine.Values.Max())));stamp=GetTickCount64();}return known?"GPU 最繁忙引擎（系统全部适配器） "+observed.ToString(C)+"% | 专用显存合计 "+(mem/1073741824).ToString("F2",C)+" GB":"GPU 监测不可用";});gpuStatus.Text=str;if(pid!=0&&observed>=0&&Running()&&child.Id==pid)Settings.Atomic(IOPath.Combine(host,"gpu_load.dat"),pid.ToString(C)+" "+stamp.ToString(C)+" "+observed.ToString(C));}catch{gpuStatus.Text="GPU 监测或反馈不可用（回退固定限频）";}finally{gpuBusy=false;}}

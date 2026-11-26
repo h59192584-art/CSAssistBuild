@@ -15,8 +15,8 @@ struct RuntimeSettingsFile {
     int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
-    int idleInferenceFps=15;
-    int activeInferenceFps=60;
+    int idleInferenceFps=180;
+    int activeInferenceFps=180;
     CrosshairSettings crosshair;
     ResourceGovernorSettings resource;
 };
@@ -94,7 +94,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     auto b=[&](const char* key,bool& v){return parseBool(values,std::string("global.")+key,v);};
     auto pb=[&](const char* key,bool& v){return parseBool(values,std::string("pid.")+key,v);};
     if(!i("revision",candidate.revision,0,2147483647)||!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
-       !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,60)||
+       !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,180)||
        !parseInt(values,"global.active_inference_fps",candidate.activeInferenceFps,1,180)||
        !parseBool(values,"resource.enabled",candidate.resource.enabled)||
        !parseInt(values,"resource.minimum_fps",candidate.resource.minimumFps,1,180)||

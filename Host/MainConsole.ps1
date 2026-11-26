@@ -8,7 +8,7 @@ $exe=Join-Path $root 'WGCMonitorROI.exe'
 $cfgPath=Join-Path $root 'dual_config.json'
 $runtimePath=Join-Path $root 'runtime_params.ini'
 $defaults=[ordered]@{
- receiver_ip='192.168.77.2';port=46792;roi=416;model_size=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;idle_inference_fps=15;active_inference_fps=60;ov_queue_priority='low';ov_queue_throttle='high'
+ receiver_ip='192.168.77.2';port=46792;roi=416;model_size=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;idle_inference_fps=180;active_inference_fps=180;ov_queue_priority='low';ov_queue_throttle='high'
  model=(Join-Path $root 'cs1.6-26s-416-fp16.onnx')
  hotkey='mouse-right';hotkey_mode='hold';crosshair_enabled=$false;crosshair_mode='sampled-hsv';crosshair_search_radius=36;crosshair_min_pixels=3;crosshair_h_min=0;crosshair_h_max=179;crosshair_s_min=100;crosshair_s_max=255;crosshair_v_min=100;crosshair_v_max=255;crosshair_rgb_r=0;crosshair_rgb_g=255;crosshair_rgb_b=0;crosshair_rgb_tolerance=45;output_mode='udp';makcu_port='COM5';makcu_baud='auto'
  kp_x='0.12';ki_x='0';kd_x='0';kp_y='0.12';ki_y='0';kd_y='0';deadzone='1.5';max_move='0';smooth='0.45';confidence='0.35';derivative_filter_ms='8'
@@ -23,6 +23,7 @@ $defaults=[ordered]@{
 }
 try{$cfg=Get-Content $cfgPath -Raw -Encoding UTF8|ConvertFrom-Json}catch{$cfg=[pscustomobject]$defaults}
 foreach($k in $defaults.Keys){if($null -eq $cfg.$k){$cfg|Add-Member -NotePropertyName $k -NotePropertyValue $defaults[$k] -Force}}
+if([string]$cfg.idle_inference_fps -eq '15' -and [string]$cfg.active_inference_fps -eq '60'){$cfg.idle_inference_fps=180;$cfg.active_inference_fps=180}
 $script:child=$null;$script:started=[datetime]::MinValue
 function L($p,$t,$x,$y,$w=100){$a=New-Object Windows.Forms.Label;$a.Text=$t;$a.SetBounds($x,$y,$w,24);$p.Controls.Add($a);return $a}
 function T($p,$v,$x,$y,$w=70){$a=New-Object Windows.Forms.TextBox;$a.Text=[string]$v;$a.SetBounds($x,$y,$w,26);$p.Controls.Add($a);return $a}

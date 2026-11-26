@@ -75,7 +75,15 @@ int main() {
     tracker.update(bgr.data(),w,h,x,y);
     check(!tracker.tracking(),"tracker must fail closed after two coast frames");
 
+    // When the reticle is not visible, the tracker reports the ROI center.
+    // V1.37 uses this as a valid fallback origin instead of suppressing target selection.
+    tracker.reset();tracker.setSettings(rgb);tracker.setEnabled(true);
+    std::fill(bgr.begin(),bgr.end(),0);
+    tracker.update(bgr.data(),w,h,x,y);
+    check(!tracker.tracking()&&std::abs(x-w*0.5)<1e-9&&std::abs(y-h*0.5)<1e-9,
+          "missing reticle should provide ROI-center fallback coordinates");
+
     std::error_code ec;std::filesystem::remove(path,ec);
-    std::cout<<"Crosshair V1.29 tests passed: HSV wrap, RGB mode, direct BGRA, component cluster, bounded coast.\n";
+    std::cout<<"Crosshair V1.37 tests passed: HSV wrap, RGB mode, direct BGRA, component cluster, bounded coast, center fallback.\n";
     return 0;
 }

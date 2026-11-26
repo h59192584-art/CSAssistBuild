@@ -1,3 +1,7 @@
+# CSAssist V1.37.0 — Independent crosshair worker, uncapped default inference and simplified controls
+
+See [V1.37 guide](V1.37.0-Guide.md). Crosshair tracking now runs on its own latest-frame worker, missing reticles fall back to ROI center, default idle/active inference caps are 180 FPS with adaptive limiting off, resource settings are simplified, numeric controls have fine step buttons, and calibration is documented as an optional offline simulator.
+
 # CSAssist V1.36.0 — Diagnostics and reliability
 
 See [V1.36 guide](V1.36.0-Guide.md). Standard Windows highestAvailable UAC manifest, permission diagnostics, read-only benchmark, config revision verification, non-overlapping result windows and persistent reports. Benchmark is not an input-control test.
