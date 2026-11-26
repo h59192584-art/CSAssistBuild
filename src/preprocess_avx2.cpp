@@ -6,10 +6,10 @@
 
 void preprocessBgraToNchwAvx2(
     const uint8_t* bgra, int width,
-    const int* xMap, const int* yMap, float* output,
+    int inputSize, const int* xMap, const int* yMap, float* output,
     float& meanValue, float& maxValue) noexcept {
-    constexpr int inputSize = 416;
-    constexpr size_t plane = static_cast<size_t>(inputSize) * inputSize;
+    if(inputSize<=0||(inputSize%8)!=0)return;
+    const size_t plane = static_cast<size_t>(inputSize) * inputSize;
     const __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
     const __m256i channelMask = _mm256_set1_epi32(255);
     __m256 sumVector = _mm256_setzero_ps();

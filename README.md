@@ -1,3 +1,22 @@
+# CSAssist V1.28.0 — Live Settings, Seven Classes, Prediction, Dynamic Model Input
+
+V1.28.0 is an incremental update built on V1.27.2. The native WGC capture, newest-frame mailbox, OpenVINO/DirectML backends, MAKCU serial queue and existing output path are retained.
+
+## V1.28.0 changes
+
+1. Host GUI lists all seven class IDs (BODY/HEAD/TEAMMATE/AI/TOOL/DOWN/FYB) with per-class enable, priority, box-relative X/Y aim point and confidence threshold.
+2. `runtime_params.ini` is watched while inference is running. PID, class settings, ROI, crosshair enable and prediction parameters apply live after clicking **实时应用参数**; no inference restart is required.
+3. PID adds timestamp-based bounded velocity extrapolation. It estimates motion from capture timestamps, accounts for observed frame age plus an extra latency budget, and clamps both prediction horizon and lead distance. It resets on target discontinuity and live configuration changes.
+4. Crosshair calibration uses a smaller center-weighted sampling patch and accepts thinner antialiased strokes. Logs expose whether a sample is configured and its HSV values. Crosshair output remains fail-closed.
+5. ONNX models with fixed FP32 input `[1,3,S,S]` (square S divisible by 8) and output `[1,N,6]` are supported. Preprocessing is sized dynamically; boxes are normalized back to the internal 416 coordinate system. The model must retain the seven-class ID mapping.
+6. OpenVINO tries an FP16 inference precision hint and falls back to AUTO if unsupported. Single-request LATENCY mode remains the default.
+
+**Model and backend changes still require restart** because the execution session is compiled at startup. PID/class/ROI/crosshair/prediction settings are live. ROI size controls the capture field of view; model input size controls most inference compute. A compatible 320x320 model can be faster than 416x416, but must be tested for accuracy.
+
+See [`docs/V1.28.0_实时调参与性能优化指南.md`](docs/V1.28.0_实时调参与性能优化指南.md) for the detailed Chinese tuning guide.
+
+---
+
 # CSAssist V1.26 — Event-driven global hotkeys, adaptive PID and optional crosshair tracking
 
 Windows 11 x64 detection prototype for Intel Arc: Windows Graphics Capture (WGC), D3D11 ROI crop,

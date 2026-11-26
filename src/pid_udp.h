@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,8 +16,17 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <string>
 #include "makcu_serial.h"
+
+struct ClassAimSettings {
+    bool enabled=false;
+    int priority=100;              // lower number = higher priority
+    double xRatio=0.50;            // point inside the detection box, 0..1
+    double yRatio=0.50;
+    double minConfidence=0.35;
+};
 
 struct PidSettings {
     double kpX=0.12,kiX=0.0,kdX=0.0;
@@ -25,13 +35,24 @@ struct PidSettings {
     double maxMove=0.0; // 0 = no user-configured step clamp; packet remains int16-safe.
     double smooth=0.45; // EMA alpha calibrated at 60 Hz; converted to time-adaptive alpha.
     double derivativeFilterMs=8.0;
-    double headY=0.50;
-    double bodyY=0.30;
-    double minConfidence=0.35;
-    bool enableHead=true;
-    bool enableBody=true;
-    int headPriority=1; // lower number = higher priority
-    int bodyPriority=2;
+    double minConfidence=0.35; // global floor; class threshold may be stricter
+    std::array<ClassAimSettings,7> classes{{
+        {true,  2,0.50,0.30,0.35}, // 0 BODY
+        {true,  1,0.50,0.50,0.35}, // 1 HEAD
+        {false,100,0.50,0.50,0.35}, // 2 TEAMMATE
+        {false,100,0.50,0.50,0.35}, // 3 AI
+        {false,100,0.50,0.50,0.35}, // 4 TOOL
+        {false,100,0.50,0.50,0.35}, // 5 DOWN
+        {false,100,0.50,0.50,0.35}  // 6 FYB
+    }};
+    // Timestamp-based lead compensation. It predicts only the measured target
+    // motion over the observed frame age plus a small downstream-latency budget.
+    bool predictionEnabled=true;
+    double latencyCompMs=8.0;
+    double maxPredictionMs=35.0;
+    double maxLeadPx=12.0;
+    double velocityAlpha=0.35;
+    double maxTargetSpeed=2500.0;
 };
 
 class BoundedPidAxis {
@@ -97,6 +118,66 @@ public:
         hasPrevious_=true;
         return output;
     }
+};
+
+// Bounded alpha-beta style target-motion extrapolator. Unlike accumulated
+// per-frame offsets, this uses capture timestamps, so the prediction horizon
+// remains stable when WGC/inference FPS changes.
+class TargetMotionPredictor {
+    bool valid_=false;
+    int classId_=-1;
+    double lastX_=0.0,lastY_=0.0;
+    double velocityX_=0.0,velocityY_=0.0;
+    std::chrono::steady_clock::time_point lastFrameAt_{};
+public:
+    void reset() {
+        valid_=false;classId_=-1;lastX_=lastY_=0.0;
+        velocityX_=velocityY_=0.0;lastFrameAt_={};
+    }
+
+    std::pair<double,double> update(double x,double y,
+        std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
+        int classId,const PidSettings& settings) {
+        if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(frameAgeMs)) {
+            reset();return {x,y};
+        }
+        const double dx=x-lastX_,dy=y-lastY_;
+        const double dt=valid_&&frameAt>lastFrameAt_
+            ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
+        const double jump=std::hypot(dx,dy);
+        if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
+            valid_=true;classId_=classId;lastX_=x;lastY_=y;
+            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
+            return {x,y};
+        }
+
+        double rawVx=dx/dt,rawVy=dy/dt;
+        const double maxSpeed=std::clamp(settings.maxTargetSpeed,50.0,10000.0);
+        const double rawSpeed=std::hypot(rawVx,rawVy);
+        if(rawSpeed>maxSpeed) {
+            const double scale=maxSpeed/rawSpeed;rawVx*=scale;rawVy*=scale;
+        }
+        const double alpha=std::clamp(settings.velocityAlpha,0.01,1.0);
+        velocityX_+=alpha*(rawVx-velocityX_);
+        velocityY_+=alpha*(rawVy-velocityY_);
+
+        lastX_=x;lastY_=y;lastFrameAt_=frameAt;
+        if(!settings.predictionEnabled)return {x,y};
+        const double horizonMs=std::clamp(frameAgeMs+
+            std::clamp(settings.latencyCompMs,0.0,80.0),0.0,
+            std::clamp(settings.maxPredictionMs,0.0,80.0));
+        double leadX=velocityX_*horizonMs/1000.0;
+        double leadY=velocityY_*horizonMs/1000.0;
+        const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
+        const double leadLength=std::hypot(leadX,leadY);
+        if(leadLength>leadLimit&&leadLength>0.0) {
+            const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
+        }
+        return {x+leadX,y+leadY};
+    }
+
+    double velocityX() const { return velocityX_; }
+    double velocityY() const { return velocityY_; }
 };
 
 enum class UdpSendResult {
@@ -241,6 +322,25 @@ public:
             return UdpSendResult::Sent;
         }
         return UdpSendResult::Failed;
+    }
+
+    void updateSettings(const PidSettings& settings) {
+        bool classChanged=false;
+        for(size_t i=0;i<settings_.classes.size();++i) {
+            const auto& a=settings_.classes[i];const auto& b=settings.classes[i];
+            if(a.enabled!=b.enabled||a.priority!=b.priority||a.xRatio!=b.xRatio||
+               a.yRatio!=b.yRatio||a.minConfidence!=b.minConfidence) {
+                classChanged=true;break;
+            }
+        }
+        const bool pidChanged=settings_.kpX!=settings.kpX||settings_.kiX!=settings.kiX||
+            settings_.kdX!=settings.kdX||settings_.kpY!=settings.kpY||
+            settings_.kiY!=settings.kiY||settings_.kdY!=settings.kdY||
+            settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
+            settings_.smooth!=settings.smooth||
+            settings_.derivativeFilterMs!=settings.derivativeFilterMs;
+        settings_=settings;
+        if(pidChanged||classChanged)reset();
     }
 
     void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}

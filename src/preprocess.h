@@ -8,6 +8,7 @@ void preprocessBgraToNchw(
     const uint8_t* bgra,
     int width,
     int height,
+    int inputSize,
     const int* xMap,
     const int* yMap,
     float* output,
@@ -17,6 +18,7 @@ void preprocessBgraToNchw(
 void preprocessBgraToNchwScalar(
     const uint8_t* bgra,
     int width,
+    int inputSize,
     const int* xMap,
     const int* yMap,
     float* output,
@@ -26,6 +28,7 @@ void preprocessBgraToNchwScalar(
 void preprocessBgraToNchwAvx2(
     const uint8_t* bgra,
     int width,
+    int inputSize,
     const int* xMap,
     const int* yMap,
     float* output,

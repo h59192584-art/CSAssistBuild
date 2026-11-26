@@ -7,6 +7,7 @@
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include "crosshair_detector.h"
+#include "runtime_config.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -181,6 +182,10 @@ const char* rmbInputSourceName(RmbInputSource source) {
     }
     return "UNKNOWN";
 }
+const wchar_t* detectionClassName(int classId) {
+    static const wchar_t* names[]={L"BODY",L"HEAD",L"TEAMMATE",L"AI",L"TOOL",L"DOWN",L"FYB"};
+    return classId>=0&&classId<7?names[classId]:L"UNKNOWN";
+}
 
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
@@ -267,8 +272,11 @@ class Engine {
     std::unique_ptr<UdpPidSender> controlSender;
     std::mutex controlMtx;
     std::optional<std::pair<double,double>> latestAimPoint;
+    std::optional<std::pair<double,double>> latestPredictedAimPoint;
     int latestAimClass=-1;
     std::mutex targetSelectionMtx;
+    std::mutex motionMtx;
+    TargetMotionPredictor motionPredictor;
     int lockedTargetClass=-1;
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
@@ -284,6 +292,7 @@ class Engine {
     std::atomic<uint64_t> assistNoTargetPackets{0},assistNoMoveSuppressed{0};
     std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
     std::atomic<double> assistPidRawX{0.0},assistPidRawY{0.0};
+    std::atomic<double> assistPredictedLeadX{0.0},assistPredictedLeadY{0.0};
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
@@ -305,9 +314,17 @@ class Engine {
     std::atomic<double> crosshairX{208.0},crosshairY{208.0},crosshairScore{0.0};
     std::atomic<int> crosshairPixels{0};
     std::atomic<double> crosshairUpdateMs{0.0};
+    std::atomic<bool> crosshairConfigured{false};
+    std::atomic<int> crosshairSampleH{0},crosshairSampleS{0},crosshairSampleV{0};
     std::mutex crosshairMtx;
     std::unique_ptr<CrosshairTracker> crosshairTracker;
+    std::filesystem::path crosshairConfigPath;
     std::chrono::steady_clock::time_point crosshairLastCapturedAt{};
+    std::mutex settingsMtx;
+    PidSettings runtimePidSettings;
+    std::thread runtimeConfigThread;
+    std::filesystem::path runtimeConfigPath;
+    std::atomic<int> modelInputSize{416};
     int lastPidTargetClass=-1;
     double lastPidTargetX=0.0,lastPidTargetY=0.0;
     bool hasLastPidTarget=false;
@@ -330,6 +347,85 @@ class Engine {
     std::atomic<bool> diagnosticOnly{false};
     std::chrono::steady_clock::time_point last{};
     std::atomic<bool> stopping{false};
+    PidSettings runtimeSettingsSnapshot() {
+        std::lock_guard<std::mutex> lock(settingsMtx);
+        return runtimePidSettings;
+    }
+    void setCrosshairEnabled(bool enabled) {
+        {
+            std::lock_guard<std::mutex> lock(crosshairMtx);
+            if(crosshairTracker)crosshairTracker->setEnabled(enabled);
+            crosshairLastCapturedAt={};
+        }
+        crosshairEnabled.store(enabled,std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> motionLock(motionMtx);
+            motionPredictor.reset();
+        }
+        {
+            std::lock_guard<std::mutex> controlLock(controlMtx);
+            if(controlSender)controlSender->reset();
+            hasLastPidTarget=false;
+        }
+        crosshairFound.store(false,std::memory_order_relaxed);
+        crosshairScore.store(0.0,std::memory_order_relaxed);
+        crosshairPixels.store(0,std::memory_order_relaxed);
+        std::cout<<"[CROSSHAIR] Live setting: "<<(enabled?"ON":"OFF")
+                 <<(enabled?"; press F8 for 1.5s calibration":"; ROI center is used")<<std::endl;
+    }
+    void runtimeConfigLoop() {
+        using namespace std::chrono_literals;
+        std::filesystem::file_time_type lastWrite{};
+        bool haveLast=false;
+        while(!stopping.load(std::memory_order_acquire)) {
+            try {
+                if(std::filesystem::exists(runtimeConfigPath)) {
+                    const auto current=std::filesystem::last_write_time(runtimeConfigPath);
+                    if(!haveLast||current!=lastWrite) {
+                        RuntimeSettingsFile base;
+                        base.pid=runtimeSettingsSnapshot();
+                        base.roi=roi();
+                        base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
+                        RuntimeSettingsFile next;
+                        std::string error;
+                        if(loadRuntimeSettingsIni(runtimeConfigPath,base,next,error)) {
+                            {
+                                std::lock_guard<std::mutex> lock(settingsMtx);
+                                runtimePidSettings=next.pid;
+                            }
+                            {
+                                std::lock_guard<std::mutex> motionLock(motionMtx);
+                                motionPredictor.reset();
+                            }
+                            {
+                                std::lock_guard<std::mutex> targetLock(targetSelectionMtx);
+                                lockedTargetClass=-1;lockedTargetAt={};
+                            }
+                            if(next.roi!=roi())resize(next.roi);
+                            if(next.crosshairEnabled!=crosshairEnabled.load(std::memory_order_acquire))
+                                setCrosshairEnabled(next.crosshairEnabled);
+                            std::cout<<"[CONFIG] Live settings applied | ROI="<<roi()
+                                     <<" | prediction="<<(next.pid.predictionEnabled?"ON":"OFF")
+                                     <<" | crosshair="<<(next.crosshairEnabled?"ON":"OFF")<<std::endl;
+                        } else {
+                            std::cerr<<"[CONFIG] Live update rejected; previous settings kept: "<<error<<std::endl;
+                        }
+                        lastWrite=current;haveLast=true;
+                    }
+                }
+            } catch(const std::exception& e) {
+                std::cerr<<"[CONFIG] Watcher error: "<<e.what()<<std::endl;
+            }
+            std::this_thread::sleep_for(150ms);
+        }
+    }
+    void startRuntimeConfigWatcher(const std::filesystem::path& path) {
+        runtimeConfigPath=path;
+        if(runtimeConfigThread.joinable())return;
+        runtimeConfigThread=std::thread([this]{runtimeConfigLoop();});
+        std::cout<<"[CONFIG] Live parameter watcher active: "<<runtimeConfigPath.string()<<std::endl;
+    }
+
     void setupDevice(HMONITOR target) {
         winrt::com_ptr<IDXGIAdapter1> selected;
         winrt::com_ptr<IDXGIFactory1> factory;
@@ -629,6 +725,7 @@ class Engine {
                 const auto done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
+                const PidSettings cfg=runtimeSettingsSnapshot();
 
                 // Update the independent crosshair tracker only for monotonically newer frames.
                 // WGC readback is BGRA; the supplied HSV tracker consumes packed BGR.
@@ -650,6 +747,10 @@ class Engine {
                         }
                         double cx=frameW*0.5,cy=frameH*0.5;
                         crosshairTracker->update(bgrPixels.data(),frameW,frameH,cx,cy);
+                        crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
+                        crosshairSampleH.store(crosshairTracker->sampleHue(),std::memory_order_relaxed);
+                        crosshairSampleS.store(crosshairTracker->sampleSaturation(),std::memory_order_relaxed);
+                        crosshairSampleV.store(crosshairTracker->sampleValue(),std::memory_order_relaxed);
                         crosshairLastCapturedAt=capturedAt;
                         const bool found=crosshairTracker->tracking() &&
                             crosshairTracker->lostFrames()<=2;
@@ -680,7 +781,6 @@ class Engine {
                 int bestPriority=std::numeric_limits<int>::max();
                 double bestMetric=std::numeric_limits<double>::infinity();
                 if(controlSender) {
-                    const auto& cfg=controlSender->settings();
                     int previousClass=-1;
                     double previousX=208.0,previousY=208.0;
                     bool lockValid=false;
@@ -695,14 +795,15 @@ class Engine {
                         }
                     }
                     for(const auto& det:results) {
-                        if(det.classId==1&&!cfg.enableHead)continue;
-                        if(det.classId==0&&!cfg.enableBody)continue;
-                        if(det.classId!=0&&det.classId!=1)continue;
-                        if(!std::isfinite(det.confidence)||det.confidence<cfg.minConfidence)continue;
-                        const int priority=(det.classId==1)?cfg.headPriority:cfg.bodyPriority;
-                        const double centerX=(det.x1+det.x2)*0.5;
-                        const double targetY=det.y1+(det.y2-det.y1)*
-                            (det.classId==1?cfg.headY:cfg.bodyY);
+                        if(det.classId<0||det.classId>=static_cast<int>(cfg.classes.size()))continue;
+                        const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
+                        if(!classCfg.enabled)continue;
+                        if(!std::isfinite(det.confidence)||
+                           det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))continue;
+                        const int priority=classCfg.priority;
+                        const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
+                        const double centerX=det.x1+boxW*classCfg.xRatio;
+                        const double targetY=det.y1+boxH*classCfg.yRatio;
                         if(!std::isfinite(centerX)||!std::isfinite(targetY))continue;
                         const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
                         const bool sameLockedClass=lockValid&&det.classId==previousClass;
@@ -767,6 +868,32 @@ class Engine {
                     }
                 }
 
+                std::optional<std::pair<double,double>> predictedAim;
+                if(isLatest && aim && previewAim) {
+                    std::pair<double,double> predicted;
+                    {
+                        std::lock_guard<std::mutex> motionLock(motionMtx);
+                        predicted=motionPredictor.update(previewAim->first,previewAim->second,
+                            capturedAt,endAge,aimClass,cfg);
+                    }
+                    predictedAim=predicted;
+                    assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
+                    assistPredictedLeadY.store(predicted.second-previewAim->second,std::memory_order_relaxed);
+                    aim=std::make_pair(predicted.first/416.0*frameW,
+                                       predicted.second/416.0*frameH);
+                    std::lock_guard<std::mutex> lock(mtx);
+                    latestPredictedAimPoint=predictedAim;
+                } else if(isLatest) {
+                    {
+                        std::lock_guard<std::mutex> motionLock(motionMtx);
+                        motionPredictor.reset();
+                    }
+                    assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
+                    assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lock(mtx);
+                    latestPredictedAimPoint.reset();
+                }
+
                 if(isLatest && aim && previewAim) {
                     std::lock_guard<std::mutex> lock(targetSelectionMtx);
                     lockedTargetClass=aimClass;
@@ -783,6 +910,7 @@ class Engine {
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> controlLock(controlMtx);
+                    controlSender->updateSettings(cfg);
                     if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel)) {
                         controlSender->reset();
                         hasLastPidTarget=false;
@@ -984,6 +1112,7 @@ public:
                 native->initialize(modelPath,ovWorkers);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
+                modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
             } catch(const std::exception& e) {
@@ -998,12 +1127,14 @@ public:
             detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
             providerName=detector->provider();
             preprocessPathName=detector->preprocessPath();
+            modelInputSize.store(detector->inputSize(),std::memory_order_relaxed);
         }
         std::cout<<"[YOLO] Model: "<<wideToUtf8(modelPath.wstring())<<std::endl;
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
         std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
-        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x416x416, output 1x300x6. Internal precision is backend-selected."<<std::endl;
+        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x"<<modelInputSize.load()<<"x"<<modelInputSize.load()
+                 <<", output 1xNx6. Detection coordinates normalized to 416x416."<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         if(captureWindow) {
             if(!targetWindow||!IsWindow(targetWindow))
@@ -1065,7 +1196,8 @@ public:
             schedulerThread=std::thread([this]{schedulerLoop();});
     }
     void stop() {
-        if(stopping.exchange(true))return;
+        stopping.store(true,std::memory_order_release);
+        if(runtimeConfigThread.joinable())runtimeConfigThread.join();
         inferenceCv.notify_all();
         if(schedulerThread.joinable())schedulerThread.join();
         for(auto& thread:inferenceThreads)
@@ -1082,39 +1214,42 @@ public:
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
+        {
+            std::lock_guard<std::mutex> lock(settingsMtx);
+            runtimePidSettings=settings;
+        }
         controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
         assistConfigured.store(true,std::memory_order_relaxed);
-        std::cout<<"[CONTROL] UDP configured: GLOBAL RIGHT MOUSE BUTTON"
-                 <<" | no foreground/process gate"
-                 <<" | destination="<<ip<<":"<<port
+        std::cout<<"[CONTROL] UDP configured: GLOBAL HOTKEY | destination="<<ip<<":"<<port
                  <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
-                 <<" | head="<<(settings.enableHead?"ON":"OFF")<<"(priority "<<settings.headPriority<<")"
-                 <<" | body="<<(settings.enableBody?"ON":"OFF")<<"(priority "<<settings.bodyPriority<<")"
                  <<" | Kp="<<settings.kpX<<","<<settings.kpY
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
-                 <<std::endl;
+                 <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
     void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings) {
+        {
+            std::lock_guard<std::mutex> lock(settingsMtx);
+            runtimePidSettings=settings;
+        }
         controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
                  <<" | baud="<<controlSender->makcuBaud()
-                 <<" | firmware="<<"identity verified"
+                 <<" | firmware=identity verified"
                  <<" | PID shared with UDP backend"
                  <<" | serial worker=ON"<<std::endl;
     }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
-        crosshairEnabled.store(enabled,std::memory_order_release);
-        if(!enabled) {
-            std::cout<<"[CROSSHAIR] Disabled; aim origin remains ROI center."<<std::endl;
-            return;
-        }
+        crosshairConfigPath=configPath;
         crosshairTracker=std::make_unique<CrosshairTracker>();
         crosshairTracker->initialize(configPath);
-        crosshairTracker->setEnabled(true);
-        std::cout<<"[CROSSHAIR] Enabled. Press F8 in the game for a 1.5s HSV sample; "
-                 <<"no fresh valid track means control output is suppressed."<<std::endl;
+        crosshairTracker->setEnabled(enabled);
+        crosshairEnabled.store(enabled,std::memory_order_release);
+        crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
+        std::cout<<"[CROSSHAIR] "<<(enabled?"Enabled":"Disabled")
+                 <<" | calibration="<<(crosshairTracker->configured()?"loaded":"not configured")
+                 <<" | F8 samples the reticle color for 1.5s; red=center, cyan=detected reticle."<<std::endl;
     }
     void noteRawInputDelivery(UINT inputCode) {
         if(inputCode==RIM_INPUT)assistRawInputForegroundMessages.fetch_add(1,std::memory_order_relaxed);
@@ -1372,6 +1507,7 @@ public:
                 <<" | ForegroundIntegrity="<<integrityLevelName(foregroundIntegrityCache)
                 <<" | UIPIMismatch="<<(uipiMismatch?1:0)
                 <<" | Provider="<<providerName
+                <<" | ModelInputSize="<<modelInputSize.load(std::memory_order_relaxed)
                 // Compositor/event gaps can grow when the source display is static;
                 // they are not equivalent to the GPU inference duration.
                 <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
@@ -1382,6 +1518,8 @@ public:
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | HotkeyToFirstOutputMs="<<assistHotkeyToFirstOutputMs.load()
                 <<" | CrosshairEnabled="<<(crosshairEnabled.load()?1:0)
+                <<" | CrosshairConfigured="<<(crosshairConfigured.load()?1:0)
+                <<" | CrosshairSampleHSV="<<crosshairSampleH.load()<<","<<crosshairSampleS.load()<<","<<crosshairSampleV.load()
                 <<" | CrosshairFound="<<(crosshairFound.load()?1:0)
                 <<" | CrosshairXY="<<crosshairX.load()<<","<<crosshairY.load()
                 <<" | CrosshairScore="<<crosshairScore.load()
@@ -1408,6 +1546,7 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
+                <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | UDPPacketsSent="<<assistUpdates.load()
                 <<" | UDPZeroPackets="<<assistZeroPackets.load()
                 <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
@@ -1438,6 +1577,7 @@ public:
         std::shared_ptr<const std::vector<uint8_t>> framePixels;
         std::vector<YoloDetection> frameDetections;
         std::optional<std::pair<double,double>> frameAim;
+        std::optional<std::pair<double,double>> framePredictedAim;
         int frameAimClass=-1;
         int imageW=0,imageH=0;
         const bool showCrosshair=crosshairEnabled.load(std::memory_order_relaxed);
@@ -1451,11 +1591,13 @@ public:
             framePixels=pixels;
             frameDetections=detections;
             frameAim=latestAimPoint;
+            framePredictedAim=latestPredictedAimPoint;
             frameAimClass=latestAimClass;
             if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
                std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
                 frameDetections.clear();
                 frameAim.reset();
+                framePredictedAim.reset();
                 frameAimClass=-1;
             }
             imageW=pw;imageH=ph;
@@ -1484,7 +1626,7 @@ public:
             int y2=static_cast<int>(det.y2*viewH/416.0f);
             Rectangle(dc,x1,y1,x2,y2);
             wchar_t label[80]{};
-            swprintf_s(label,L"ID %d  %.0f%%",det.classId,det.confidence*100.0f);
+            swprintf_s(label,L"%s  %.0f%%",detectionClassName(det.classId),det.confidence*100.0f);
             SetTextColor(dc,RGB(0,255,80));
             TextOutW(dc,x1,std::max(0,y1-18),label,static_cast<int>(wcslen(label)));
         }
@@ -1499,11 +1641,20 @@ public:
             MoveToEx(dc,ax,ay-12,nullptr);LineTo(dc,ax,ay+13);
             Ellipse(dc,ax-6,ay-6,ax+7,ay+7);
             wchar_t aimLabel[64]{};
-            swprintf_s(aimLabel,L"NEAREST %s",frameAimClass==1?L"HEAD":L"BODY");
+            swprintf_s(aimLabel,L"TARGET %s",detectionClassName(frameAimClass));
             SetTextColor(dc,RGB(255,80,80));
             TextOutW(dc,std::min(viewW-120,ax+10),std::max(0,ay-24),
                 aimLabel,static_cast<int>(wcslen(aimLabel)));
             SelectObject(dc,oldAimBrush);SelectObject(dc,oldAimPen);DeleteObject(aimPen);
+        }
+        if(framePredictedAim) {
+            const int px=static_cast<int>(framePredictedAim->first*viewW/416.0);
+            const int py=static_cast<int>(framePredictedAim->second*viewH/416.0);
+            HPEN predictedPen=CreatePen(PS_DOT,2,RGB(255,180,0));
+            HGDIOBJ oldPredicted=SelectObject(dc,predictedPen);
+            MoveToEx(dc,px-9,py,nullptr);LineTo(dc,px+10,py);
+            MoveToEx(dc,px,py-9,nullptr);LineTo(dc,px,py+10);
+            SelectObject(dc,oldPredicted);DeleteObject(predictedPen);
         }
         if(showCrosshair) {
             const int centerX=viewW/2,centerY=viewH/2;
@@ -1527,10 +1678,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.25 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle | 1/2/3 ROI | D diagnostic | S save | ESC exit",reticleX,reticleY);
-            else swprintf_s(statusLabel,L"CSAssist V1.25 | Crosshair NOT FOUND - output suppressed | Press F8 to sample | Red=center");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | F8 calibrate",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair not calibrated - press F8 for 1.5s sample | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V1.25 | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V1.28.0 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -2052,13 +2204,18 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--pid-deadzone"&&i+1<argc)pidSettings.deadzone=std::stod(argv[++i]);
             else if(a==L"--pid-max"&&i+1<argc)pidSettings.maxMove=std::stod(argv[++i]);
             else if(a==L"--pid-smooth"&&i+1<argc)pidSettings.smooth=std::stod(argv[++i]);
-            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.headY=std::stod(argv[++i]);
-            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.bodyY=std::stod(argv[++i]);
-            else if(a==L"--aim-head-enabled"&&i+1<argc)pidSettings.enableHead=(std::stoi(argv[++i])!=0);
-            else if(a==L"--aim-body-enabled"&&i+1<argc)pidSettings.enableBody=(std::stoi(argv[++i])!=0);
-            else if(a==L"--aim-head-priority"&&i+1<argc)pidSettings.headPriority=std::stoi(argv[++i]);
-            else if(a==L"--aim-body-priority"&&i+1<argc)pidSettings.bodyPriority=std::stoi(argv[++i]);
+            else if(a==L"--aim-head-y"&&i+1<argc)pidSettings.classes[1].yRatio=std::stod(argv[++i]);
+            else if(a==L"--aim-body-y"&&i+1<argc)pidSettings.classes[0].yRatio=std::stod(argv[++i]);
+            else if(a==L"--aim-head-enabled"&&i+1<argc)pidSettings.classes[1].enabled=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-body-enabled"&&i+1<argc)pidSettings.classes[0].enabled=(std::stoi(argv[++i])!=0);
+            else if(a==L"--aim-head-priority"&&i+1<argc)pidSettings.classes[1].priority=std::stoi(argv[++i]);
+            else if(a==L"--aim-body-priority"&&i+1<argc)pidSettings.classes[0].priority=std::stoi(argv[++i]);
             else if(a==L"--aim-conf"&&i+1<argc)pidSettings.minConfidence=std::stod(argv[++i]);
+            else if(a==L"--aim-head-x"&&i+1<argc)pidSettings.classes[1].xRatio=std::stod(argv[++i]);
+            else if(a==L"--aim-body-x"&&i+1<argc)pidSettings.classes[0].xRatio=std::stod(argv[++i]);
+            else if(a==L"--pid-prediction"&&i+1<argc)pidSettings.predictionEnabled=(std::stoi(argv[++i])!=0);
+            else if(a==L"--pid-latency-ms"&&i+1<argc)pidSettings.latencyCompMs=std::stod(argv[++i]);
+            else if(a==L"--pid-max-lead"&&i+1<argc)pidSettings.maxLeadPx=std::stod(argv[++i]);
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -2077,6 +2234,18 @@ int wmain(int argc,wchar_t** argv) {
                 else throw std::runtime_error("--dml-queue must be high or normal");
             }
             else throw std::runtime_error("Invalid command-line arguments");
+        }
+        const auto appDirectory=std::filesystem::absolute(argv[0]).parent_path();
+        const auto runtimeConfigPath=appDirectory/L"runtime_params.ini";
+        RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
+        startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
+        RuntimeSettingsFile startupSettings;std::string runtimeConfigError;
+        if(loadRuntimeSettingsIni(runtimeConfigPath,startupBase,startupSettings,runtimeConfigError)) {
+            pidSettings=startupSettings.pid;roi=startupSettings.roi;
+            crosshairEnable=startupSettings.crosshairEnabled;
+            std::cout<<"[CONFIG] Loaded live parameters from "<<runtimeConfigPath.string()<<std::endl;
+        } else if(std::filesystem::exists(runtimeConfigPath)) {
+            std::cerr<<"[CONFIG] Startup config rejected; CLI/default settings kept: "<<runtimeConfigError<<std::endl;
         }
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
@@ -2178,7 +2347,8 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
-        std::cout<<"[V1.27.2] Async-state mouse hotkey polling + UIPI diagnostics + Raw Input/LLHOOK telemetry + adaptive PID + optional crosshair tracking + MAKCU direct serial"
+        e.startRuntimeConfigWatcher(runtimeConfigPath);
+        std::cout<<"[V1.28.0] Live runtime config + seven-class aim points + timestamp prediction + adaptive PID + crosshair calibration + dynamic model input size"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

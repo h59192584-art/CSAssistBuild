@@ -1,6 +1,10 @@
 #include <iostream>
 #include <cstdlib>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include "../src/pid_udp.h"
+#include "../src/runtime_config.h"
 
 static void check(bool ok,const char* message) {
     if(!ok) {
@@ -65,6 +69,43 @@ int main() {
     for(int i=0;i<2000;++i)out=axis.update(10.0,0.01,settings.kpX,settings.kiX,settings.kdX,settings);
     check(out<=2.000001&&out>=-2.000001,"anti-windup output must remain within configured limit");
 
-    std::cout<<"PID/UDP regression tests passed: zero suppression, optional cap, crosshair-relative origin, and bounded integral.\n";
+    // Timestamp-based lead is bounded and independent of inference FPS.
+    {
+        PidSettings predictSettings;
+        predictSettings.predictionEnabled=true;
+        predictSettings.velocityAlpha=1.0;
+        predictSettings.latencyCompMs=8.0;
+        predictSettings.maxPredictionMs=35.0;
+        predictSettings.maxLeadPx=12.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        auto first=predictor.update(100.0,100.0,t0,10.0,0,predictSettings);
+        auto second=predictor.update(110.0,100.0,t0+std::chrono::milliseconds(10),10.0,0,predictSettings);
+        check(std::abs(first.first-100.0)<1e-6,"first prediction sample must not invent velocity");
+        check(std::abs(second.first-122.0)<1e-6,"lead should use measured age and clamp to maxLeadPx");
+        check(std::abs(second.second-100.0)<1e-6,"stationary axis must not receive cross-axis lead");
+    }
+
+    // Live INI parsing is atomic and supports per-class enable/priority/position.
+    {
+        const auto path=std::filesystem::temp_directory_path()/L"csassist_v128_runtime_test.ini";
+        {
+            std::ofstream f(path,std::ios::binary|std::ios::trunc);
+            f<<"[global]\nroi=320\ncrosshair_enabled=1\n"
+             <<"[pid]\nkp_x=0.4\nprediction_enabled=1\nlatency_comp_ms=6\n"
+             <<"[classes]\nclass2_enabled=1\nclass2_priority=3\nclass2_x=0.45\nclass2_y=0.6\nclass2_confidence=0.25\n";
+        }
+        RuntimeSettingsFile base,loaded;std::string error;
+        check(loadRuntimeSettingsIni(path,base,loaded,error),"valid runtime INI should load");
+        check(loaded.roi==320&&loaded.crosshairEnabled,"ROI and crosshair live settings should load");
+        check(std::abs(loaded.pid.kpX-0.4)<1e-9,"PID gain should load");
+        check(loaded.pid.classes[2].enabled&&loaded.pid.classes[2].priority==3,
+              "additional detection classes should be configurable");
+        check(std::abs(loaded.pid.classes[2].xRatio-0.45)<1e-9,
+              "per-class target point should load");
+        std::error_code ec;std::filesystem::remove(path,ec);
+    }
+
+    std::cout<<"PID/UDP regression tests passed: zero suppression, optional cap, crosshair-relative origin, anti-windup, timestamp lead and live config.\n";
     return 0;
 }

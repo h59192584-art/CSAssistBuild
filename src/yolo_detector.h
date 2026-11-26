@@ -49,6 +49,7 @@ struct YoloRunStats {
     float outputAbsMax=0;
     std::array<float,6> rawRow0{};
     int detectionCount=0;
+    int modelInputSize=416;
 };
 
 class YoloDetector {
@@ -61,9 +62,9 @@ class YoloDetector {
     std::string inputName_, outputName_;
     std::string provider_="not initialized";
     std::vector<int64_t> inputShape_{1,3,416,416};
-    static constexpr int InputSize=416;
-    static constexpr size_t Plane=static_cast<size_t>(InputSize)*InputSize;
-    float confidenceThreshold_=0.25f;
+    int inputSize_=416;
+    int outputRows_=300;
+    float confidenceThreshold_=0.01f;
     std::vector<float> inputBuffer_;
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;
@@ -74,18 +75,18 @@ class YoloDetector {
         if(width<=0||height<=0||bgra.size()<static_cast<size_t>(width)*height*4)
             throw std::runtime_error("Invalid ROI image buffer");
         if(width!=mapWidth_||height!=mapHeight_) {
-            xMap_.resize(InputSize);
-            yMap_.resize(InputSize);
-            for(int x=0;x<InputSize;++x)
+            xMap_.resize(inputSize_);
+            yMap_.resize(inputSize_);
+            for(int x=0;x<inputSize_;++x)
                 xMap_[x]=std::min(width-1,static_cast<int>(
-                    (static_cast<int64_t>(x)*width)/InputSize));
-            for(int y=0;y<InputSize;++y)
+                    (static_cast<int64_t>(x)*width)/inputSize_));
+            for(int y=0;y<inputSize_;++y)
                 yMap_[y]=std::min(height-1,static_cast<int>(
-                    (static_cast<int64_t>(y)*height)/InputSize));
+                    (static_cast<int64_t>(y)*height)/inputSize_));
             mapWidth_=width;
             mapHeight_=height;
         }
-        preprocessBgraToNchw(bgra.data(),width,height,xMap_.data(),yMap_.data(),
+        preprocessBgraToNchw(bgra.data(),width,height,inputSize_,xMap_.data(),yMap_.data(),
             inputBuffer_.data(),meanValue,maxValue);
     }
 
@@ -172,20 +173,25 @@ public:
         outputName_=outName.get();
 
         auto inputInfo=session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
-        const auto inputDims=inputInfo.GetShape();
+        inputShape_=inputInfo.GetShape();
         if(inputInfo.GetElementType()!=ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-           inputDims.size()!=4 || inputDims[1]!=3 || inputDims[2]!=416 || inputDims[3]!=416)
-            throw std::runtime_error("Unexpected model input. Expected FP32 [1,3,416,416].");
+           inputShape_.size()!=4 || inputShape_[0]!=1 || inputShape_[1]!=3 ||
+           inputShape_[2]!=inputShape_[3] || inputShape_[2]<=0)
+            throw std::runtime_error("Unsupported model input. Expected fixed FP32 [1,3,S,S].");
+        inputSize_=static_cast<int>(inputShape_[2]);
+        if(inputSize_<64 || inputSize_>1024 || (inputSize_%8)!=0)
+            throw std::runtime_error("Model input S must be 64..1024 and divisible by 8 (recommended 320 or 416).");
 
         auto outputInfo=session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo();
         const auto outputDims=outputInfo.GetShape();
         if(outputInfo.GetElementType()!=ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-           outputDims.size()!=3 || outputDims[1]!=300 || outputDims[2]!=6)
-            throw std::runtime_error("Unexpected model output. Expected FP32 [1,300,6].");
+           outputDims.size()!=3 || outputDims[0]!=1 || outputDims[1]<=0 || outputDims[2]!=6)
+            throw std::runtime_error("Unsupported model output. Expected FP32 [1,N,6].");
+        outputRows_=static_cast<int>(outputDims[1]);
 
         memory_=std::make_unique<Ort::MemoryInfo>(
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault));
-        inputBuffer_.assign(Plane*3,0.0f);
+        inputBuffer_.assign(static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
         preprocessPath_=preprocessBackendName();
 
         // Multiple warm-up runs absorb DirectML graph compilation and first-use
@@ -202,6 +208,7 @@ public:
 
     const std::string& provider() const { return provider_; }
     const std::string& preprocessPath() const { return preprocessPath_; }
+    int inputSize() const { return inputSize_; }
 
     std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,
         YoloRunStats& stats) {
@@ -222,8 +229,8 @@ public:
             throw std::runtime_error("YOLO returned an invalid output tensor.");
         auto info=outputs[0].GetTensorTypeAndShapeInfo();
         const auto shape=info.GetShape();
-        if(shape.size()!=3||shape[2]!=6)
-            throw std::runtime_error("YOLO output shape changed; expected [1,300,6].");
+        if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
+            throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
         const int count=static_cast<int>(shape[1]);
         const float* values=outputs[0].GetTensorData<float>();
         float maxAbs=0.0f;
@@ -240,7 +247,8 @@ public:
         }
         std::copy_n(values,6,stats.rawRow0.begin());
         stats.outputAbsMax=outputAbsMax;
-        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(InputSize):1.0f;
+        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
+        const float toCanonical=416.0f/static_cast<float>(inputSize_);
         float topScore=0.0f;
         detections.reserve(32);
         // YOLO26 end-to-end export: each row is [x1,y1,x2,y2,score,class].
@@ -252,15 +260,15 @@ public:
             topScore=std::max(topScore,score);
             if(score<confidenceThreshold_)continue;
             int cls=static_cast<int>(std::lround(row[5]));
-            float x1=row[0]*coordinateScale;
-            float y1=row[1]*coordinateScale;
-            float x2=row[2]*coordinateScale;
-            float y2=row[3]*coordinateScale;
+            float x1=row[0]*coordinateScale*toCanonical;
+            float y1=row[1]*coordinateScale*toCanonical;
+            float x2=row[2]*coordinateScale*toCanonical;
+            float y2=row[3]*coordinateScale*toCanonical;
             if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,static_cast<float>(InputSize));
-            y1=std::clamp(y1,0.0f,static_cast<float>(InputSize));
-            x2=std::clamp(x2,0.0f,static_cast<float>(InputSize));
-            y2=std::clamp(y2,0.0f,static_cast<float>(InputSize));
+            x1=std::clamp(x1,0.0f,416.0f);
+            y1=std::clamp(y1,0.0f,416.0f);
+            x2=std::clamp(x2,0.0f,416.0f);
+            y2=std::clamp(y2,0.0f,416.0f);
             if(x2<=x1||y2<=y1)continue;
             detections.push_back({x1,y1,x2,y2,score,cls});
         }
@@ -270,6 +278,7 @@ public:
         stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-t2).count();
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
+        stats.modelInputSize=inputSize_;
         return detections;
     }
 };

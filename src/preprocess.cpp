@@ -20,23 +20,23 @@ const char* preprocessBackendName() noexcept {
 
 void preprocessBgraToNchw(
     const uint8_t* bgra, int width, int height,
-    const int* xMap, const int* yMap, float* output,
+    int inputSize, const int* xMap, const int* yMap, float* output,
     float& meanValue, float& maxValue) noexcept {
     if (preprocessAvx2Available()) {
         preprocessBgraToNchwAvx2(
-            bgra, width, xMap, yMap, output, meanValue, maxValue);
+            bgra, width, inputSize, xMap, yMap, output, meanValue, maxValue);
     } else {
         preprocessBgraToNchwScalar(
-            bgra, width, xMap, yMap, output, meanValue, maxValue);
+            bgra, width, inputSize, xMap, yMap, output, meanValue, maxValue);
     }
 }
 
 void preprocessBgraToNchwScalar(
     const uint8_t* bgra, int width,
-    const int* xMap, const int* yMap, float* output,
+    int inputSize, const int* xMap, const int* yMap, float* output,
     float& meanValue, float& maxValue) noexcept {
-    constexpr int inputSize = 416;
-    constexpr size_t plane = static_cast<size_t>(inputSize) * inputSize;
+    if(inputSize<=0)return;
+    const size_t plane = static_cast<size_t>(inputSize) * inputSize;
     constexpr float scale = 1.0f / 255.0f;
     uint64_t sum = 0;
     uint8_t maximum = 0;

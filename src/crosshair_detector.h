@@ -50,9 +50,12 @@ class CrosshairTracker {
         const int d=std::abs(a-b);return std::min(d,180-d);
     }
     bool matches(const HSV& p) const {
-        if(sample_.s<30) return p.s<=75 && std::abs(p.v-sample_.v)<=55;
-        return hueDistance(p.h,sample_.h)<=13 &&
-               std::abs(p.s-sample_.s)<=75 && std::abs(p.v-sample_.v)<=75;
+        // Reticles are often thin white/gray or saturated green/red. Use a
+        // tighter achromatic brightness band to avoid treating the whole scene
+        // as a white reticle, while keeping hue tolerance for antialiasing.
+        if(sample_.s<30) return p.s<=65 && std::abs(p.v-sample_.v)<=38;
+        return hueDistance(p.h,sample_.h)<=11 &&
+               std::abs(p.s-sample_.s)<=90 && std::abs(p.v-sample_.v)<=80;
     }
     void loadConfig() {
         configured_=false;
@@ -72,15 +75,18 @@ class CrosshairTracker {
         std::cout<<"[CROSSHAIR] F8 sampling started; keep the reticle near the ROI center for 1.5s."<<std::endl;
     }
     void updateSample(const uint8_t* bgr,int w,int h) {
-        // Sample the central 41x41 patch. Prefer saturated pixels, but allow bright achromatic reticles.
-        int bestScore=-1,bestB=0,bestG=0,bestR=0;
+        // Sample a compact 25x25 center patch. A center-weighted score avoids
+        // selecting bright UI/background pixels near the edge of the old 41px patch.
+        int bestScore=-100000,bestB=0,bestG=0,bestR=0;
         const int cx=w/2,cy=h/2;
-        for(int yy=std::max(0,cy-20);yy<std::min(h,cy+21);++yy) {
-            for(int xx=std::max(0,cx-20);xx<std::min(w,cx+21);++xx) {
+        for(int yy=std::max(0,cy-12);yy<std::min(h,cy+13);++yy) {
+            for(int xx=std::max(0,cx-12);xx<std::min(w,cx+13);++xx) {
                 const size_t i=(static_cast<size_t>(yy)*w+xx)*3;
                 const HSV c=bgrToHsv(bgr[i],bgr[i+1],bgr[i+2]);
-                if(c.v<65)continue;
-                const int score=(c.s>=25?c.s*2:0)+c.v;
+                if(c.v<70)continue;
+                if(c.s<25&&c.v<165)continue;
+                const double distance=std::hypot(static_cast<double>(xx-cx),static_cast<double>(yy-cy));
+                const int score=(c.s>=25?c.s*2:0)+c.v-static_cast<int>(distance*7.0);
                 if(score>bestScore){bestScore=score;bestB=bgr[i];bestG=bgr[i+1];bestR=bgr[i+2];}
             }
         }
@@ -108,7 +114,8 @@ public:
         return true;
     }
     void setEnabled(bool enabled) {
-        enabled_=enabled;tracking_=false;hasAnchor_=false;lostFrames_=0;anchorAge_=0;vx_=vy_=0;
+        enabled_=enabled;tracking_=false;hasAnchor_=false;lostFrames_=0;anchorAge_=0;
+        vx_=vy_=0;sampling_=false;sampleKeyWasDown_=false;
     }
     void update(const uint8_t* bgr,int w,int h,double& outX,double& outY) {
         outX=w*0.5;outY=h*0.5;
@@ -124,8 +131,8 @@ public:
         else {std::fill(mask_.begin(),mask_.end(),0);std::fill(visited_.begin(),visited_.end(),0);}
         const double predX=tracking_?x_+vx_:(hasAnchor_&&anchorAge_<30?anchorX_:w*0.5);
         const double predY=tracking_?y_+vy_:(hasAnchor_&&anchorAge_<30?anchorY_:h*0.5);
-        const int radius=tracking_?85:(hasAnchor_?std::min(std::max(w,h),100+anchorAge_*8):100);
-        const double maxCandidateDistance=tracking_?65.0:std::max(65.0,radius*0.65);
+        const int radius=tracking_?72:(hasAnchor_?std::min(std::max(w,h),80+anchorAge_*6):80);
+        const double maxCandidateDistance=tracking_?55.0:std::max(50.0,radius*0.65);
         const int x0=std::max(0,static_cast<int>(predX)-radius),x1=std::min(w-1,static_cast<int>(predX)+radius);
         const int y0=std::max(0,static_cast<int>(predY)-radius),y1=std::min(h-1,static_cast<int>(predY)+radius);
         for(int yy=y0;yy<=y1;++yy)for(int xx=x0;xx<=x1;++xx){
@@ -151,14 +158,16 @@ public:
                     if(mask_[ni]&&!visited_[ni]){visited_[ni]=1;queue_.push_back(static_cast<int>(ni));}
                 }
             }
-            if(area<2||area>250)continue;
+            if(area<1||area>250)continue;
             const double cx=sx/area,cy=sy/area,dx=cx-predX,dy=cy-predY;
             if(dx*dx+dy*dy>maxCandidateDistance*maxCandidateDistance)continue;
             total+=area;sumX+=sx;sumY+=sy;
             minX=std::min(minX,cminX);minY=std::min(minY,cminY);maxX=std::max(maxX,cmaxX);maxY=std::max(maxY,cmaxY);
         }
-        const bool plausible=total>=4&&total<=800&&maxX-minX>=3&&maxY-minY>=3&&
-            maxX-minX<=110&&maxY-minY<=110;
+        // Thin antialiased reticles can contain only a few pixels. The old
+        // >=4px + >=3px bounding-box gate rejected one-pixel crosshair strokes.
+        const bool plausible=total>=3&&total<=500&&maxX-minX>=2&&maxY-minY>=2&&
+            maxX-minX<=90&&maxY-minY<=90;
         if(plausible){
             const double obsX=sumX/total,obsY=sumY/total;
             const double errX=obsX-predX,errY=obsY-predY;
@@ -175,7 +184,12 @@ public:
         }
     }
     bool tracking() const { return tracking_; }
+    bool configured() const { return configured_; }
+    bool sampling() const { return sampling_; }
     int lostFrames() const { return lostFrames_; }
     double confidence() const { return confidence_; }
     int pixelCount() const { return pixels_; }
+    int sampleHue() const { return sample_.h; }
+    int sampleSaturation() const { return sample_.s; }
+    int sampleValue() const { return sample_.v; }
 };

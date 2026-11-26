@@ -27,6 +27,7 @@ add_executable(WGCMonitorROI
   src/openvino_detector.h
   src/crosshair_detector.h
   src/pid_udp.h
+  src/runtime_config.h
   src/makcu_serial.h
   src/yolo_detector.h
   src/preprocess.h
@@ -51,7 +52,7 @@ add_custom_command(TARGET WGCMonitorROI POST_BUILD
     "${DML_RUNTIME_DLL}" "$<TARGET_FILE_DIR:WGCMonitorROI>/DirectML.dll")
 
 # V1.25 regression tests for adaptive PID, crosshair-relative origin, and CSCTRL2 UDP sender.
-add_executable(pid_udp_tests tests/pid_udp_tests.cpp src/pid_udp.h)
+add_executable(pid_udp_tests tests/pid_udp_tests.cpp src/pid_udp.h src/runtime_config.h)
 target_compile_features(pid_udp_tests PRIVATE cxx_std_20)
 target_compile_options(pid_udp_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(pid_udp_tests PRIVATE ws2_32)

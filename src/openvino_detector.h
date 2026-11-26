@@ -19,8 +19,8 @@ class OpenVinoDetector {
     ov::CompiledModel compiled_;
     std::vector<ov::InferRequest> requests_;
     struct WorkerState {
-        std::array<int,416> xMap{};
-        std::array<int,416> yMap{};
+        std::vector<int> xMap;
+        std::vector<int> yMap;
         std::vector<float> outputFloat;
         int mapWidth=0,mapHeight=0;
     };
@@ -28,9 +28,10 @@ class OpenVinoDetector {
     std::string provider_="OpenVINO uninitialized";
     std::string preprocessPath_=preprocessBackendName();
     int activeRequests_=1;
-    float confidenceThreshold_=0.25f;
-    static constexpr int InputSize=416;
-    static constexpr size_t Plane=416u*416u;
+    int inputSize_=416;
+    int outputRows_=300;
+    std::string precisionName_="AUTO";
+    float confidenceThreshold_=0.01f;
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1) {
         activeRequests_=std::clamp(requestedWorkers,1,2);
@@ -67,12 +68,16 @@ public:
             throw std::runtime_error("Expected one input and one output");
         const auto inputShape=model->input().get_shape();
         const auto outputShape=model->output().get_shape();
-        if(inputShape!=ov::Shape{1,3,416,416})
-            throw std::runtime_error("Unexpected OpenVINO input shape");
-        if(outputShape!=ov::Shape{1,300,6})
-            throw std::runtime_error("Unexpected OpenVINO output shape");
+        if(inputShape.size()!=4 || inputShape[0]!=1 || inputShape[1]!=3 ||
+           inputShape[2]!=inputShape[3] || inputShape[2]<64 || inputShape[2]>1024 ||
+           (inputShape[2]%8)!=0)
+            throw std::runtime_error("Unsupported OpenVINO input. Expected fixed square FP32 [1,3,S,S], S divisible by 8.");
+        if(outputShape.size()!=3 || outputShape[0]!=1 || outputShape[1]<=0 || outputShape[2]!=6)
+            throw std::runtime_error("Unsupported OpenVINO output. Expected [1,N,6].");
         if(model->input().get_element_type()!=ov::element::f32)
             throw std::runtime_error("Model input is not FP32; do not reinterpret it");
+        inputSize_=static_cast<int>(inputShape[2]);
+        outputRows_=static_cast<int>(outputShape[1]);
 
         // Single request: choose low single-image latency.
         // Two independent requests: choose throughput mode with two inflight frames.
@@ -83,12 +88,29 @@ public:
         std::cout<<"[OpenVINO] Compiling GPU model with "<<activeRequests_
             <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
             <<" hint..."<<std::endl;
-        if(activeRequests_==2) {
-            compiled_=core_.compile_model(model,"GPU",
-                ov::hint::performance_mode(mode),
-                ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
-        } else {
-            compiled_=core_.compile_model(model,"GPU",ov::hint::performance_mode(mode));
+        auto compileWithPrecision=[&](bool forceFp16) {
+            if(activeRequests_==2) {
+                if(forceFp16)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::inference_precision(ov::element::f16),
+                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+                else compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            } else {
+                if(forceFp16)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::inference_precision(ov::element::f16));
+                else compiled_=core_.compile_model(model,"GPU",ov::hint::performance_mode(mode));
+            }
+        };
+        try {
+            compileWithPrecision(true);
+            precisionName_="FP16 hint";
+        } catch(const std::exception& e) {
+            std::cout<<"[OpenVINO] FP16 hint rejected; retrying AUTO precision: "<<e.what()<<std::endl;
+            compileWithPrecision(false);
+            precisionName_="AUTO fallback";
         }
         requests_.reserve(static_cast<size_t>(activeRequests_));
         workers_.resize(static_cast<size_t>(activeRequests_));
@@ -97,23 +119,27 @@ public:
             auto& request=requests_.back();
             if(request.get_input_tensor().get_element_type()!=ov::element::f32)
                 throw std::runtime_error("Compiled model input is not FP32");
-            if(request.get_output_tensor().get_shape()!=ov::Shape{1,300,6})
-                throw std::runtime_error("Compiled output tensor does not match [1,300,6]");
-            workers_[static_cast<size_t>(i)].outputFloat.resize(300*6);
+            const auto compiledOutputShape=request.get_output_tensor().get_shape();
+            if(compiledOutputShape.size()!=3 || compiledOutputShape[0]!=1 ||
+               compiledOutputShape[1]!=static_cast<size_t>(outputRows_) || compiledOutputShape[2]!=6)
+                throw std::runtime_error("Compiled output tensor does not match [1,N,6]");
+            workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
         provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
-            " ("+std::to_string(activeRequests_)+" req, "+
+            " ("+std::to_string(activeRequests_)+" req, "+precisionName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
-            std::fill_n(input.data<float>(),Plane*3,0.0f);
+            std::fill_n(input.data<float>(),static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
             for(int warm=0;warm<3;++warm)requests_[static_cast<size_t>(i)].infer();
         }
-        std::cout<<"[OpenVINO] GPU model compiled; input FP32, internal precision auto."<<std::endl;
+        std::cout<<"[OpenVINO] GPU model compiled; input="<<inputSize_<<"x"<<inputSize_
+                 <<" output rows="<<outputRows_<<" precision="<<precisionName_<<std::endl;
     }
 
     const std::string& provider() const { return provider_; }
     const std::string& preprocessPath() const { return preprocessPath_; }
+    int inputSize() const { return inputSize_; }
 
     std::vector<YoloDetection> infer(
         const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {
@@ -127,18 +153,20 @@ public:
         auto& worker=workers_[static_cast<size_t>(workerId)];
         auto& request=requests_[static_cast<size_t>(workerId)];
         if(worker.mapWidth!=width||worker.mapHeight!=height) {
-            for(int i=0;i<InputSize;++i) {
+            worker.xMap.resize(static_cast<size_t>(inputSize_));
+            worker.yMap.resize(static_cast<size_t>(inputSize_));
+            for(int i=0;i<inputSize_;++i) {
                 worker.xMap[static_cast<size_t>(i)]=std::min(width-1,
-                    static_cast<int>(static_cast<int64_t>(i)*width/InputSize));
+                    static_cast<int>(static_cast<int64_t>(i)*width/inputSize_));
                 worker.yMap[static_cast<size_t>(i)]=std::min(height-1,
-                    static_cast<int>(static_cast<int64_t>(i)*height/InputSize));
+                    static_cast<int>(static_cast<int64_t>(i)*height/inputSize_));
             }
             worker.mapWidth=width;worker.mapHeight=height;
         }
         const auto t0=clock::now();
         auto input=request.get_input_tensor();
         preprocessBgraToNchw(
-            bgra.data(),width,height,worker.xMap.data(),worker.yMap.data(),
+            bgra.data(),width,height,inputSize_,worker.xMap.data(),worker.yMap.data(),
             input.data<float>(),stats.inputMean,stats.inputMax);
         const auto t1=clock::now();
 
@@ -146,18 +174,23 @@ public:
         const auto t2=clock::now();
         const auto out=request.get_output_tensor();
         const auto type=out.get_element_type();
+        const auto outShape=out.get_shape();
+        if(outShape.size()!=3 || outShape[0]!=1 || outShape[1]<=0 || outShape[2]!=6)
+            throw std::runtime_error("OpenVINO output tensor changed; expected [1,N,6].");
+        const int count=static_cast<int>(outShape[1]);
         const float* values=nullptr;
         if(type==ov::element::f32) {
             values=out.data<const float>();
         } else if(type==ov::element::f16) {
             const auto* src=out.data<const ov::float16>();
-            for(size_t i=0;i<worker.outputFloat.size();++i)
+            const size_t countValues=static_cast<size_t>(count)*6;
+            if(worker.outputFloat.size()<countValues)worker.outputFloat.resize(countValues);
+            for(size_t i=0;i<countValues;++i)
                 worker.outputFloat[i]=static_cast<float>(src[i]);
             values=worker.outputFloat.data();
         } else {
             throw std::runtime_error("Unsupported OpenVINO output type");
         }
-        constexpr int count=300;
         std::vector<YoloDetection> detections;
         detections.reserve(32);
         float maxAbs=0.0f;
@@ -174,7 +207,8 @@ public:
         }
         std::copy_n(values,6,stats.rawRow0.begin());
         stats.outputAbsMax=outputAbsMax;
-        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(416):1.0f;
+        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
+        const float toCanonical=416.0f/static_cast<float>(inputSize_);
         float topScore=0.0f;
         detections.reserve(32);
         // YOLO26 end-to-end export: each row is [x1,y1,x2,y2,score,class].
@@ -186,15 +220,15 @@ public:
             topScore=std::max(topScore,score);
             if(score<confidenceThreshold_)continue;
             int cls=static_cast<int>(std::lround(row[5]));
-            float x1=row[0]*coordinateScale;
-            float y1=row[1]*coordinateScale;
-            float x2=row[2]*coordinateScale;
-            float y2=row[3]*coordinateScale;
+            float x1=row[0]*coordinateScale*toCanonical;
+            float y1=row[1]*coordinateScale*toCanonical;
+            float x2=row[2]*coordinateScale*toCanonical;
+            float y2=row[3]*coordinateScale*toCanonical;
             if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,static_cast<float>(416));
-            y1=std::clamp(y1,0.0f,static_cast<float>(416));
-            x2=std::clamp(x2,0.0f,static_cast<float>(416));
-            y2=std::clamp(y2,0.0f,static_cast<float>(416));
+            x1=std::clamp(x1,0.0f,416.0f);
+            y1=std::clamp(y1,0.0f,416.0f);
+            x2=std::clamp(x2,0.0f,416.0f);
+            y2=std::clamp(y2,0.0f,416.0f);
             if(x2<=x1||y2<=y1)continue;
             detections.push_back({x1,y1,x2,y2,score,cls});
         }
@@ -205,6 +239,7 @@ public:
         stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-t2).count();
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
+        stats.modelInputSize=inputSize_;
         return detections;
     }
 };
