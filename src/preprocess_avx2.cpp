@@ -12,6 +12,8 @@ void preprocessBgraToNchwAvx2(
     const size_t plane = static_cast<size_t>(inputSize) * inputSize;
     const __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
     const __m256i channelMask = _mm256_set1_epi32(255);
+    bool identity=width==inputSize;
+    for(int x=0;identity&&x<inputSize;++x)identity=xMap[x]==x;
     __m256 sumVector = _mm256_setzero_ps();
     __m256 maxVector = _mm256_setzero_ps();
 
@@ -22,9 +24,9 @@ void preprocessBgraToNchwAvx2(
         const size_t dstRow = static_cast<size_t>(y) * inputSize;
 
         for (int x = 0; x < inputSize; x += 8) {
-            const __m256i indices = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(xMap + x));
-            const __m256i packed = _mm256_i32gather_epi32(rowPixels, indices, 4);
+            const __m256i packed = identity
+                ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(rowPixels+x))
+                : _mm256_i32gather_epi32(rowPixels,_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xMap+x)),4);
 
             const __m256i blueI = _mm256_and_si256(packed, channelMask);
             const __m256i greenI = _mm256_and_si256(

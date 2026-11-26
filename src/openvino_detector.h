@@ -29,6 +29,7 @@ class OpenVinoDetector {
     std::string provider_="OpenVINO uninitialized";
     std::string preprocessPath_=preprocessBackendName();
     int activeRequests_=1;
+    bool asyncMode_=false;
     int inputSize_=416;
     int outputRows_=300;
     std::string precisionName_="AUTO";
@@ -37,7 +38,8 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.01f;
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="low",const std::string& queueThrottle="high") {
+        const std::string& queuePriority="low",const std::string& queueThrottle="high",bool asyncMode=false) {
+        asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {
             if(value=="low")return ov::hint::Priority::LOW;
@@ -183,6 +185,8 @@ public:
             " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
+        provider_+=asyncMode_?" [ASYNC-WAIT]":" [SYNC]";
+        try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
             std::fill_n(input.data<float>(),static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
@@ -225,7 +229,7 @@ public:
             input.data<float>(),stats.inputMean,stats.inputMax);
         const auto t1=clock::now();
 
-        request.infer();
+        if(asyncMode_){request.start_async();request.wait();}else request.infer();
         const auto t2=clock::now();
         const auto out=request.get_output_tensor();
         const auto type=out.get_element_type();

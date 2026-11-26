@@ -1,3 +1,7 @@
+# CSAssist V1.31.0 — Resource governor and frame pacing
+
+See [V1.31.0 guide](V1.31.0-Guide.md) for new settings, validation and limitations.
+
 # CSAssist V1.30.0 — WPF Desktop, Model Preflight and Diagnostics
 
 New desktop launcher: `CSAssist.exe`. See [V1.30.0 guide](V1.30.0-Guide.md). The existing V1.29 inference backend is retained.

@@ -1,6 +1,7 @@
 #pragma once
 #include "pid_udp.h"
 #include "crosshair_detector.h"
+#include "resource_governor.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -17,6 +18,7 @@ struct RuntimeSettingsFile {
     int idleInferenceFps=15;
     int activeInferenceFps=60;
     CrosshairSettings crosshair;
+    ResourceGovernorSettings resource;
 };
 
 namespace runtime_config_detail {
@@ -89,6 +91,10 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     if(!i("revision",candidate.revision,0,2147483647)||!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
        !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,60)||
        !parseInt(values,"global.active_inference_fps",candidate.activeInferenceFps,1,180)||
+       !parseBool(values,"resource.enabled",candidate.resource.enabled)||
+       !parseInt(values,"resource.minimum_fps",candidate.resource.minimumFps,1,180)||
+       !parseInt(values,"resource.high",candidate.resource.high,1,100)||
+       !parseInt(values,"resource.low",candidate.resource.low,0,99)||
        !parseInt(values,"crosshair.mode",candidate.crosshair.colorMode,0,2)||
        !parseInt(values,"crosshair.search_radius",candidate.crosshair.searchRadius,4,200)||
        !parseInt(values,"crosshair.min_pixels",candidate.crosshair.minPixels,1,100)||
@@ -117,6 +123,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("max_target_speed",candidate.pid.maxTargetSpeed,50,10000)) {
         error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
     }
+    if(candidate.resource.low>=candidate.resource.high) {error="GPU low threshold must be less than high threshold";return false;}
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||
        candidate.crosshair.vMin>candidate.crosshair.vMax) {
         error="Crosshair S/V minimum must not exceed maximum";return false;

@@ -259,8 +259,10 @@ class Engine {
     std::atomic<uint64_t> inferenceRateSkipped{0};
     std::atomic<int> idleInferenceFps{15},activeInferenceFps{60},currentInferenceCapFps{15};
     std::mutex inferenceRateMtx;
-    std::chrono::steady_clock::time_point lastInferenceRateDispatch{};
-    bool lastInferenceRateHotkey=false;
+    FrameRateGate rateGate;
+    ResourceGovernor resourceGovernor;
+    std::atomic<int> observedGpuLoad{-1};
+    std::atomic<bool> governorFresh{false};
     std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
@@ -396,6 +398,7 @@ class Engine {
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
                         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
+                        {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
                         {
                             std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
                             base.crosshair=runtimeCrosshairSettings;
@@ -409,6 +412,7 @@ class Engine {
                             }
                             idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
                             activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
+                            {std::lock_guard<std::mutex> lock(inferenceRateMtx);resourceGovernor.configure(next.resource); }
                             {
                                 std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
                                 runtimeCrosshairSettings=next.crosshair;
@@ -441,6 +445,17 @@ class Engine {
                 }
             } catch(const std::exception& e) {
                 std::cerr<<"[CONFIG] Watcher error: "<<e.what()<<std::endl;
+            }
+            // Desktop telemetry is PID-bound and monotonic; absent or stale samples fall back.
+            {
+                std::ifstream f(runtimeConfigPath.parent_path()/L"gpu_load.dat");
+                unsigned long pid=0;uint64_t stamp=0;int load=-1;
+                const uint64_t now=GetTickCount64();
+                std::lock_guard<std::mutex> lock(inferenceRateMtx);
+                if(f>>pid>>stamp>>load && pid==GetCurrentProcessId())
+                    resourceGovernor.sample(load,stamp,now,activeInferenceFps.load());
+                observedGpuLoad.store(resourceGovernor.load(now));
+                governorFresh.store(resourceGovernor.fresh(now));
             }
             std::this_thread::sleep_for(150ms);
         }
@@ -654,22 +669,12 @@ class Engine {
     bool allowInferenceDispatch() {
         using clock=std::chrono::steady_clock;
         const bool active=assistHotkeyDown.load(std::memory_order_acquire);
-        const int cap=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
+        const int requested=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
             idleInferenceFps.load(std::memory_order_acquire),1,180);
-        currentInferenceCapFps.store(cap,std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
-        if(active!=lastInferenceRateHotkey) {
-            lastInferenceRateHotkey=active;
-            lastInferenceRateDispatch={};
-        }
-        const auto now=clock::now();
-        const auto interval=std::chrono::duration_cast<clock::duration>(
-            std::chrono::duration<double>(1.0/static_cast<double>(cap)));
-        if(lastInferenceRateDispatch.time_since_epoch().count()!=0 && now-lastInferenceRateDispatch<interval) {
-            inferenceRateSkipped.fetch_add(1,std::memory_order_relaxed);
-            return false;
-        }
-        lastInferenceRateDispatch=now;
+        const int cap=resourceGovernor.effectiveCap(requested,GetTickCount64());
+        currentInferenceCapFps.store(cap,std::memory_order_relaxed);
+        if(!rateGate.allow(clock::now(),cap,active)){inferenceRateSkipped.fetch_add(1,std::memory_order_relaxed);return false;}
         return true;
     }
     void enqueueInferenceFrame(const std::shared_ptr<const std::vector<uint8_t>>& frame,
@@ -1151,7 +1156,7 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -1160,7 +1165,7 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,ovAsync);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1300,6 +1305,7 @@ public:
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
+        resourceGovernor.configure(settings.resource);
     }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
         crosshairConfigPath=configPath;
@@ -1533,6 +1539,8 @@ public:
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
+                <<" | GPUObserved="<<observedGpuLoad.load()
+                <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
                 <<" | InferenceRateSkipped="<<inferenceRateSkipped.load(std::memory_order_relaxed)
                 <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
@@ -2209,6 +2217,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
+        bool ovAsync=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         uint32_t makcuBaud=0;
@@ -2306,6 +2315,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--pid-prediction"&&i+1<argc)pidSettings.predictionEnabled=(std::stoi(argv[++i])!=0);
             else if(a==L"--pid-latency-ms"&&i+1<argc)pidSettings.latencyCompMs=std::stod(argv[++i]);
             else if(a==L"--pid-max-lead"&&i+1<argc)pidSettings.maxLeadPx=std::stod(argv[++i]);
+            else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -2337,7 +2347,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto runtimeConfigPath=appDirectory/L"runtime_params.ini";
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
-        RuntimeSettingsFile startupSettings;std::string runtimeConfigError;
+        RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
         if(loadRuntimeSettingsIni(runtimeConfigPath,startupBase,startupSettings,runtimeConfigError)) {
             pidSettings=startupSettings.pid;roi=startupSettings.roi;
             crosshairEnable=startupSettings.crosshairEnabled;
@@ -2446,9 +2456,9 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle));
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.30.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.31.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

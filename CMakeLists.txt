@@ -28,6 +28,7 @@ add_executable(WGCMonitorROI
   src/crosshair_detector.h
   src/pid_udp.h
   src/runtime_config.h
+  src/resource_governor.h
   src/makcu_serial.h
   src/yolo_detector.h
   src/preprocess.h
@@ -65,3 +66,11 @@ target_compile_features(crosshair_tracker_tests PRIVATE cxx_std_20)
 target_compile_options(crosshair_tracker_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(crosshair_tracker_tests PRIVATE user32)
 add_test(NAME crosshair_tracker_detection_and_coast COMMAND crosshair_tracker_tests)
+
+add_executable(resource_governor_tests tests/resource_governor_tests.cpp src/resource_governor.h)
+target_compile_features(resource_governor_tests PRIVATE cxx_std_20)
+add_test(NAME resource_governor_and_pacing COMMAND resource_governor_tests)
+
+add_executable(preprocess_tests tests/preprocess_tests.cpp src/preprocess.cpp src/preprocess_avx2.cpp)
+target_compile_features(preprocess_tests PRIVATE cxx_std_20)
+add_test(NAME preprocess_scalar_simd_equivalence COMMAND preprocess_tests)
