@@ -49,6 +49,12 @@ struct YoloRunStats {
     float outputAbsMax=0;
     std::array<float,6> rawRow0{};
     int detectionCount=0;
+    int finiteScoreRows=0;
+    int aboveThresholdRows=0;
+    int validClassRows=0;
+    int validBoxRows=0;
+    int bestCandidateIndex=-1;
+    std::array<float,6> bestCandidate{};
     int modelInputSize=416;
 };
 

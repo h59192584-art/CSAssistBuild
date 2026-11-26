@@ -5,6 +5,7 @@
 #include <openvino/runtime/intel_gpu/properties.hpp>
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
 #include <openvino/op/fake_quantize.hpp>
+#include <openvino/runtime/intel_gpu/ocl/dx.hpp>
 #include <d3d11.h>
 #include <memory>
 #include <functional>
@@ -113,12 +114,14 @@ public:
         }
         if(requireInt8&&quantOps==0)throw std::runtime_error("INT8 mode requires a calibrated quantized model (8-bit FakeQuantize); FP16 hint is not quantization");
         std::cout<<"[OpenVINO] QuantizedGraphOps="<<quantOps<<" | INT8 required="<<(requireInt8?1:0)<<std::endl;
-        std::unique_ptr<ov::RemoteContext> shared;
-        // The public RemoteContext property API is the same VA_SHARED / DX_BUFFER
-        // mechanism used by the D3DContext helper; no separate OpenCL SDK needed.
-        if(sharedDevice)shared=std::make_unique<ov::RemoteContext>(core_.create_context("GPU",ov::AnyMap{
-            ov::intel_gpu::context_type(ov::intel_gpu::ContextType::VA_SHARED),
-            ov::intel_gpu::va_device(static_cast<void*>(sharedDevice)),ov::intel_gpu::tile_id(-1)}));
+        // Use OpenVINO's documented Windows D3D11 interop context. VA_SHARED
+        // expects a VA display/device handle; ID3D11Device* must be wrapped by
+        // D3DContext rather than passed through va_device.
+        std::unique_ptr<ov::intel_gpu::ocl::D3DContext> shared;
+        if(sharedDevice) {
+            shared=std::make_unique<ov::intel_gpu::ocl::D3DContext>(core_,sharedDevice,-1);
+            std::cout<<"[OpenVINO] Official D3D11 remote context created"<<std::endl;
+        }
 
         // Single request: choose low single-image latency.
         // Two independent requests: choose throughput mode with two inflight frames.
@@ -230,10 +233,9 @@ public:
     }
     void bindRemote(int id,ID3D11Buffer* buffer) {
         auto& worker=workers_.at(id);
-        auto context=compiled_.get_context();
-        worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),ov::AnyMap{
-            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::DX_BUFFER),
-            ov::intel_gpu::dev_object_handle(static_cast<void*>(buffer))});
+        // Import the actual ID3D11Buffer through D3DContext's typed API.
+        auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
+        worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),buffer);
         requests_.at(id).set_input_tensor(worker.remoteInput);
         // Validate remote import with a completed, initialized GPU buffer.
         requests_.at(id).infer();
@@ -293,30 +295,39 @@ public:
         stats.outputAbsMax=outputAbsMax;
         const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
         const float toCanonical=416.0f/static_cast<float>(inputSize_);
-        float topScore=0.0f;
+        float topScore=-std::numeric_limits<float>::infinity();
+        stats.finiteScoreRows=0;stats.aboveThresholdRows=0;
+        stats.validClassRows=0;stats.validBoxRows=0;
+        stats.bestCandidateIndex=-1;stats.bestCandidate.fill(0.0f);
         detections.reserve(32);
         // YOLO26 end-to-end export: each row is [x1,y1,x2,y2,score,class].
-        // NMS is already handled by the end-to-end head; do not run a second NMS pass.
+        // Count each rejection stage independently to diagnose zero detections.
         for(int i=0;i<count;++i) {
             const float* row=values+static_cast<size_t>(i)*6;
             const float score=row[4];
             if(!std::isfinite(score))continue;
-            topScore=std::max(topScore,score);
+            ++stats.finiteScoreRows;
+            if(score>topScore) {
+                topScore=score;stats.bestCandidateIndex=i;
+                std::copy_n(row,6,stats.bestCandidate.begin());
+            }
             if(score<confidenceThreshold_)continue;
+            ++stats.aboveThresholdRows;
             if(!std::isfinite(row[5])||row[5]<0||row[5]>10000)continue;
+            ++stats.validClassRows;
             int cls=static_cast<int>(std::lround(row[5]));
             float x1=row[0]*coordinateScale*toCanonical;
             float y1=row[1]*coordinateScale*toCanonical;
             float x2=row[2]*coordinateScale*toCanonical;
             float y2=row[3]*coordinateScale*toCanonical;
             if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,416.0f);
-            y1=std::clamp(y1,0.0f,416.0f);
-            x2=std::clamp(x2,0.0f,416.0f);
-            y2=std::clamp(y2,0.0f,416.0f);
+            x1=std::clamp(x1,0.0f,416.0f);y1=std::clamp(y1,0.0f,416.0f);
+            x2=std::clamp(x2,0.0f,416.0f);y2=std::clamp(y2,0.0f,416.0f);
             if(x2<=x1||y2<=y1)continue;
+            ++stats.validBoxRows;
             detections.push_back({x1,y1,x2,y2,score,cls});
         }
+        if(!std::isfinite(topScore))topScore=0.0f;
 
         const auto t3=clock::now();
         stats.preprocessMs=std::chrono::duration<double,std::milli>(t1-t0).count();

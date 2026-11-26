@@ -1,6 +1,6 @@
-# CSAssist V1.37.0 — Independent crosshair worker, uncapped default inference and simplified controls
+# CSAssist V1.38.0 — D3D11 remote-context correction and detection diagnostics
 
-See [V1.37 guide](V1.37.0-Guide.md). Crosshair tracking now runs on its own latest-frame worker, missing reticles fall back to ROI center, default idle/active inference caps are 180 FPS with adaptive limiting off, resource settings are simplified, numeric controls have fine step buttons, and calibration is documented as an optional offline simulator.
+See [V1.38 guide](V1.38.0-Guide.md). Corrects OpenVINO's D3D11 remote context to use the documented D3DContext API rather than passing an ID3D11Device through VA_SHARED, and adds per-stage model-output diagnostics.
 
 # CSAssist V1.36.0 — Diagnostics and reliability
 

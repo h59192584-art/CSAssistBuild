@@ -397,8 +397,10 @@ class Engine {
     double inferenceMaxMs=0,inferenceFrameAgeMs=0,inferenceEndAgeMs=0;
     float latestTopScore=0;
     float latestInputMean=0,latestInputMax=0,latestOutputAbsMax=0;
-    std::array<float,6> latestRawRow0{};
+    std::array<float,6> latestRawRow0{},latestBestCandidate{};
     int latestDetectionCount=0;
+    int latestFiniteScoreRows=0,latestAboveThresholdRows=0;
+    int latestValidClassRows=0,latestValidBoxRows=0,latestBestCandidateIndex=-1;
     std::atomic<bool> inferenceFailed{false};
     std::string inferenceError;
     std::vector<YoloDetection> detections;
@@ -1027,6 +1029,12 @@ class Engine {
                         latestInputMax=stats.inputMax;
                         latestOutputAbsMax=stats.outputAbsMax;
                         latestRawRow0=stats.rawRow0;
+                        latestBestCandidate=stats.bestCandidate;
+                        latestBestCandidateIndex=stats.bestCandidateIndex;
+                        latestFiniteScoreRows=stats.finiteScoreRows;
+                        latestAboveThresholdRows=stats.aboveThresholdRows;
+                        latestValidClassRows=stats.validClassRows;
+                        latestValidBoxRows=stats.validBoxRows;
                         latestDetectionCount=stats.detectionCount;
                         inferenceEndAgeMs=endAge;
                     }
@@ -1666,7 +1674,8 @@ public:
         int compOver12=0,detCount=0;
         uint64_t skipped=readbackSkipped.load();
         float topScore=0;
-        std::array<float,6> rawRow0{};
+        std::array<float,6> rawRow0{},bestCandidate{};
+        int finiteScoreRows=0,aboveThresholdRows=0,validClassRows=0,validBoxRows=0,bestCandidateIndex=-1;
         const auto now=std::chrono::steady_clock::now();
         static auto integritySampleAt=std::chrono::steady_clock::time_point{};
         static DWORD foregroundPidCache=0,foregroundIntegrityCache=0xFFFFFFFFu,hostIntegrityCache=0xFFFFFFFFu;
@@ -1693,7 +1702,10 @@ public:
                 ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
             readbackAge=readbackAgeMs;
             inputMean=latestInputMean;inputMax=latestInputMax;outputAbsMax=latestOutputAbsMax;
-            rawRow0=latestRawRow0;
+            rawRow0=latestRawRow0;bestCandidate=latestBestCandidate;
+            finiteScoreRows=latestFiniteScoreRows;aboveThresholdRows=latestAboveThresholdRows;
+            validClassRows=latestValidClassRows;validBoxRows=latestValidBoxRows;
+            bestCandidateIndex=latestBestCandidateIndex;
             cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
             for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
             for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
@@ -1876,6 +1888,11 @@ public:
                 <<" | OutputAbsMax="<<outputAbsMax
                 <<" | Detections="<<detCount
                 <<" | TopScore="<<std::setprecision(5)<<topScore
+                <<" | ScoreRowsFinite/AboveThr="<<finiteScoreRows<<"/"<<aboveThresholdRows
+                <<" | ClassRowsValid/BoxRowsValid="<<validClassRows<<"/"<<validBoxRows
+                <<" | BestCandidateIndex="<<bestCandidateIndex
+                <<" | BestCandidate=["<<bestCandidate[0]<<","<<bestCandidate[1]<<","<<bestCandidate[2]<<","
+                    <<bestCandidate[3]<<","<<bestCandidate[4]<<","<<bestCandidate[5]<<"]"
                 <<" | RawRow0=["<<rawRow0[0]<<","<<rawRow0[1]<<","<<rawRow0[2]<<","
                     <<rawRow0[3]<<","<<rawRow0[4]<<","<<rawRow0[5]<<"]"
                 <<" | CaptureMode="<<captureModeName
