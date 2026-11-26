@@ -1,3 +1,7 @@
+# V1.41.0 — OpenVINO external input precision A/B
+
+FP32 remains the default; optional FP16 external tensor, fixed read-only A/B configuration, and desktop WGC interval control. See [V1.41.0 guide](V1.41.0-Guide.md).
+
 # CSAssist V1.40.0 — End-to-end output timing, WGC cadence A/B and frame-rate-stable prediction
 
 V1.40 is based on V1.39.0 and keeps the LEGACY_1271 capture/readback path, EVENT dispatch, one-request inference and existing output queue semantics. It adds QPC-based WGC frame timestamps, callback-delivery lag and frame-gap percentiles, host-side capture-to-MAKCU WriteFile timing, a selectable WGC MinUpdateInterval test value, and a time-normalized target-velocity EMA. The velocity filter preserves its previous response at 100 Hz; no default PID gains, smoothing, prediction horizon, WGC buffer count, model backend, or MAKCU queue behavior are changed. See [V1.40.0 guide](V1.40.0-Guide.md). This is a measurement and controlled-A/B build, not a claim that the user's B580 has already achieved single-digit latency.

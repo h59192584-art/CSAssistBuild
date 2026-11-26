@@ -1,6 +1,7 @@
 #pragma once
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
+#include <openvino/preprocess/pre_post_process.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/intel_gpu/properties.hpp>
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
@@ -30,6 +31,7 @@ class OpenVinoDetector {
         std::vector<int> xMap;
         std::vector<int> yMap;
         std::vector<float> outputFloat;
+        std::vector<float> inputScratch;
         ov::Tensor hostInput;
         ov::Tensor remoteInput;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
@@ -41,6 +43,7 @@ class OpenVinoDetector {
     int activeRequests_=1;
     bool asyncMode_=false;
     int inputSize_=416;
+    ov::element::Type inputType_=ov::element::f32;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -48,7 +51,7 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32") {
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {
@@ -92,7 +95,7 @@ public:
         }
 
         std::cout<<"[OpenVINO] Reading ONNX model with Unicode-safe filesystem path..."<<std::endl;
-        const auto model=core_.read_model(modelPath);
+        auto model=core_.read_model(modelPath);
         if(model->inputs().size()!=1 || model->outputs().size()!=1)
             throw std::runtime_error("Expected one input and one output");
         const auto inputShape=model->input().get_shape();
@@ -103,8 +106,22 @@ public:
             throw std::runtime_error("Unsupported OpenVINO input. V1.29 supports fixed square FP32 [1,3,S,S] where S is 256, 320, or 416.");
         if(outputShape.size()!=3 || outputShape[0]!=1 || outputShape[1]<=0 || outputShape[2]!=6)
             throw std::runtime_error("Unsupported OpenVINO output. Expected [1,N,6].");
-        if(model->input().get_element_type()!=ov::element::f32)
-            throw std::runtime_error("Model input is not FP32; do not reinterpret it");
+        const auto originalType=model->input().get_element_type();
+        if(originalType!=ov::element::f32&&originalType!=ov::element::f16)
+            throw std::runtime_error("Model input must be FP32 or FP16");
+        if(inputPrecision!="fp32"&&inputPrecision!="fp16")
+            throw std::runtime_error("Input precision must be fp32 or fp16");
+        inputType_=inputPrecision=="fp16"?ov::element::f16:ov::element::f32;
+        if(sharedDevice&&inputType_!=ov::element::f32)
+            throw std::runtime_error("Remote input currently supports only FP32");
+        if(inputType_!=originalType) {
+            ov::preprocess::PrePostProcessor ppp(model);
+            ppp.input().tensor().set_element_type(inputType_);
+            ppp.input().preprocess().convert_element_type(originalType);
+            model=ppp.build();
+        }
+        std::cout<<"[OpenVINO] OriginalInputType="<<originalType.get_type_name()
+            <<" | ExternalInputType="<<inputType_.get_type_name()<<std::endl;
         inputSize_=static_cast<int>(inputShape[2]);
         outputRows_=static_cast<int>(outputShape[1]);
         size_t quantOps=0;
@@ -171,13 +188,15 @@ public:
         for(int i=0;i<activeRequests_;++i) {
             requests_.push_back(compiled_.create_infer_request());
             auto& request=requests_.back();
-            if(request.get_input_tensor().get_element_type()!=ov::element::f32)
-                throw std::runtime_error("Compiled model input is not FP32");
+            if(request.get_input_tensor().get_element_type()!=inputType_)
+                throw std::runtime_error("Compiled model input type does not match requested input precision");
             const auto compiledOutputShape=request.get_output_tensor().get_shape();
             if(compiledOutputShape.size()!=3 || compiledOutputShape[0]!=1 ||
                compiledOutputShape[1]!=static_cast<size_t>(outputRows_) || compiledOutputShape[2]!=6)
                 throw std::runtime_error("Compiled output tensor does not match [1,N,6]");
-            workers_[static_cast<size_t>(i)].hostInput=ov::Tensor(ov::element::f32,ov::Shape{1,3,static_cast<size_t>(inputSize_),static_cast<size_t>(inputSize_)});
+            workers_[static_cast<size_t>(i)].hostInput=ov::Tensor(inputType_,ov::Shape{1,3,static_cast<size_t>(inputSize_),static_cast<size_t>(inputSize_)});
+            if(inputType_==ov::element::f16)
+                workers_[static_cast<size_t>(i)].inputScratch.resize(static_cast<size_t>(inputSize_)*inputSize_*3);
             request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
@@ -185,12 +204,15 @@ public:
             " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
+        provider_+=" [INPUT="+std::string(inputPrecisionName())+"]";
         provider_+=asyncMode_?" [ASYNC-CALLBACK]":" [SYNC]";
         if(sharedDevice)provider_+=" [D3D11-CONTEXT]";
         try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
-            std::fill_n(input.data<float>(),static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
+            const size_t count=static_cast<size_t>(inputSize_)*inputSize_*3;
+            if(inputType_==ov::element::f16)std::fill_n(input.data<ov::float16>(),count,ov::float16(0.0f));
+            else std::fill_n(input.data<float>(),count,0.0f);
             for(int warm=0;warm<3;++warm)requests_[static_cast<size_t>(i)].infer();
         }
         std::cout<<"[OpenVINO] GPU model compiled; input="<<inputSize_<<"x"<<inputSize_
@@ -200,6 +222,7 @@ public:
     const std::string& provider() const { return provider_; }
     const std::string& preprocessPath() const { return preprocessPath_; }
     int inputSize() const { return inputSize_; }
+    const char* inputPrecisionName() const { return inputType_==ov::element::f16?"FP16":"FP32"; }
 
     void prepareCpu(
         const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {
@@ -226,9 +249,14 @@ public:
         worker.prepStart=clock::now();
         request.set_input_tensor(worker.hostInput);
         auto input=worker.hostInput;
+        float* dst=inputType_==ov::element::f16?worker.inputScratch.data():input.data<float>();
         preprocessBgraToNchw(
             bgra.data(),width,height,inputSize_,worker.xMap.data(),worker.yMap.data(),
-            input.data<float>(),stats.inputMean,stats.inputMax);
+            dst,stats.inputMean,stats.inputMax);
+        if(inputType_==ov::element::f16) {
+            auto* half=input.data<ov::float16>();
+            for(size_t i=0;i<worker.inputScratch.size();++i)half[i]=ov::float16(dst[i]);
+        }
         worker.inferStart=clock::now();
     }
     void bindRemote(int id,ID3D11Buffer* buffer) {

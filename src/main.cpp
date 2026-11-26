@@ -1440,7 +1440,7 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -1452,7 +1452,7 @@ public:
                 // V1.39 legacy-capture comparison: no GPU remote input is allowed.
                 if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1483,7 +1483,7 @@ public:
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
         std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
-        std::cout<<"[YOLO] Input: FP32 NCHW 1x3x"<<modelInputSize.load()<<"x"<<modelInputSize.load()
+        std::cout<<"[YOLO] Input: "<<(ovDetector?ovDetector->inputPrecisionName():"FP32")<<" NCHW 1x3x"<<modelInputSize.load()<<"x"<<modelInputSize.load()
                  <<", output 1xNx6. Detection coordinates normalized to 416x416."<<std::endl;
         auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
         if(captureWindow) {
@@ -1903,6 +1903,7 @@ public:
                 <<" | ActiveWorkers="<<inferenceWorkerCount
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
                 <<" | WGCBufferCount="<<wgcBufferCount
+                <<" | OVInputPrecision="<<(ovDetector?ovDetector->inputPrecisionName():"FP32")
                 <<" | WGCMinUpdateIntervalMs="<<wgcMinUpdateMs
                 <<" | MinUpdateIntervalSet="<<(minIntervalSet?1:0)
                 <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
@@ -2608,7 +2609,8 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false;
+        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false;
+        std::wstring ovInputPrecision=L"fp32";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -2713,6 +2715,12 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--pid-prediction"&&i+1<argc)pidSettings.predictionEnabled=(std::stoi(argv[++i])!=0);
             else if(a==L"--pid-latency-ms"&&i+1<argc)pidSettings.latencyCompMs=std::stod(argv[++i]);
             else if(a==L"--pid-max-lead"&&i+1<argc)pidSettings.maxLeadPx=std::stod(argv[++i]);
+            else if(a==L"--ov-input"&&i+1<argc) {
+                ovInputPrecision=lowerWide(argv[++i]);
+                if(ovInputPrecision!=L"fp32"&&ovInputPrecision!=L"fp16")
+                    throw std::runtime_error("--ov-input must be fp32 or fp16");
+            }
+            else if(a==L"--fixed-read-only")fixedReadOnly=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--ov-int8")ovInt8=true;
@@ -2748,7 +2756,12 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
-        if(loadRuntimeSettingsIni(runtimeConfigPath,startupBase,startupSettings,runtimeConfigError)) {
+        if(fixedReadOnly) {
+            if(assistArm||makcuTest)throw std::runtime_error("Fixed read-only test forbids device output");
+            crosshairEnable=false;
+            startupSettings.crosshairEnabled=false;
+            std::cout<<"[CONFIG] Fixed read-only test; live INI ignored; ROI="<<roi<<std::endl;
+        } else if(loadRuntimeSettingsIni(runtimeConfigPath,startupBase,startupSettings,runtimeConfigError)) {
             pidSettings=startupSettings.pid;roi=startupSettings.roi;
             crosshairEnable=startupSettings.crosshairEnabled;
             std::cout<<"[CONFIG] Loaded live parameters from "<<runtimeConfigPath.string()<<std::endl;
@@ -2858,9 +2871,9 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
-        e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.40.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision));
+        if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
+        std::cout<<"[V1.41.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
