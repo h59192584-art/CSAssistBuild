@@ -218,6 +218,8 @@ class Engine {
     bool minIntervalSet=false;
     std::mutex mtx;
     std::shared_ptr<const std::vector<uint8_t>> pixels;
+    std::mutex framePoolMtx;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> frameBufferPool;
     int pw=0,ph=0,fw=0,fh=0;
     double fps=0,ms=0,callbackWorkMs=0;
     struct TimingSample {
@@ -254,6 +256,11 @@ class Engine {
     std::chrono::steady_clock::time_point inferenceCapturedAt{};
     std::chrono::steady_clock::time_point inferenceDispatchedAt{};
     std::atomic<uint64_t> inferenceFrameOverwrites{0};
+    std::atomic<uint64_t> inferenceRateSkipped{0};
+    std::atomic<int> idleInferenceFps{15},activeInferenceFps{60},currentInferenceCapFps{15};
+    std::mutex inferenceRateMtx;
+    std::chrono::steady_clock::time_point lastInferenceRateDispatch{};
+    bool lastInferenceRateHotkey=false;
     std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
@@ -324,6 +331,7 @@ class Engine {
     PidSettings runtimePidSettings;
     std::thread runtimeConfigThread;
     std::filesystem::path runtimeConfigPath;
+    CrosshairSettings runtimeCrosshairSettings{};
     std::atomic<int> modelInputSize{416};
     int lastPidTargetClass=-1;
     double lastPidTargetX=0.0,lastPidTargetY=0.0;
@@ -386,12 +394,26 @@ class Engine {
                         base.pid=runtimeSettingsSnapshot();
                         base.roi=roi();
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
+                        {
+                            std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
+                            base.crosshair=runtimeCrosshairSettings;
+                        }
                         RuntimeSettingsFile next;
                         std::string error;
                         if(loadRuntimeSettingsIni(runtimeConfigPath,base,next,error)) {
                             {
                                 std::lock_guard<std::mutex> lock(settingsMtx);
                                 runtimePidSettings=next.pid;
+                            }
+                            idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
+                            activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
+                            {
+                                std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
+                                runtimeCrosshairSettings=next.crosshair;
+                                if(crosshairTracker) {
+                                    crosshairTracker->setSettings(next.crosshair);
+                                    crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
+                                }
                             }
                             {
                                 std::lock_guard<std::mutex> motionLock(motionMtx);
@@ -406,7 +428,9 @@ class Engine {
                                 setCrosshairEnabled(next.crosshairEnabled);
                             std::cout<<"[CONFIG] Live settings applied | ROI="<<roi()
                                      <<" | prediction="<<(next.pid.predictionEnabled?"ON":"OFF")
-                                     <<" | crosshair="<<(next.crosshairEnabled?"ON":"OFF")<<std::endl;
+                                     <<" | crosshair="<<(next.crosshairEnabled?"ON":"OFF")
+                                     <<" | inference FPS idle/active="<<next.idleInferenceFps<<"/"<<next.activeInferenceFps
+                                     <<" | crosshair mode="<<next.crosshair.colorMode<<std::endl;
                         } else {
                             std::cerr<<"[CONFIG] Live update rejected; previous settings kept: "<<error<<std::endl;
                         }
@@ -498,11 +522,25 @@ class Engine {
             InvalidateRect(wnd,nullptr,FALSE);
     }
 
+    std::shared_ptr<std::vector<uint8_t>> acquireFrameBuffer(size_t bytes) {
+        std::lock_guard<std::mutex> lock(framePoolMtx);
+        for(auto& buffer:frameBufferPool) {
+            if(buffer.use_count()==1) {
+                buffer->resize(bytes);
+                return buffer;
+            }
+        }
+        auto buffer=std::make_shared<std::vector<uint8_t>>();
+        buffer->resize(bytes);
+        frameBufferPool.push_back(buffer);
+        return buffer;
+    }
+
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
-            std::vector<uint8_t> out;
+            std::shared_ptr<std::vector<uint8_t>> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
@@ -541,9 +579,9 @@ class Engine {
                             slots[newest].pending=false;
                             check_hresult(mapHr);
                         }
-                        out.resize(static_cast<size_t>(tw)*th*4);
+                        out=acquireFrameBuffer(static_cast<size_t>(tw)*th*4);
                         for(UINT row=0;row<th;++row)
-                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
+                            std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
@@ -559,7 +597,7 @@ class Engine {
                     const auto completedAt=clock::now();
                     const double age=std::chrono::duration<double,std::milli>(
                         completedAt-capturedAt).count();
-                    auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
+                    std::shared_ptr<const std::vector<uint8_t>> frameData=std::move(out);
                     bool published=false;
                     {
                         std::lock_guard<std::mutex> lock(mtx);
@@ -584,19 +622,9 @@ class Engine {
                         }
                     }
                     if(published) {
-                        if(eventDispatch) {
-                            {
-                                std::lock_guard<std::mutex> lock(inferenceMtx);
-                                if(pendingInference)++inferenceFrameOverwrites;
-                                inferencePixels=frameData;
-                                inferenceWidth=static_cast<int>(completedWidth);
-                                inferenceHeight=static_cast<int>(completedHeight);
-                                inferenceCapturedAt=capturedAt;
-                                inferenceDispatchedAt=completedAt;
-                                pendingInference=true;
-                            }
-                            inferenceCv.notify_one();
-                        }
+                        if(eventDispatch)
+                            enqueueInferenceFrame(frameData,static_cast<int>(completedWidth),
+                                static_cast<int>(completedHeight),capturedAt,completedAt);
                         requestPreview();
                     }
                 }
@@ -619,6 +647,44 @@ class Engine {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+    }
+
+    bool allowInferenceDispatch() {
+        using clock=std::chrono::steady_clock;
+        const bool active=assistHotkeyDown.load(std::memory_order_acquire);
+        const int cap=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
+            idleInferenceFps.load(std::memory_order_acquire),1,180);
+        currentInferenceCapFps.store(cap,std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(inferenceRateMtx);
+        if(active!=lastInferenceRateHotkey) {
+            lastInferenceRateHotkey=active;
+            lastInferenceRateDispatch={};
+        }
+        const auto now=clock::now();
+        const auto interval=std::chrono::duration_cast<clock::duration>(
+            std::chrono::duration<double>(1.0/static_cast<double>(cap)));
+        if(lastInferenceRateDispatch.time_since_epoch().count()!=0 && now-lastInferenceRateDispatch<interval) {
+            inferenceRateSkipped.fetch_add(1,std::memory_order_relaxed);
+            return false;
+        }
+        lastInferenceRateDispatch=now;
+        return true;
+    }
+    void enqueueInferenceFrame(const std::shared_ptr<const std::vector<uint8_t>>& frame,
+        int width,int height,std::chrono::steady_clock::time_point capturedAt,
+        std::chrono::steady_clock::time_point dispatchedAt) {
+        if(!frame||frame->empty()||!allowInferenceDispatch())return;
+        {
+            std::lock_guard<std::mutex> lock(inferenceMtx);
+            if(pendingInference)++inferenceFrameOverwrites;
+            inferencePixels=frame;
+            inferenceWidth=width;
+            inferenceHeight=height;
+            inferenceCapturedAt=capturedAt;
+            inferenceDispatchedAt=dispatchedAt;
+            pendingInference=true;
+        }
+        inferenceCv.notify_one();
     }
 
     void schedulerLoop() {
@@ -654,21 +720,7 @@ class Engine {
                     consumerSamples.pop_front();
             }
 
-            if(fresh) {
-                {
-                    std::lock_guard<std::mutex> lock(inferenceMtx);
-                    // If inference is still busy, overwrite the pending frame
-                    // with the newest one instead of queuing stale images.
-                    if(pendingInference)++inferenceFrameOverwrites;
-                    inferencePixels=framePixels;
-                    inferenceWidth=frameW;
-                    inferenceHeight=frameH;
-                    inferenceCapturedAt=capturedAt;
-                    inferenceDispatchedAt=clock::now();
-                    pendingInference=true;
-                }
-                inferenceCv.notify_one();
-            }
+            if(fresh)enqueueInferenceFrame(framePixels,frameW,frameH,capturedAt,clock::now());
 
             const auto after=clock::now();
             if(timer && next>after) {
@@ -728,7 +780,7 @@ class Engine {
                 const PidSettings cfg=runtimeSettingsSnapshot();
 
                 // Update the independent crosshair tracker only for monotonically newer frames.
-                // WGC readback is BGRA; the supplied HSV tracker consumes packed BGR.
+                // WGC readback is BGRA; the V1.29 tracker reads it directly.
                 bool crosshairReady=!crosshairEnabled.load(std::memory_order_acquire);
                 bool crosshairFrameAligned=true;
                 // Detector coordinates are always 416x416; WGC ROI may be 256/320/416.
@@ -737,16 +789,9 @@ class Engine {
                     std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
                     if(capturedAt>crosshairLastCapturedAt) {
                         const auto crosshairStart=clock::now();
-                        std::vector<uint8_t> bgrPixels(static_cast<size_t>(frameW)*frameH*3);
-                        const uint8_t* bgra=framePixels->data();
-                        const size_t pixelCount=static_cast<size_t>(frameW)*frameH;
-                        for(size_t pi=0;pi<pixelCount;++pi) {
-                            bgrPixels[pi*3+0]=bgra[pi*4+0];
-                            bgrPixels[pi*3+1]=bgra[pi*4+1];
-                            bgrPixels[pi*3+2]=bgra[pi*4+2];
-                        }
+                        // Read WGC BGRA directly; the tracker scans only its local search patch.
                         double cx=frameW*0.5,cy=frameH*0.5;
-                        crosshairTracker->update(bgrPixels.data(),frameW,frameH,cx,cy);
+                        crosshairTracker->updateBgra(framePixels->data(),frameW,frameH,cx,cy);
                         crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
                         crosshairSampleH.store(crosshairTracker->sampleHue(),std::memory_order_relaxed);
                         crosshairSampleS.store(crosshairTracker->sampleSaturation(),std::memory_order_relaxed);
@@ -1103,7 +1148,8 @@ public:
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
-        bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers) {
+        bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -1112,7 +1158,7 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                native->initialize(modelPath,ovWorkers);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1132,6 +1178,11 @@ public:
             preprocessPathName=detector->preprocessPath();
             modelInputSize.store(detector->inputSize(),std::memory_order_relaxed);
         }
+        const int actualModelSize=modelInputSize.load(std::memory_order_relaxed);
+        if(actualModelSize!=256&&actualModelSize!=320&&actualModelSize!=416)
+            throw std::runtime_error("V1.29 supports only fixed ONNX input sizes 256, 320, or 416.");
+        if(expectedModelSize!=0&&actualModelSize!=expectedModelSize)
+            throw std::runtime_error("Selected model size does not match the ONNX input shape. Select the matching 256/320/416 profile.");
         std::cout<<"[YOLO] Model: "<<wideToUtf8(modelPath.wstring())<<std::endl;
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
@@ -1243,10 +1294,16 @@ public:
                  <<" | PID shared with UDP backend"
                  <<" | serial worker=ON"<<std::endl;
     }
+    void configureRuntimeDefaults(const RuntimeSettingsFile& settings) {
+        idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
+        activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
+        runtimeCrosshairSettings=settings.crosshair;
+    }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
         crosshairConfigPath=configPath;
         crosshairTracker=std::make_unique<CrosshairTracker>();
         crosshairTracker->initialize(configPath);
+        crosshairTracker->setSettings(runtimeCrosshairSettings);
         crosshairTracker->setEnabled(enabled);
         crosshairEnabled.store(enabled,std::memory_order_release);
         crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
@@ -1473,6 +1530,8 @@ public:
             perfLine<<"[PERF] WGCFrame/s="<<frameCount
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
+                <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
+                <<" | InferenceRateSkipped="<<inferenceRateSkipped.load(std::memory_order_relaxed)
                 <<" | "<<(eventDispatch?"EventFrame/s=":"PollTick/s=")<<consumerCount
                 <<" | Fresh/Reuse="<<freshCount<<"/"<<reuseCount
                 <<" | InferInputAge="<<std::fixed<<std::setprecision(2)<<inferAge<<"ms"
@@ -2138,7 +2197,8 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2;
+        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
+        std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         uint32_t makcuBaud=0;
@@ -2164,6 +2224,21 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--offset-x"&&i+1<argc)ox=std::stoi(argv[++i]);
             else if(a==L"--offset-y"&&i+1<argc)oy=std::stoi(argv[++i]);
             else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
+            else if(a==L"--model-size"&&i+1<argc) {
+                expectedModelSize=std::stoi(argv[++i]);
+                if(expectedModelSize!=256&&expectedModelSize!=320&&expectedModelSize!=416)
+                    throw std::runtime_error("--model-size must be 256, 320, or 416");
+            }
+            else if(a==L"--ov-queue-priority"&&i+1<argc) {
+                ovQueuePriority=lowerWide(argv[++i]);
+                if(ovQueuePriority!=L"low"&&ovQueuePriority!=L"medium"&&ovQueuePriority!=L"high")
+                    throw std::runtime_error("--ov-queue-priority must be low, medium, or high");
+            }
+            else if(a==L"--ov-queue-throttle"&&i+1<argc) {
+                ovQueueThrottle=lowerWide(argv[++i]);
+                if(ovQueueThrottle!=L"low"&&ovQueueThrottle!=L"medium"&&ovQueueThrottle!=L"high")
+                    throw std::runtime_error("--ov-queue-throttle must be low, medium, or high");
+            }
             else if(a==L"--cpu")cpu=true;
             else if(a==L"--no-preview")noPreview=true;
             else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
@@ -2326,6 +2401,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
+        e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
@@ -2349,9 +2425,10 @@ int wmain(int argc,wchar_t** argv) {
             }
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
-            modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers);
+            modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle));
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.28.0] Live runtime config + seven-class aim points + timestamp prediction + adaptive PID + crosshair calibration + dynamic model input size"
+        std::cout<<"[V1.29.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

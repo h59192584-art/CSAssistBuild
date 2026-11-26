@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair]
   workflow_dispatch:
 jobs:
   build:
@@ -82,7 +82,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run V1.28.0 PID, live-config and crosshair regression tests
+      - name: Run V1.29.0 PID, live-config, resource-cap and HSV/RGB crosshair regression tests
         shell: pwsh
         run: |
           ctest --test-dir build -C Release --output-on-failure
@@ -137,16 +137,16 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V1.28.0 - Windows 11 x64
+          CSAssist V1.29.0 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          The private ONNX model is not bundled. Copy your model beside Host\\WGCMonitorROI.exe before starting the Host GUI.
+          The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
           Start with Host\\00_启动主机控制台.bat. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB).
-          PID, per-class enable/priority/box-relative X/Y/confidence, ROI, crosshair enable and bounded prediction parameters can be edited while inference is running. Click 实时应用参数; the runtime_params.ini watcher applies validated settings without restarting inference.
-          Model path and inference backend are loaded at startup and require restarting inference after changing them. Compatible models use fixed FP32 [1,3,S,S] square input (S divisible by 8) and FP32 [1,N,6] output. Class IDs must match the seven labels above.
-          Start with ROI 416 and your known-good model first. A smaller model such as 320 can reduce compute, but only if you have a compatible 320x320 export; validate detection accuracy before using it.
-          Crosshair tracking is OFF by default. Enable it in the Host GUI, click 实时应用参数, then press F8 while the reticle is near the ROI center for a 1.5 second color sample. Confirm CrosshairConfigured=1 and CrosshairFound=1 and the cyan preview marker before relying on it. If tracking is not found, output is suppressed.
+          PID, per-class enable/priority/box-relative X/Y/confidence, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference.
+          Model path, model-size profile, inference backend, OpenVINO queue priority/throttle and Request count are startup settings. OpenVINO defaults to LOW queue priority and HIGH throttle hint; unsupported driver properties fall back to runtime defaults. Model input is fixed FP32 [1,3,S,S], S=256/320/416, output [1,N,6]. Class IDs must match the seven labels above.
+          Model input profiles are restricted to 256, 320, or 416. The GUI checks the selected profile against the fixed ONNX input shape; ROI is a separate capture-crop setting. Use a matching ONNX export for each profile.
+          Crosshair tracking is OFF by default. The GUI supports sampled HSV (F8), manual HSV range and manual RGB tolerance. Confirm CrosshairConfigured=1 and CrosshairFound=1 in logs before relying on it. If tracking is not found, output remains fail-closed.
           For dual-PC UDP mode, configure the receiver IPv4/port and run Receiver\\Run_Receiver_GUI.bat on the secondary PC. For direct MAKCU mode, select the USB2 COM port and test the device before enabling output. Do not run the secondary receiver in direct mode.
-          Logs are written to Host\\logs\\perf_*.txt. Review WGCFrame/s, Inference/s, InferenceP95, InferEndAge, CrosshairFound, TargetFound, and MAKCU write/expiry counters after each test.
+          Logs are written to Host\\logs\\perf_*.txt. Review WGCFrame/s, Inference/s, InferenceCapFPS, InferenceRateSkipped, InferenceP95, InferEndAge, CrosshairFound, CrosshairPixels, TargetFound, and MAKCU write/expiry counters after each test.
           Keep your V1.27.2 package for rollback. The model and personal device configuration are not included in this package.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
@@ -211,7 +211,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
-      - name: Stage V1.28.0 host/receiver UI and source archive
+      - name: Stage V1.29.0 host/receiver UI and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -233,7 +233,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.28.0-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.29.0-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -244,18 +244,18 @@ jobs:
           Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.28.0-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.29.0-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.28.0-Complete-Build
+          name: CSAssist-V1.29.0-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V1.28.0 source archive
+      - name: Upload V1.29.0 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.28.0-Source
-          path: CSAssist-V1.28.0-Source.zip
+          name: CSAssist-V1.29.0-Source
+          path: CSAssist-V1.29.0-Source.zip
           if-no-files-found: error

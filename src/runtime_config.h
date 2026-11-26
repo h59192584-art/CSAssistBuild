@@ -1,5 +1,6 @@
 #pragma once
 #include "pid_udp.h"
+#include "crosshair_detector.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -12,6 +13,9 @@ struct RuntimeSettingsFile {
     PidSettings pid;
     int roi=416;
     bool crosshairEnabled=false;
+    int idleInferenceFps=15;
+    int activeInferenceFps=60;
+    CrosshairSettings crosshair;
 };
 
 namespace runtime_config_detail {
@@ -82,6 +86,21 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     auto b=[&](const char* key,bool& v){return parseBool(values,std::string("global.")+key,v);};
     auto pb=[&](const char* key,bool& v){return parseBool(values,std::string("pid.")+key,v);};
     if(!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
+       !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,60)||
+       !parseInt(values,"global.active_inference_fps",candidate.activeInferenceFps,1,180)||
+       !parseInt(values,"crosshair.mode",candidate.crosshair.colorMode,0,2)||
+       !parseInt(values,"crosshair.search_radius",candidate.crosshair.searchRadius,4,200)||
+       !parseInt(values,"crosshair.min_pixels",candidate.crosshair.minPixels,1,100)||
+       !parseInt(values,"crosshair.h_min",candidate.crosshair.hMin,0,179)||
+       !parseInt(values,"crosshair.h_max",candidate.crosshair.hMax,0,179)||
+       !parseInt(values,"crosshair.s_min",candidate.crosshair.sMin,0,255)||
+       !parseInt(values,"crosshair.s_max",candidate.crosshair.sMax,0,255)||
+       !parseInt(values,"crosshair.v_min",candidate.crosshair.vMin,0,255)||
+       !parseInt(values,"crosshair.v_max",candidate.crosshair.vMax,0,255)||
+       !parseInt(values,"crosshair.rgb_r",candidate.crosshair.rgbR,0,255)||
+       !parseInt(values,"crosshair.rgb_g",candidate.crosshair.rgbG,0,255)||
+       !parseInt(values,"crosshair.rgb_b",candidate.crosshair.rgbB,0,255)||
+       !parseInt(values,"crosshair.rgb_tolerance",candidate.crosshair.rgbTolerance,0,442)||
        !d("kp_x",candidate.pid.kpX,-1000,1000)||!d("ki_x",candidate.pid.kiX,-1000,1000)||
        !d("kd_x",candidate.pid.kdX,-1000,1000)||!d("kp_y",candidate.pid.kpY,-1000,1000)||
        !d("ki_y",candidate.pid.kiY,-1000,1000)||!d("kd_y",candidate.pid.kdY,-1000,1000)||
@@ -95,7 +114,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("max_lead_px",candidate.pid.maxLeadPx,0,64)||
        !d("velocity_alpha",candidate.pid.velocityAlpha,0.01,1)||
        !d("max_target_speed",candidate.pid.maxTargetSpeed,50,10000)) {
-        error="A global/PID value in runtime_params.ini is outside its valid range";return false;
+        error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
+    }
+    if(candidate.crosshair.sMin>candidate.crosshair.sMax||
+       candidate.crosshair.vMin>candidate.crosshair.vMax) {
+        error="Crosshair S/V minimum must not exceed maximum";return false;
     }
     for(size_t classId=0;classId<candidate.pid.classes.size();++classId) {
         auto& c=candidate.pid.classes[classId];

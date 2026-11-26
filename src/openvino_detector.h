@@ -2,6 +2,7 @@
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
 #include <openvino/runtime/properties.hpp>
+#include <openvino/runtime/intel_gpu/properties.hpp>
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -31,10 +32,26 @@ class OpenVinoDetector {
     int inputSize_=416;
     int outputRows_=300;
     std::string precisionName_="AUTO";
+    std::string queuePriorityName_="LOW";
+    std::string queueThrottleName_="HIGH";
     float confidenceThreshold_=0.01f;
 public:
-    void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1) {
+    void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
+        const std::string& queuePriority="low",const std::string& queueThrottle="high") {
         activeRequests_=std::clamp(requestedWorkers,1,2);
+        const auto toPriority=[](const std::string& value) {
+            if(value=="low")return ov::hint::Priority::LOW;
+            if(value=="high")return ov::hint::Priority::HIGH;
+            return ov::hint::Priority::MEDIUM;
+        };
+        const auto toThrottle=[](const std::string& value) {
+            if(value=="low")return ov::intel_gpu::hint::ThrottleLevel::LOW;
+            if(value=="medium")return ov::intel_gpu::hint::ThrottleLevel::MEDIUM;
+            return ov::intel_gpu::hint::ThrottleLevel::HIGH;
+        };
+        const auto gpuQueuePriority=toPriority(queuePriority);
+        const auto gpuQueueThrottle=toThrottle(queueThrottle);
+        queuePriorityName_=queuePriority;queueThrottleName_=queueThrottle;
         if(!std::filesystem::exists(modelPath))
             throw std::runtime_error("Model file not found. Check that cs1.6-26s-416-fp16.onnx is beside WGCMonitorROI.exe.");
         std::cout << "[OpenVINO] Available devices:";
@@ -69,9 +86,9 @@ public:
         const auto inputShape=model->input().get_shape();
         const auto outputShape=model->output().get_shape();
         if(inputShape.size()!=4 || inputShape[0]!=1 || inputShape[1]!=3 ||
-           inputShape[2]!=inputShape[3] || inputShape[2]<64 || inputShape[2]>1024 ||
-           (inputShape[2]%8)!=0)
-            throw std::runtime_error("Unsupported OpenVINO input. Expected fixed square FP32 [1,3,S,S], S divisible by 8.");
+           inputShape[2]!=inputShape[3] ||
+           (inputShape[2]!=256 && inputShape[2]!=320 && inputShape[2]!=416))
+            throw std::runtime_error("Unsupported OpenVINO input. V1.29 supports fixed square FP32 [1,3,S,S] where S is 256, 320, or 416.");
         if(outputShape.size()!=3 || outputShape[0]!=1 || outputShape[1]<=0 || outputShape[2]!=6)
             throw std::runtime_error("Unsupported OpenVINO output. Expected [1,N,6].");
         if(model->input().get_element_type()!=ov::element::f32)
@@ -88,29 +105,66 @@ public:
         std::cout<<"[OpenVINO] Compiling GPU model with "<<activeRequests_
             <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
             <<" hint..."<<std::endl;
-        auto compileWithPrecision=[&](bool forceFp16) {
+        auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
             if(activeRequests_==2) {
-                if(forceFp16)compiled_=core_.compile_model(model,"GPU",
+                if(forceFp16&&applyQueueHints)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::inference_precision(ov::element::f16),
+                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)),
+                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
+                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
+                else if(forceFp16)compiled_=core_.compile_model(model,"GPU",
                     ov::hint::performance_mode(mode),
                     ov::hint::inference_precision(ov::element::f16),
                     ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+                else if(applyQueueHints)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)),
+                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
+                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
                 else compiled_=core_.compile_model(model,"GPU",
                     ov::hint::performance_mode(mode),
                     ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
             } else {
-                if(forceFp16)compiled_=core_.compile_model(model,"GPU",
+                if(forceFp16&&applyQueueHints)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::hint::inference_precision(ov::element::f16),
+                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
+                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
+                else if(forceFp16)compiled_=core_.compile_model(model,"GPU",
                     ov::hint::performance_mode(mode),
                     ov::hint::inference_precision(ov::element::f16));
+                else if(applyQueueHints)compiled_=core_.compile_model(model,"GPU",
+                    ov::hint::performance_mode(mode),
+                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
+                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
                 else compiled_=core_.compile_model(model,"GPU",ov::hint::performance_mode(mode));
             }
         };
+        bool queueHintsApplied=true;
         try {
-            compileWithPrecision(true);
+            compileWithOptions(true,true);
             precisionName_="FP16 hint";
-        } catch(const std::exception& e) {
-            std::cout<<"[OpenVINO] FP16 hint rejected; retrying AUTO precision: "<<e.what()<<std::endl;
-            compileWithPrecision(false);
-            precisionName_="AUTO fallback";
+        } catch(const std::exception& first) {
+            std::cout<<"[OpenVINO] FP16/queue hints rejected: "<<first.what()<<std::endl;
+            try {
+                compileWithOptions(true,false);
+                precisionName_="FP16 hint";queueHintsApplied=false;
+            } catch(const std::exception& second) {
+                std::cout<<"[OpenVINO] FP16 hint rejected without queue properties: "<<second.what()<<std::endl;
+                try {
+                    compileWithOptions(false,true);
+                    precisionName_="AUTO fallback";
+                } catch(const std::exception& third) {
+                    std::cout<<"[OpenVINO] Queue properties unavailable; retrying default GPU properties: "<<third.what()<<std::endl;
+                    compileWithOptions(false,false);
+                    precisionName_="AUTO fallback";queueHintsApplied=false;
+                }
+            }
+        }
+        if(!queueHintsApplied) {
+            queuePriorityName_="runtime-default";
+            queueThrottleName_="runtime-default";
         }
         requests_.reserve(static_cast<size_t>(activeRequests_));
         workers_.resize(static_cast<size_t>(activeRequests_));
@@ -126,7 +180,8 @@ public:
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
         provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
-            " ("+std::to_string(activeRequests_)+" req, "+precisionName_+", "+
+            " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
+            ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();

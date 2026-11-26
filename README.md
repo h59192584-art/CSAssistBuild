@@ -1,4 +1,4 @@
-# CSAssist V1.28.0 — Live Settings, Seven Classes, Prediction, Dynamic Model Input
+# CSAssist V1.29.0 — B580 Resource Control, 256/320/416 Profiles, HSV/RGB Crosshair
 
 V1.28.0 is an incremental update built on V1.27.2. The native WGC capture, newest-frame mailbox, OpenVINO/DirectML backends, MAKCU serial queue and existing output path are retained.
 
@@ -172,3 +172,12 @@ V1.26 adds a selectable output backend while preserving the V1.25 UDP path.
 - Actual hardware/firmware validation remains required. Auto detection is based on the official text identity response; firmware variants with non-standard replies may require a fixed baud selection or protocol adjustment.
 
 Recommended first test: leave output mode at UDP until ready, then stop V1.25/V1.26 and the receiver, connect all three MAKCU ports as above, select MAKCU + Auto + the USB2 COM port, click Test Output Device, and only then start inference with the normal hotkey. Keep V1.25 available for rollback.
+
+## V1.29.0 updates
+
+- Restricts fixed ONNX input profiles to 256 / 320 / 416 and validates the selected profile against the model input shape.
+- Adds Intel GPU OpenVINO queue priority and throttle hints with a fallback to default GPU properties if unsupported.
+- Adds idle/active inference FPS caps (15/60 FPS defaults), applied through the live INI watcher while keeping a one-slot latest-frame mailbox.
+- Adds sampled HSV, manual HSV range and manual RGB crosshair modes, including hue wrap, local connected-component clustering, and direct WGC BGRA processing without a full-frame BGR conversion buffer.
+- Adds a reusable WGC readback frame-buffer pool.
+- See `docs/V1.29.0_使用与调参指南.md` for setup, tuning, validation and known limitations.
