@@ -1,3 +1,7 @@
+# CSAssist V1.35.0 — Read-only performance measurement
+
+See [V1.35 guide](V1.35.0-Guide.md). Timestamped measurement windows, diagnostics, software-only calibration inputs and quality checks. Physical device response is not inferred from software timings.
+
 # CSAssist V1.34.0 — Offline calibration laboratory
 
 See [V1.34 guide](V1.34.0-Guide.md). Offline bounded parameter search, independent simulated validation, optional external bench CSV identification, reports and draft profiles. No capture or device output during calibration.

@@ -241,6 +241,7 @@ class Engine {
         double inferenceMs;
         double postprocessMs;
         double dispatchWaitMs;
+        double resultAgeMs;
     };
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
@@ -907,7 +908,7 @@ class Engine {
                     }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
-                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs});
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge});
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
                         inferenceSamples.pop_front();
@@ -1662,7 +1663,7 @@ public:
                 for(const auto& sample:inferenceRunSamples)
                     if(sample.when>=cutoff)recentSamples.push_back(sample);
             }
-            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes;
+            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
             prepTimes.reserve(recentSamples.size());
             runTimes.reserve(recentSamples.size());
             postTimes.reserve(recentSamples.size());
@@ -1672,6 +1673,7 @@ public:
                 runTimes.push_back(sample.inferenceMs);
                 postTimes.push_back(sample.postprocessMs);
                 dispatchWaitTimes.push_back(sample.dispatchWaitMs);
+                resultAgeTimes.push_back(sample.resultAgeMs);
             }
             auto percentile=[](std::vector<double> values,double q) {
                 if(values.empty())return 0.0;
@@ -1717,7 +1719,17 @@ public:
                 }
             }
             std::ostringstream perfLine;
+            static uint64_t perfSequence=0;
             perfLine<<"[PERF] WGCFrame/s="<<frameCount
+                <<" | PerfTickMs="<<GetTickCount64()
+                <<" | PerfSequence="<<++perfSequence
+                <<" | CaptureRoi="<<roi()
+                <<" | RunSamples="<<recentSamples.size()
+                <<" | ResultAgeP50="<<std::fixed<<std::setprecision(2)<<percentile(resultAgeTimes,0.50)<<"ms"
+                <<" | ResultAgeP95="<<percentile(resultAgeTimes,0.95)<<"ms"
+                <<" | ResultAgeP99="<<percentile(resultAgeTimes,0.99)<<"ms"
+                <<" | ResultAgeMax="<<maximum(resultAgeTimes)<<"ms"
+                <<" | ReadbackFailed="<<(readbackFailed?1:0)
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
@@ -2648,7 +2660,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.34.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.35.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
