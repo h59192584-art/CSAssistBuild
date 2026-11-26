@@ -25,6 +25,7 @@ find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 add_executable(WGCMonitorROI
   src/main.cpp
   src/openvino_detector.h
+  src/gpu_preprocess.h
   src/crosshair_detector.h
   src/pid_udp.h
   src/runtime_config.h
@@ -43,7 +44,7 @@ target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 set_source_files_properties(src/preprocess_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 
 target_include_directories(WGCMonitorROI PRIVATE "${ORT_INCLUDE_DIR}" "${DML_INCLUDE_DIR}")
-target_link_libraries(WGCMonitorROI PRIVATE d3d11 d3d12 dxgi windowsapp user32 gdi32 ole32 advapi32 ws2_32 "${ORT_LIBRARY}" "${DML_LIBRARY}" openvino::runtime)
+target_link_libraries(WGCMonitorROI PRIVATE d3d11 d3dcompiler d3d12 dxgi windowsapp user32 gdi32 ole32 advapi32 ws2_32 "${ORT_LIBRARY}" "${DML_LIBRARY}" openvino::runtime)
 
 add_custom_command(TARGET WGCMonitorROI POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -74,3 +75,19 @@ add_test(NAME resource_governor_and_pacing COMMAND resource_governor_tests)
 add_executable(preprocess_tests tests/preprocess_tests.cpp src/preprocess.cpp src/preprocess_avx2.cpp)
 target_compile_features(preprocess_tests PRIVATE cxx_std_20)
 add_test(NAME preprocess_scalar_simd_equivalence COMMAND preprocess_tests)
+
+# WARP checks D3D shader output without requiring an Intel physical GPU.
+add_executable(gpu_preprocess_tests tests/gpu_preprocess_tests.cpp src/gpu_preprocess.h)
+target_compile_features(gpu_preprocess_tests PRIVATE cxx_std_20)
+target_compile_definitions(gpu_preprocess_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(gpu_preprocess_tests PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(gpu_preprocess_tests PRIVATE d3d11 d3dcompiler windowsapp)
+add_test(NAME gpu_preprocess_warp COMMAND gpu_preprocess_tests)
+
+set_tests_properties(gpu_preprocess_warp PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(ov_callback_tests tests/ov_callback_tests.cpp)
+target_compile_features(ov_callback_tests PRIVATE cxx_std_20)
+target_compile_definitions(ov_callback_tests PRIVATE NOMINMAX)
+target_link_libraries(ov_callback_tests PRIVATE openvino::runtime)
+add_test(NAME openvino_callback_lifecycle COMMAND ov_callback_tests)
+set_tests_properties(openvino_callback_lifecycle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)

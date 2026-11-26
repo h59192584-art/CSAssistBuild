@@ -6,6 +6,8 @@
 #include "pid_udp.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
+#include "gpu_preprocess.h"
+#include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
 #include <d3d11.h>
@@ -252,6 +254,28 @@ class Engine {
     std::condition_variable inferenceCv;
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
+    using Clock=std::chrono::steady_clock;
+    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;UINT width=0,height=0;};
+    std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
+    std::shared_ptr<GpuFrame> inferenceGpuFrame;
+    std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
+    std::atomic<bool> gpuPathEnabled{false};
+    std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
+    bool callbackPipeline=false;
+    struct AsyncJob {
+        bool busy=false,submitted=false,complete=false;
+        std::shared_ptr<const std::vector<uint8_t>> pixels;
+        std::shared_ptr<GpuFrame> gpu;
+        int width=0,height=0;
+        Clock::time_point captured{},dispatched{},completed{};
+        YoloRunStats stats{};
+        double dispatchWait=0;
+        std::exception_ptr error;
+    };
+    std::array<AsyncJob,2> asyncJobs{};
+    std::thread completionThread;
+    std::mutex resultMtx;
+    std::atomic<uint64_t> callbackCompleted{0};
     int inferenceWidth=0,inferenceHeight=0;
     std::chrono::steady_clock::time_point inferenceCapturedAt{};
     std::chrono::steady_clock::time_point inferenceDispatchedAt{};
@@ -702,7 +726,9 @@ class Engine {
         if(!frame||frame->empty()||!allowInferenceDispatch())return;
         {
             std::lock_guard<std::mutex> lock(inferenceMtx);
+            if(pendingInference&&inferenceCapturedAt>capturedAt)return;
             if(pendingInference)++inferenceFrameOverwrites;
+            inferenceGpuFrame.reset();
             inferencePixels=frame;
             inferenceWidth=width;
             inferenceHeight=height;
@@ -710,7 +736,7 @@ class Engine {
             inferenceDispatchedAt=dispatchedAt;
             pendingInference=true;
         }
-        inferenceCv.notify_one();
+        inferenceCv.notify_all();
     }
 
     void schedulerLoop() {
@@ -762,45 +788,13 @@ class Engine {
         if(timer)CloseHandle(timer);
     }
 
-    void inferenceLoop(int workerId) {
-        // DirectML always uses one serialized worker.
-        // OpenVINO dual-request mode creates two independent InferRequest
-        // objects, each owned exclusively by one worker thread.
-        // The shared latest-frame mailbox has capacity one.
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        using clock=std::chrono::steady_clock;
-        while(!stopping.load()) {
-            std::shared_ptr<const std::vector<uint8_t>> framePixels;
-            int frameW=0,frameH=0;
-            clock::time_point capturedAt{};
-            clock::time_point dispatchedAt{};
-            {
-                std::unique_lock<std::mutex> lock(inferenceMtx);
-                inferenceCv.wait(lock,[this] {
-                    return stopping.load() || pendingInference;
-                });
-                if(stopping.load())break;
-                framePixels=std::move(inferencePixels);
-                frameW=inferenceWidth;
-                frameH=inferenceHeight;
-                capturedAt=inferenceCapturedAt;
-                dispatchedAt=inferenceDispatchedAt;
-                pendingInference=false;
-            }
-
-            if(!framePixels||framePixels->empty())continue;
-
-            try {
-                YoloRunStats stats{};
-                const auto inferStart=clock::now();
-                stats.frameAgeMs=static_cast<float>(
-                    std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
-                const double dispatchWaitMs=std::chrono::duration<double,std::milli>(
-                    inferStart-dispatchedAt).count();
-                auto results=ovDetector
-                    ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
-                    : detector->infer(*framePixels,frameW,frameH,stats);
-                const auto done=clock::now();
+    void publishResult(std::vector<YoloDetection> results,const YoloRunStats& stats,
+        const std::shared_ptr<const std::vector<uint8_t>>& framePixels,int frameW,int frameH,
+        Clock::time_point capturedAt,Clock::time_point done,double dispatchWaitMs) {
+        using clock=Clock;
+        std::lock_guard<std::mutex> publishLock(resultMtx);
+        if(stopping.load(std::memory_order_acquire))return;
+        done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
                 const PidSettings cfg=runtimeSettingsSnapshot();
@@ -808,10 +802,10 @@ class Engine {
                 // Update the independent crosshair tracker only for monotonically newer frames.
                 // WGC readback is BGRA; the V1.29 tracker reads it directly.
                 bool crosshairReady=!crosshairEnabled.load(std::memory_order_acquire);
-                bool crosshairFrameAligned=true;
+                bool crosshairFrameAligned=framePixels!=nullptr||!crosshairEnabled.load(std::memory_order_acquire);
                 // Detector coordinates are always 416x416; WGC ROI may be 256/320/416.
                 double aimOriginX=208.0,aimOriginY=208.0;
-                if(crosshairEnabled.load(std::memory_order_acquire) && crosshairTracker) {
+                if(crosshairEnabled.load(std::memory_order_acquire) && crosshairTracker && framePixels) {
                     std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
                     if(capturedAt>crosshairLastCapturedAt) {
                         const auto crosshairStart=clock::now();
@@ -998,7 +992,7 @@ class Engine {
                         assistCrosshairSuppressed.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
-                    } else if(endAge>100.0) {
+                    } else if(std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count()>100.0) {
                         assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
@@ -1047,6 +1041,48 @@ class Engine {
                     }
                 }
                 requestPreview();
+    }
+
+    void inferenceLoop(int workerId) {
+        // DirectML always uses one serialized worker.
+        // OpenVINO dual-request mode creates two independent InferRequest
+        // objects, each owned exclusively by one worker thread.
+        // The shared latest-frame mailbox has capacity one.
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        using clock=std::chrono::steady_clock;
+        while(!stopping.load()) {
+            std::shared_ptr<const std::vector<uint8_t>> framePixels;
+            int frameW=0,frameH=0;
+            clock::time_point capturedAt{};
+            clock::time_point dispatchedAt{};
+            {
+                std::unique_lock<std::mutex> lock(inferenceMtx);
+                inferenceCv.wait(lock,[this] {
+                    return stopping.load() || pendingInference;
+                });
+                if(stopping.load())break;
+                framePixels=std::move(inferencePixels);
+                frameW=inferenceWidth;
+                frameH=inferenceHeight;
+                capturedAt=inferenceCapturedAt;
+                dispatchedAt=inferenceDispatchedAt;
+                pendingInference=false;
+            }
+
+            if(!framePixels||framePixels->empty())continue;
+
+            try {
+                YoloRunStats stats{};
+                const auto inferStart=clock::now();
+                stats.frameAgeMs=static_cast<float>(
+                    std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
+                const double dispatchWaitMs=std::chrono::duration<double,std::milli>(
+                    inferStart-dispatchedAt).count();
+                auto results=ovDetector
+                    ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
+                    : detector->infer(*framePixels,frameW,frameH,stats);
+                const auto done=clock::now();
+                publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,dispatchWaitMs);
             } catch(const std::exception& e) {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
@@ -1058,6 +1094,103 @@ class Engine {
                 requestWorkerStop();
                 break;
             }
+        }
+    }
+
+    bool enqueueGpuFrame(ID3D11Texture2D* src,UINT w,UINT h,int x,int y,Clock::time_point captured) {
+        if(!allowInferenceDispatch())return true;
+        std::shared_ptr<GpuFrame> out;
+        {
+            std::lock_guard<std::mutex> lock(gpuMtx);
+            for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
+            if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
+            if(!out){++gpuPoolDrops;return true;}
+            if(!out->texture||out->width!=w||out->height!=h){out->texture=gpuPreprocessor->makeTexture(w,h);out->width=w;out->height=h;}
+            D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
+            ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
+            // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
+            ctx->Flush();
+        }
+        const auto now=Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(inferenceMtx);
+            if(stopping.load())return true;
+            if(pendingInference&&inferenceCapturedAt>captured)return true;
+            if(pendingInference)++inferenceFrameOverwrites;
+            inferencePixels.reset();inferenceGpuFrame=std::move(out);
+            inferenceWidth=static_cast<int>(w);inferenceHeight=static_cast<int>(h);
+            inferenceCapturedAt=captured;inferenceDispatchedAt=now;pendingInference=true;
+        }
+        {std::lock_guard<std::mutex> lock(mtx);consumerSamples.push_back({now,true});while(!consumerSamples.empty()&&now-consumerSamples.front().when>std::chrono::seconds(2))consumerSamples.pop_front();}
+        ++gpuFrames;inferenceCv.notify_all();return true;
+    }
+    int freeAsyncSlot() const {
+        for(int i=0;i<inferenceWorkerCount;++i)if(!asyncJobs[i].busy)return i;
+        return -1;
+    }
+    int completedAsyncSlot() const {
+        int best=-1;
+        for(int i=0;i<inferenceWorkerCount;++i)if(asyncJobs[i].busy&&asyncJobs[i].submitted&&asyncJobs[i].complete && (best<0||asyncJobs[i].completed<asyncJobs[best].completed))best=i;
+        return best;
+    }
+    void asyncFailure(const char* stage,const std::exception& e) {
+        {std::lock_guard<std::mutex> lock(mtx);inferenceFailed=true;inferenceError=e.what();}
+        std::cerr<<"[ERROR] Async "<<stage<<": "<<e.what()<<std::endl;
+        fatalWorkerFailure.store(true,std::memory_order_release);requestWorkerStop();
+    }
+    // Exactly one dispatcher. GPU completion callbacks only publish a fixed-slot
+    // record; they do not run PID, decode, GUI, or capture operations.
+    void asyncDispatchLoop() {
+        while(!stopping.load()) {
+            int id=-1;
+            {
+                std::unique_lock<std::mutex> lock(inferenceMtx);
+                inferenceCv.wait(lock,[&]{return stopping.load()||(pendingInference&&freeAsyncSlot()>=0);});
+                if(stopping.load())break;
+                id=freeAsyncSlot();auto& job=asyncJobs[id];job=AsyncJob{};job.busy=true;
+                job.pixels=std::move(inferencePixels);job.gpu=std::move(inferenceGpuFrame);
+                job.width=inferenceWidth;job.height=inferenceHeight;job.captured=inferenceCapturedAt;job.dispatched=inferenceDispatchedAt;pendingInference=false;
+            }
+            try {
+                auto& job=asyncJobs[id];const auto now=Clock::now();
+                job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
+                job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
+                if(job.gpu){gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
+                else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
+                else throw std::runtime_error("Empty asynchronous frame");
+                ovDetector->submit(id,[this,id](std::exception_ptr error){
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.error=error;j.completed=Clock::now();j.complete=true;}
+                    inferenceCv.notify_all();
+                });
+                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id].submitted=true;}
+                inferenceCv.notify_all();
+            } catch(...) {
+                std::string message="Unknown async dispatch failure";
+                try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
+                // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
+                try{ovDetector->wait(id);}catch(...){}
+                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
+                inferenceCv.notify_all();std::runtime_error e(message);asyncFailure("dispatch",e);break;
+            }
+        }
+        inferenceCv.notify_all();
+    }
+    void asyncCompletionLoop() {
+        for(;;){
+            int id=-1;
+            {
+                std::unique_lock<std::mutex> lock(inferenceMtx);
+                inferenceCv.wait(lock,[&]{return completedAsyncSlot()>=0||(stopping.load()&&std::none_of(asyncJobs.begin(),asyncJobs.end(),[](const auto& j){return j.busy;}));});
+                id=completedAsyncSlot();if(id<0)break;
+            }
+            try {
+                // The callback already signaled completion; wait here only drains the callback itself.
+                ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
+                auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
+                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait);
+            }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
+            {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
+            inferenceCv.notify_all();
         }
     }
 
@@ -1116,6 +1249,14 @@ class Engine {
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
+            if(gpuPathEnabled.load(std::memory_order_acquire)&&!previewEnabled&&!crosshairEnabled.load(std::memory_order_acquire)&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM){
+                try{enqueueGpuFrame(src.get(),w,h,x,y,callbackNow);
+                    const auto end=Clock::now();const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
+                    {std::lock_guard<std::mutex> lock(mtx);fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);ms=ms==0?work:0.15*work+0.85*ms;callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;}
+                    return;}
+                catch(winrt::hresult_error const& e){gpuPathEnabled.store(false);std::wcerr<<L"[GPU-INPUT] Capture fallback: "<<e.message().c_str()<<std::endl;}
+                catch(const std::exception& e){gpuPathEnabled.store(false);std::cerr<<"[GPU-INPUT] Capture fallback: "<<e.what()<<std::endl;}
+            }
             // Submit the ROI GPU copy quickly. A separate worker polls and maps
             // completed staging slots, so WGC's callback never performs CPU readback.
             size_t chosen=SlotCount;
@@ -1177,7 +1318,7 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
@@ -1186,7 +1327,20 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,ovAsync);
+                callbackPipeline=ovAsync||ovRemote;
+                if(ovRemote&&eventDispatch){
+                    try{
+                        auto mt=ctx.try_as<ID3D11Multithread>();if(!mt)throw std::runtime_error("D3D11 multithread protection unavailable");mt->SetMultithreadProtected(TRUE);
+                        native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,true,dev.get(),ovInt8);
+                        gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),native->inputSize(),ovWorkers);
+                        for(int i=0;i<ovWorkers;++i){gpuPreprocessor->selfTest(gpuMtx,i);native->bindRemote(i,gpuPreprocessor->buffer(i));}
+                        gpuPathEnabled=true;
+                        std::cout<<"[GPU-INPUT] Remote buffer import, inference and channel-layout self-test passed"<<std::endl;
+                     }catch(...){
+                        try{throw;}catch(winrt::hresult_error const& e){std::wcerr<<L"[GPU-INPUT] Initialization fallback: "<<e.message().c_str()<<std::endl;}catch(const std::exception& e){std::cerr<<"[GPU-INPUT] Initialization fallback: "<<e.what()<<std::endl;}catch(...){std::cerr<<"[GPU-INPUT] Unknown initialization failure"<<std::endl;}
+                        native.reset();gpuPreprocessor.reset();gpuPathEnabled=false;native=std::make_unique<OpenVinoDetector>();native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
+                    }
+                }else native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1199,6 +1353,8 @@ public:
             }
         }
         if(!ovDetector) {
+            if(ovInt8||modelPath.extension()==L".xml")throw std::runtime_error("OpenVINO INT8/IR requires OpenVINO backend");
+            callbackPipeline=false;
             inferenceWorkerCount=1; // ORT DirectML Session::Run is serialized
             detector=std::make_unique<YoloDetector>();
             detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
@@ -1272,7 +1428,10 @@ public:
         subscribed=true;
         session.StartCapture();
         readbackThread=std::thread([this]{readbackLoop();});
-        for(int id=0;id<inferenceWorkerCount;++id)
+        if(callbackPipeline){
+            completionThread=std::thread([this]{asyncCompletionLoop();});
+            inferenceThreads.emplace_back([this]{asyncDispatchLoop();});
+        }else for(int id=0;id<inferenceWorkerCount;++id)
             inferenceThreads.emplace_back([this,id]{inferenceLoop(id);});
         if(!eventDispatch)
             schedulerThread=std::thread([this]{schedulerLoop();});
@@ -1285,6 +1444,7 @@ public:
         for(auto& thread:inferenceThreads)
             if(thread.joinable())thread.join();
         inferenceThreads.clear();
+        if(completionThread.joinable())completionThread.join();
         if(readbackThread.joinable())readbackThread.join();
         try {
             if(pool&&subscribed)pool.FrameArrived(token);
@@ -1585,6 +1745,11 @@ public:
                 <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
                 <<" | Postprocess="<<post<<"ms"
                 <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
+                <<" | CallbackCompleted="<<callbackCompleted.load()
+                <<" | GpuInputReady="<<(gpuPathEnabled.load()?1:0)
+                <<" | GpuInputFrames="<<gpuFrames.load()
+                <<" | GpuInputCompleted="<<gpuCompleted.load()
+                <<" | GpuPoolDrops="<<gpuPoolDrops.load()
                 <<" | PreprocessBackend="<<preprocessPathName
                 <<" | InputMean="<<inputMean
                 <<" | InputMax="<<inputMax
@@ -2240,7 +2405,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
-        bool ovAsync=false;
+        bool ovAsync=false,ovRemote=false,ovInt8=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         uint32_t makcuBaud=0;
@@ -2339,6 +2504,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--pid-latency-ms"&&i+1<argc)pidSettings.latencyCompMs=std::stod(argv[++i]);
             else if(a==L"--pid-max-lead"&&i+1<argc)pidSettings.maxLeadPx=std::stod(argv[++i]);
             else if(a==L"--ov-async")ovAsync=true;
+            else if(a==L"--ov-remote")ovRemote=true;
+            else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
                 if(ovWorkers!=1&&ovWorkers!=2)
@@ -2479,9 +2646,9 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync);
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.32.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.33.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

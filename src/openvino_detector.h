@@ -3,6 +3,12 @@
 #include <openvino/openvino.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/intel_gpu/properties.hpp>
+#include <openvino/runtime/intel_gpu/remote_properties.hpp>
+#include <openvino/op/fake_quantize.hpp>
+#include <d3d11.h>
+#include <memory>
+#include <functional>
+#include <limits>
 #include <iostream>
 #include <filesystem>
 #include <stdexcept>
@@ -23,6 +29,9 @@ class OpenVinoDetector {
         std::vector<int> xMap;
         std::vector<int> yMap;
         std::vector<float> outputFloat;
+        ov::Tensor hostInput;
+        ov::Tensor remoteInput;
+        std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
     };
     std::vector<WorkerState> workers_;
@@ -38,7 +47,7 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.01f;
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="low",const std::string& queueThrottle="high",bool asyncMode=false) {
+        const std::string& queuePriority="low",const std::string& queueThrottle="high",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false) {
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {
@@ -97,6 +106,19 @@ public:
             throw std::runtime_error("Model input is not FP32; do not reinterpret it");
         inputSize_=static_cast<int>(inputShape[2]);
         outputRows_=static_cast<int>(outputShape[1]);
+        size_t quantOps=0;
+        for(const auto& op:model->get_ops()) {
+            auto fq=std::dynamic_pointer_cast<ov::op::v0::FakeQuantize>(op);
+            if(fq&&(fq->get_levels()==255||fq->get_levels()==256))++quantOps;
+        }
+        if(requireInt8&&quantOps==0)throw std::runtime_error("INT8 mode requires a calibrated quantized model (8-bit FakeQuantize); FP16 hint is not quantization");
+        std::cout<<"[OpenVINO] QuantizedGraphOps="<<quantOps<<" | INT8 required="<<(requireInt8?1:0)<<std::endl;
+        std::unique_ptr<ov::RemoteContext> shared;
+        // The public RemoteContext property API is the same VA_SHARED / DX_BUFFER
+        // mechanism used by the D3DContext helper; no separate OpenCL SDK needed.
+        if(sharedDevice)shared=std::make_unique<ov::RemoteContext>(core_.create_context("GPU",ov::AnyMap{
+            ov::intel_gpu::context_type(ov::intel_gpu::ContextType::VA_SHARED),
+            ov::intel_gpu::va_device(static_cast<void*>(sharedDevice)),ov::intel_gpu::tile_id(-1)}));
 
         // Single request: choose low single-image latency.
         // Two independent requests: choose throughput mode with two inflight frames.
@@ -108,40 +130,12 @@ public:
             <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
             <<" hint..."<<std::endl;
         auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
-            if(activeRequests_==2) {
-                if(forceFp16&&applyQueueHints)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::inference_precision(ov::element::f16),
-                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)),
-                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
-                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
-                else if(forceFp16)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::inference_precision(ov::element::f16),
-                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
-                else if(applyQueueHints)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)),
-                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
-                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
-                else compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
-            } else {
-                if(forceFp16&&applyQueueHints)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::inference_precision(ov::element::f16),
-                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
-                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
-                else if(forceFp16)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::hint::inference_precision(ov::element::f16));
-                else if(applyQueueHints)compiled_=core_.compile_model(model,"GPU",
-                    ov::hint::performance_mode(mode),
-                    ov::intel_gpu::hint::queue_priority(gpuQueuePriority),
-                    ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));
-                else compiled_=core_.compile_model(model,"GPU",ov::hint::performance_mode(mode));
-            }
+            ov::AnyMap properties;
+            properties.insert(ov::hint::performance_mode(mode));
+            if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
+            if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
+            compiled_=shared?core_.compile_model(model,*shared,properties):core_.compile_model(model,"GPU",properties);
         };
         bool queueHintsApplied=true;
         try {
@@ -168,6 +162,7 @@ public:
             queuePriorityName_="runtime-default";
             queueThrottleName_="runtime-default";
         }
+        if(requireInt8)precisionName_="calibrated INT8 graph (mixed precision)";
         requests_.reserve(static_cast<size_t>(activeRequests_));
         workers_.resize(static_cast<size_t>(activeRequests_));
         for(int i=0;i<activeRequests_;++i) {
@@ -179,13 +174,16 @@ public:
             if(compiledOutputShape.size()!=3 || compiledOutputShape[0]!=1 ||
                compiledOutputShape[1]!=static_cast<size_t>(outputRows_) || compiledOutputShape[2]!=6)
                 throw std::runtime_error("Compiled output tensor does not match [1,N,6]");
+            workers_[static_cast<size_t>(i)].hostInput=ov::Tensor(ov::element::f32,ov::Shape{1,3,static_cast<size_t>(inputSize_),static_cast<size_t>(inputSize_)});
+            request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
         provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
             " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
-        provider_+=asyncMode_?" [ASYNC-WAIT]":" [SYNC]";
+        provider_+=asyncMode_?" [ASYNC-CALLBACK]":" [SYNC]";
+        if(sharedDevice)provider_+=" [D3D11-CONTEXT]";
         try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
@@ -200,7 +198,7 @@ public:
     const std::string& preprocessPath() const { return preprocessPath_; }
     int inputSize() const { return inputSize_; }
 
-    std::vector<YoloDetection> infer(
+    void prepareCpu(
         const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {
         using clock=std::chrono::steady_clock;
         if(bgra.size()<static_cast<size_t>(width)*height*4||width<=0||height<=0)
@@ -222,15 +220,42 @@ public:
             }
             worker.mapWidth=width;worker.mapHeight=height;
         }
-        const auto t0=clock::now();
-        auto input=request.get_input_tensor();
+        worker.prepStart=clock::now();
+        request.set_input_tensor(worker.hostInput);
+        auto input=worker.hostInput;
         preprocessBgraToNchw(
             bgra.data(),width,height,inputSize_,worker.xMap.data(),worker.yMap.data(),
             input.data<float>(),stats.inputMean,stats.inputMax);
-        const auto t1=clock::now();
-
-        if(asyncMode_){request.start_async();request.wait();}else request.infer();
-        const auto t2=clock::now();
+        worker.inferStart=clock::now();
+    }
+    void bindRemote(int id,ID3D11Buffer* buffer) {
+        auto& worker=workers_.at(id);
+        auto context=compiled_.get_context();
+        worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),ov::AnyMap{
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::DX_BUFFER),
+            ov::intel_gpu::dev_object_handle(static_cast<void*>(buffer))});
+        requests_.at(id).set_input_tensor(worker.remoteInput);
+        // Validate remote import with a completed, initialized GPU buffer.
+        requests_.at(id).infer();
+        requests_.at(id).set_input_tensor(worker.hostInput);
+    }
+    void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
+        auto& worker=workers_.at(id);worker.prepStart=start;
+        requests_.at(id).set_input_tensor(worker.remoteInput);worker.inferStart=std::chrono::steady_clock::now();
+        stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
+    }
+    void submit(int id,std::function<void(std::exception_ptr)> cb) {
+        auto& req=requests_.at(id);req.set_callback(std::move(cb));req.start_async();
+    }
+    void wait(int id){requests_.at(id).wait();}
+    std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int id=0) {
+        prepareCpu(bgra,width,height,stats,id);requests_.at(id).infer();return decode(id,stats,std::chrono::steady_clock::now());
+    }
+    std::vector<YoloDetection> decode(int id,YoloRunStats& stats,std::chrono::steady_clock::time_point completed) {
+        using clock=std::chrono::steady_clock;
+        auto& worker=workers_.at(id);auto& request=requests_.at(id);
+        const auto t0=worker.prepStart,t1=worker.inferStart,t2=completed;
+        const auto decodeStart=clock::now();
         const auto out=request.get_output_tensor();
         const auto type=out.get_element_type();
         const auto outShape=out.get_shape();
@@ -278,6 +303,7 @@ public:
             if(!std::isfinite(score))continue;
             topScore=std::max(topScore,score);
             if(score<confidenceThreshold_)continue;
+            if(!std::isfinite(row[5])||row[5]<0||row[5]>10000)continue;
             int cls=static_cast<int>(std::lround(row[5]));
             float x1=row[0]*coordinateScale*toCanonical;
             float y1=row[1]*coordinateScale*toCanonical;
@@ -295,7 +321,7 @@ public:
         const auto t3=clock::now();
         stats.preprocessMs=std::chrono::duration<double,std::milli>(t1-t0).count();
         stats.inferenceMs=std::chrono::duration<double,std::milli>(t2-t1).count();
-        stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-t2).count();
+        stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-decodeStart).count();
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
         stats.modelInputSize=inputSize_;

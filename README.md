@@ -1,3 +1,7 @@
+# CSAssist V1.33.0 — D3D11 shared input, callback pipeline and calibrated INT8
+
+See [V1.33 guide](V1.33.0-Guide.md). Includes a D3D11 Remote Tensor input path, bounded OpenVINO callback dispatcher/completion workers, and offline NNCF PTQ tool; GPU interoperability requires an actual Intel GPU.
+
 # CSAssist V1.32.0 — Reliability and resource management
 
 See [V1.32 guide](V1.32.0-Guide.md) and [module audit](V1.32.0-Audit.md) for changes, validation and limitations. V1.31 is retained for rollback.
