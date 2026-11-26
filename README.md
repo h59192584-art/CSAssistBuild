@@ -1,3 +1,7 @@
+# CSAssist V1.39.0 — Legacy capture A/B baseline
+
+See [V1.39 guide](V1.39.0-Guide.md). Restores the V1.27.1 capture/readback path while retaining the V1.38 inference implementation. GPU remote input disabled; default maximum option uses unpaced dispatch; explicit limits still apply. Verify with read-only measurement on the target GPU.
+
 # CSAssist V1.38.0 — D3D11 interop correction, V1.27.1 performance baseline and detection diagnostics
 
 See [V1.38 guide](V1.38.0-Guide.md). Corrects the D3D11 remote-context API, restores neutral OpenVINO queue scheduling and synchronous inference as defaults (matching V1.27.1), fixes the legacy console's idle-FPS validation ceiling, and adds per-stage model-output diagnostics.

@@ -6,7 +6,7 @@
   "buffers": 2,
   "backend": "openvino",
   "requests": 1,
-  "preview": true,
+  "preview": false,
   "model_size": 416,
   "idle_inference_fps": 180,
   "active_inference_fps": 180,
@@ -32,5 +32,8 @@
   "crosshair_enabled": false,
   "output_mode": "udp",
   "makcu_port": "COM5",
-  "makcu_baud": "auto"
+  "makcu_baud": "auto",
+  "ov_remote": false,
+  "ov_async": false,
+  "assist_enabled": false
 }

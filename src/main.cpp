@@ -220,8 +220,6 @@ class Engine {
     bool minIntervalSet=false;
     std::mutex mtx;
     std::shared_ptr<const std::vector<uint8_t>> pixels;
-    std::mutex framePoolMtx;
-    std::vector<std::shared_ptr<std::vector<uint8_t>>> frameBufferPool;
     int pw=0,ph=0,fw=0,fh=0;
     double fps=0,ms=0,callbackWorkMs=0;
     struct TimingSample {
@@ -290,7 +288,6 @@ class Engine {
     std::atomic<bool> governorFresh{false};
     std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
-    std::condition_variable gpuWorkCv;
     std::atomic<bool> fatalWorkerFailure{false};
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
     std::deque<std::chrono::steady_clock::time_point> readbackSamples;
@@ -600,20 +597,6 @@ class Engine {
             InvalidateRect(wnd,nullptr,FALSE);
     }
 
-    std::shared_ptr<std::vector<uint8_t>> acquireFrameBuffer(size_t bytes) {
-        std::lock_guard<std::mutex> lock(framePoolMtx);
-        for(auto& buffer:frameBufferPool) {
-            if(buffer.use_count()==1) {
-                buffer->resize(bytes);
-                return buffer;
-            }
-        }
-        auto buffer=std::make_shared<std::vector<uint8_t>>();
-        buffer->resize(bytes);
-        if(frameBufferPool.size()<8)frameBufferPool.push_back(buffer);
-        return buffer;
-    }
-
     void enqueueCrosshairFrame(const std::shared_ptr<const std::vector<uint8_t>>& frame,
         int width,int height,std::chrono::steady_clock::time_point capturedAt) {
         if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty())return;
@@ -710,8 +693,6 @@ class Engine {
     // This also wakes workers when no new desktop frames are arriving.
     void requestWorkerStop() {
         stopping.store(true,std::memory_order_release);
-        {std::lock_guard<std::mutex> lock(gpuMtx);}
-        gpuWorkCv.notify_all();
         {std::lock_guard<std::mutex> lock(inferenceMtx);}
         inferenceCv.notify_all();
         crosshairCv.notify_all();
@@ -720,7 +701,7 @@ class Engine {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
-            std::shared_ptr<std::vector<uint8_t>> out;
+            std::vector<uint8_t> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
@@ -728,13 +709,7 @@ class Engine {
                 {
                     // The D3D11 immediate context is shared by WGC submission and
                     // this polling thread. Keep all context/slot access serialized.
-                    std::unique_lock<std::mutex> gpuLock(gpuMtx);
-                    gpuWorkCv.wait(gpuLock,[this]{
-                        if(stopping.load(std::memory_order_acquire))return true;
-                        for(const auto& slot:slots)if(slot.pending)return true;
-                        return false;
-                    });
-                    if(stopping.load(std::memory_order_acquire))break;
+                    std::lock_guard<std::mutex> gpuLock(gpuMtx);
                     std::array<bool,SlotCount> ready{};
                     size_t newest=SlotCount;
                     for(size_t i=0;i<SlotCount;++i) {
@@ -758,8 +733,9 @@ class Engine {
                         for(size_t i=0;i<SlotCount;++i)
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
+                        // Allocate before Map so an allocation exception cannot leave a mapped resource.
+                        out.resize(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
-                        out=acquireFrameBuffer(static_cast<size_t>(tw)*th*4);
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
                         if(FAILED(mapHr)) {
@@ -767,7 +743,7 @@ class Engine {
                             check_hresult(mapHr);
                         }
                         for(UINT row=0;row<th;++row)
-                            std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
+                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
@@ -783,7 +759,7 @@ class Engine {
                     const auto completedAt=clock::now();
                     const double age=std::chrono::duration<double,std::milli>(
                         completedAt-capturedAt).count();
-                    std::shared_ptr<const std::vector<uint8_t>> frameData=std::move(out);
+                    auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
                     bool published=false;
                     {
                         std::lock_guard<std::mutex> lock(mtx);
@@ -821,7 +797,7 @@ class Engine {
                     std::lock_guard<std::mutex> lock(mtx);
                     readbackFailed=true;
                 }
-                std::wcerr<<L"[ERROR] READBACK D3D11 error: "<<e.message().c_str()<<L"\n";
+                std::wcerr<<L"[READBACK] D3D11 error: "<<e.message().c_str()<<L"\n";
                 fatalWorkerFailure.store(true,std::memory_order_release);
                 requestWorkerStop();
                 break;
@@ -830,7 +806,7 @@ class Engine {
                     std::lock_guard<std::mutex> lock(mtx);
                     readbackFailed=true;
                 }
-                std::cerr<<"[ERROR] READBACK error: "<<e.what()<<std::endl;
+                std::cerr<<"[READBACK] error: "<<e.what()<<std::endl;
                 fatalWorkerFailure.store(true,std::memory_order_release);
                 requestWorkerStop();
                 break;
@@ -846,6 +822,12 @@ class Engine {
             idleInferenceFps.load(std::memory_order_acquire),1,180);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
         const int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
+        // The default maximum means the legacy unpaced mailbox in this A/B branch.
+        // Explicit lower caps, adaptive control and read-only benchmark caps still apply.
+        if(benchmarkFps==0 && requested==180 && !resourceGovernor.settings().enabled) {
+            currentInferenceCapFps.store(0,std::memory_order_relaxed);
+            return true;
+        }
         currentInferenceCapFps.store(cap,std::memory_order_relaxed);
         if(!rateGate.allow(clock::now(),cap,active)){inferenceRateSkipped.fetch_add(1,std::memory_order_relaxed);return false;}
         return true;
@@ -866,7 +848,7 @@ class Engine {
             inferenceDispatchedAt=dispatchedAt;
             pendingInference=true;
         }
-        inferenceCv.notify_all();
+        if(callbackPipeline)inferenceCv.notify_all();else inferenceCv.notify_one();
     }
 
     void schedulerLoop() {
@@ -1352,14 +1334,6 @@ class Engine {
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
-            if(gpuPathEnabled.load(std::memory_order_acquire)&&!previewEnabled&&!crosshairEnabled.load(std::memory_order_acquire)&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM){
-                try{enqueueGpuFrame(src.get(),w,h,x,y,callbackNow);
-                    const auto end=Clock::now();const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
-                    {std::lock_guard<std::mutex> lock(mtx);fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);ms=ms==0?work:0.15*work+0.85*ms;callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;}
-                    return;}
-                catch(winrt::hresult_error const& e){gpuPathEnabled.store(false);std::wcerr<<L"[GPU-INPUT] Capture fallback: "<<e.message().c_str()<<std::endl;}
-                catch(const std::exception& e){gpuPathEnabled.store(false);std::cerr<<"[GPU-INPUT] Capture fallback: "<<e.what()<<std::endl;}
-            }
             // Submit the ROI GPU copy quickly. A separate worker polls and maps
             // completed staging slots, so WGC's callback never performs CPU readback.
             size_t chosen=SlotCount;
@@ -1385,7 +1359,6 @@ class Engine {
                     ctx->Flush();
                 }
             }
-            if(chosen!=SlotCount)gpuWorkCv.notify_one();
             if(chosen==SlotCount) {
                 ++readbackSkipped;
                 return;
@@ -1431,20 +1404,10 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                callbackPipeline=ovAsync||ovRemote;
-                if(ovRemote&&eventDispatch){
-                    try{
-                        auto mt=ctx.try_as<ID3D11Multithread>();if(!mt)throw std::runtime_error("D3D11 multithread protection unavailable");mt->SetMultithreadProtected(TRUE);
-                        native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,true,dev.get(),ovInt8);
-                        gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),native->inputSize(),ovWorkers);
-                        for(int i=0;i<ovWorkers;++i){gpuPreprocessor->selfTest(gpuMtx,i);native->bindRemote(i,gpuPreprocessor->buffer(i));}
-                        gpuPathEnabled=true;
-                        std::cout<<"[GPU-INPUT] Remote buffer import, inference and channel-layout self-test passed"<<std::endl;
-                     }catch(...){
-                        try{throw;}catch(winrt::hresult_error const& e){std::wcerr<<L"[GPU-INPUT] Initialization fallback: "<<e.message().c_str()<<std::endl;}catch(const std::exception& e){std::cerr<<"[GPU-INPUT] Initialization fallback: "<<e.what()<<std::endl;}catch(...){std::cerr<<"[GPU-INPUT] Unknown initialization failure"<<std::endl;}
-                        native.reset();gpuPreprocessor.reset();gpuPathEnabled=false;native=std::make_unique<OpenVinoDetector>();native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
-                    }
-                }else native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
+                // V1.39 legacy-capture comparison: no GPU remote input is allowed.
+                if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
+                callbackPipeline=ovAsync;
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1852,6 +1815,7 @@ public:
                 <<" | ReadbackFailed="<<(readbackFailed?1:0)
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
+                <<" | CapturePipeline=LEGACY_1271"
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2793,7 +2757,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.37.0] Independent crosshair worker + ROI-center fallback + 180 FPS inference ceiling + simplified controls"
+        std::cout<<"[V1.39.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
