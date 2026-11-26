@@ -128,11 +128,12 @@ class TargetMotionPredictor {
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
+    double lastHorizonMs_=0.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
 public:
     void reset() {
         valid_=false;classId_=-1;lastX_=lastY_=0.0;
-        velocityX_=velocityY_=0.0;lastFrameAt_={};
+        velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;lastFrameAt_={};
     }
 
     std::pair<double,double> update(double x,double y,
@@ -157,15 +158,25 @@ public:
         if(rawSpeed>maxSpeed) {
             const double scale=maxSpeed/rawSpeed;rawVx*=scale;rawVy*=scale;
         }
-        const double alpha=std::clamp(settings.velocityAlpha,0.01,1.0);
+        // velocityAlpha is defined at a 10 ms reference interval (100 Hz).
+        // Convert it to the actual capture-frame dt so the filter time constant
+        // is stable when WGC/inference FPS changes. At 100 Hz this is identical
+        // to the previous V1.39 response.
+        const double referenceAlpha=std::clamp(settings.velocityAlpha,0.01,1.0);
+        const double alpha=referenceAlpha>=1.0?1.0:
+            1.0-std::pow(1.0-referenceAlpha,dt/0.010);
         velocityX_+=alpha*(rawVx-velocityX_);
         velocityY_+=alpha*(rawVy-velocityY_);
 
         lastX_=x;lastY_=y;lastFrameAt_=frameAt;
-        if(!settings.predictionEnabled)return {x,y};
+        if(!settings.predictionEnabled) {
+            lastHorizonMs_=0.0;
+            return {x,y};
+        }
         const double horizonMs=std::clamp(frameAgeMs+
             std::clamp(settings.latencyCompMs,0.0,80.0),0.0,
             std::clamp(settings.maxPredictionMs,0.0,80.0));
+        lastHorizonMs_=horizonMs;
         double leadX=velocityX_*horizonMs/1000.0;
         double leadY=velocityY_*horizonMs/1000.0;
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
@@ -178,6 +189,7 @@ public:
 
     double velocityX() const { return velocityX_; }
     double velocityY() const { return velocityY_; }
+    double lastHorizonMs() const { return lastHorizonMs_; }
 };
 
 enum class UdpSendResult {
@@ -265,6 +277,11 @@ public:
     }
 
     UdpSendResult send(double targetX,double targetY,double originX,double originY) {
+        return send(targetX,targetY,originX,originY,std::chrono::steady_clock::now());
+    }
+
+    UdpSendResult send(double targetX,double targetY,double originX,double originY,
+                       std::chrono::steady_clock::time_point sourceCapturedAt) {
         using clock=std::chrono::steady_clock;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
            !std::isfinite(originX)||!std::isfinite(originY)) {
@@ -299,7 +316,7 @@ public:
             return UdpSendResult::NoMovement;
 
         if(makcu_) {
-            if(makcu_->sendMove(dx,dy)) {
+            if(makcu_->sendMove(dx,dy,sourceCapturedAt)) {
                 ++packetsSent_;
                 return UdpSendResult::Sent; // accepted into bounded serial worker queue
             }
@@ -352,6 +369,9 @@ public:
     uint64_t outputWritten()const{return makcu_?makcu_->written():packetsSent_;}
     uint64_t outputExpired()const{return makcu_?makcu_->expired():0;}
     uint64_t outputWriteErrors()const{return makcu_?makcu_->writeErrors():0;}
+    MakcuTimingSnapshot outputTimingSnapshotAndClear() {
+        return makcu_?makcu_->timingSnapshotAndClear():MakcuTimingSnapshot{};
+    }
     uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}
     int lastDy()const{return lastDy_;}

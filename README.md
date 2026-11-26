@@ -1,3 +1,7 @@
+# CSAssist V1.40.0 — End-to-end output timing, WGC cadence A/B and frame-rate-stable prediction
+
+V1.40 is based on V1.39.0 and keeps the LEGACY_1271 capture/readback path, EVENT dispatch, one-request inference and existing output queue semantics. It adds host-side capture-to-MAKCU WriteFile timing, WGC frame-gap percentiles, a selectable WGC MinUpdateInterval test value, and a time-normalized target-velocity EMA. The velocity filter preserves its previous response at 100 Hz; no default PID gains, smoothing, prediction horizon, WGC buffer count, model backend, or MAKCU queue behavior are changed. See [V1.40.0 guide](V1.40.0-Guide.md). This is a measurement and controlled-A/B build, not a claim that the user's B580 has already achieved single-digit latency.
+
 # CSAssist V1.39.0 — Legacy capture A/B baseline
 
 See [V1.39 guide](V1.39.0-Guide.md). Restores the V1.27.1 capture/readback path while retaining the V1.38 inference implementation. GPU remote input disabled; default maximum option uses unpaced dispatch; explicit limits still apply. Verify with read-only measurement on the target GPU.

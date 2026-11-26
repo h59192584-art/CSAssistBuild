@@ -15,6 +15,7 @@
 #include <string>
 #include <stdexcept>
 #include <thread>
+#include "latency_stats.h"
 
 #ifdef _WIN32
 class MakcuSerialSender {
@@ -29,6 +30,9 @@ class MakcuSerialSender {
     bool pending_=false;
     int pendingX_=0,pendingY_=0;
     std::chrono::steady_clock::time_point pendingAt_{};
+    std::chrono::steady_clock::time_point pendingOldestFrameAt_{};
+    std::chrono::steady_clock::time_point pendingNewestFrameAt_{};
+    RollingLatencyStats timingStats_;
     std::atomic<bool> failed_{false};
     std::atomic<bool> armed_{false};
     std::atomic<uint64_t> outputGeneration_{0};
@@ -103,14 +107,18 @@ class MakcuSerialSender {
         for(;;) {
             int x=0,y=0;
             uint64_t generation=0;
+            std::chrono::steady_clock::time_point queuedAt{},oldestFrameAt{},newestFrameAt{};
             {
                 std::unique_lock<std::mutex> lock(mtx_);
                 cv_.wait(lock,[&]{return stopping_||pending_;});
                 if(stopping_) break;
                 x=pendingX_; y=pendingY_;
                 generation=pendingGeneration_;
+                queuedAt=pendingAt_;
+                oldestFrameAt=pendingOldestFrameAt_;
+                newestFrameAt=pendingNewestFrameAt_;
                 pendingX_=pendingY_=0; pending_=false;
-                const auto age=std::chrono::steady_clock::now()-pendingAt_;
+                const auto age=std::chrono::steady_clock::now()-queuedAt;
                 if(age>std::chrono::milliseconds(40)) {
                     expired_.fetch_add(1,std::memory_order_relaxed);
                     continue;
@@ -129,11 +137,22 @@ class MakcuSerialSender {
                 cancelled_.fetch_add(1,std::memory_order_relaxed);
                 continue;
             }
+            const auto writeStarted=std::chrono::steady_clock::now();
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 break;
             }
+            const auto writeCompleted=std::chrono::steady_clock::now();
+            const double queueWaitMs=std::chrono::duration<double,std::milli>(
+                writeStarted-queuedAt).count();
+            const double writeCallMs=std::chrono::duration<double,std::milli>(
+                writeCompleted-writeStarted).count();
+            const double oldestAgeMs=oldestFrameAt.time_since_epoch().count()
+                ?std::chrono::duration<double,std::milli>(writeCompleted-oldestFrameAt).count():0.0;
+            const double newestAgeMs=newestFrameAt.time_since_epoch().count()
+                ?std::chrono::duration<double,std::milli>(writeCompleted-newestFrameAt).count():0.0;
+            timingStats_.record(queueWaitMs,writeCallMs,oldestAgeMs,newestAgeMs);
             written_.fetch_add(1,std::memory_order_relaxed);
         }
     }
@@ -186,6 +205,9 @@ public:
         if(previous!=enabled)outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
     }
     bool sendMove(int dx,int dy) {
+        return sendMove(dx,dy,std::chrono::steady_clock::now());
+    }
+    bool sendMove(int dx,int dy,std::chrono::steady_clock::time_point sourceCapturedAt) {
         if(failed_.load(std::memory_order_acquire)) return false;
         if(dx==0&&dy==0) return true;
         if(!armed_.load(std::memory_order_acquire)) return false;
@@ -193,11 +215,18 @@ public:
         if(stopping_||failed_.load(std::memory_order_relaxed) ||
            !armed_.load(std::memory_order_acquire)) return false;
         const uint64_t generation=outputGeneration_.load(std::memory_order_acquire);
+        const auto now=std::chrono::steady_clock::now();
+        if(!sourceCapturedAt.time_since_epoch().count())sourceCapturedAt=now;
         if(!pending_ || pendingGeneration_!=generation) {
             pendingX_=pendingY_=0;
-            pendingAt_=std::chrono::steady_clock::now();
+            pendingAt_=now;
+            pendingOldestFrameAt_=sourceCapturedAt;
+            pendingNewestFrameAt_=sourceCapturedAt;
             pendingGeneration_=generation;
             pending_=true;
+        } else {
+            if(sourceCapturedAt<pendingOldestFrameAt_)pendingOldestFrameAt_=sourceCapturedAt;
+            if(sourceCapturedAt>pendingNewestFrameAt_)pendingNewestFrameAt_=sourceCapturedAt;
         }
         pendingX_=std::clamp(pendingX_+dx,-32767,32767);
         pendingY_=std::clamp(pendingY_+dy,-32767,32767);
@@ -213,6 +242,7 @@ public:
     uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
     uint64_t cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
     uint64_t writeErrors() const { return writeErrors_.load(std::memory_order_relaxed); }
+    MakcuTimingSnapshot timingSnapshotAndClear() { return timingStats_.snapshotAndClear(); }
 };
 
 #else
@@ -229,5 +259,6 @@ public:
     uint64_t expired() const { return 0; }
     uint64_t cancelled() const { return 0; }
     uint64_t writeErrors() const { return 0; }
+    MakcuTimingSnapshot timingSnapshotAndClear() { return {}; }
 };
 #endif

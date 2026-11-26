@@ -218,6 +218,7 @@ class Engine {
     int refreshHz=0;
     int adapterIndex=0;
     bool minIntervalSet=false;
+    int wgcMinUpdateMs=4;
     std::mutex mtx;
     std::shared_ptr<const std::vector<uint8_t>> pixels;
     int pw=0,ph=0,fw=0,fh=0;
@@ -330,6 +331,8 @@ class Engine {
     std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
     std::atomic<double> assistPidRawX{0.0},assistPidRawY{0.0};
     std::atomic<double> assistPredictedLeadX{0.0},assistPredictedLeadY{0.0};
+    std::atomic<double> assistTargetVelocityX{0.0},assistTargetVelocityY{0.0};
+    std::atomic<double> assistPredictionHorizonMs{0.0},assistControlEnqueueMs{0.0};
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
@@ -1029,6 +1032,9 @@ class Engine {
                         std::lock_guard<std::mutex> motionLock(motionMtx);
                         predicted=motionPredictor.update(previewAim->first,previewAim->second,
                             capturedAt,endAge,aimClass,cfg);
+                        assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
+                        assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
+                        assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
                     }
                     predictedAim=predicted;
                     assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
@@ -1044,6 +1050,9 @@ class Engine {
                     }
                     assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
                     assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
+                    assistTargetVelocityX.store(0.0,std::memory_order_relaxed);
+                    assistTargetVelocityY.store(0.0,std::memory_order_relaxed);
+                    assistPredictionHorizonMs.store(0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint.reset();
                 }
@@ -1103,7 +1112,10 @@ class Engine {
                         } else {
                             const double originFrameX=aimOriginX/416.0*frameW;
                             const double originFrameY=aimOriginY/416.0*frameH;
-                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY);
+                            const auto controlStarted=Clock::now();
+                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
+                            assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
+                                Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
                             assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
                             assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
@@ -1385,11 +1397,13 @@ public:
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
-    Engine(int s,int ox,int oy,bool showPreview,int previewHz,int frameBuffers,bool useEventDispatch)
+    Engine(int s,int ox,int oy,bool showPreview,int previewHz,int frameBuffers,
+           bool useEventDispatch,int minIntervalMs)
         :previewEnabled(showPreview),
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
          size(std::clamp(s,64,1440)),offx(ox),offy(oy),
-         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
+         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch),
+         wgcMinUpdateMs(std::clamp(minIntervalMs,1,16)){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
@@ -1468,6 +1482,7 @@ public:
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
         std::cout<<"[PIPELINE] WGCBufferCount="<<wgcBufferCount
             <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
+            <<" | WGCMinUpdateIntervalMs="<<wgcMinUpdateMs
             <<" | SharedFrameBuffer=ON"<<std::endl;
         pool=Direct3D11CaptureFramePool::CreateFreeThreaded(
             rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,wgcBufferCount,sz);
@@ -1481,9 +1496,10 @@ public:
         try {
             if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
                 L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval")) {
-                session.MinUpdateInterval(std::chrono::milliseconds(4));
+                session.MinUpdateInterval(std::chrono::milliseconds(wgcMinUpdateMs));
                 minIntervalSet=true;
-                std::wcout<<L"WGC MinUpdateInterval set to 4 ms (250 Hz ceiling).\n";
+                std::wcout<<L"WGC MinUpdateInterval set to "<<wgcMinUpdateMs
+                    <<L" ms (ceiling only; actual cadence is compositor/content limited).\n";
             } else {
                 std::wcout<<L"WGC MinUpdateInterval is not available on this Windows build.\n";
             }
@@ -1632,6 +1648,7 @@ public:
     void title() {
         int w,h,r;
         double m,prep,infer,post,inferAge,inferEndAge,mailboxAge,readbackAge,cbmax,compAvg=0,compP95=0,compMax=0;
+        double wgcGapP50=0,wgcGapP95=0,wgcGapMax=0;
         double inputMean,inputMax,outputAbsMax;
         size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
@@ -1699,6 +1716,20 @@ public:
                     static_cast<size_t>(0.95*static_cast<double>(compGaps.size()-1)));
                 compP95=compGaps[p95];
             }
+            std::vector<double> wgcFrameGaps;
+            for(size_t i=1;i<newFrameSamples.size();++i) {
+                if(newFrameSamples[i]>=cutoff) {
+                    const double gap=std::chrono::duration<double,std::milli>(
+                        newFrameSamples[i]-newFrameSamples[i-1]).count();
+                    if(gap>0.0)wgcFrameGaps.push_back(gap);
+                }
+            }
+            if(!wgcFrameGaps.empty()) {
+                std::sort(wgcFrameGaps.begin(),wgcFrameGaps.end());
+                wgcGapP50=wgcFrameGaps[static_cast<size_t>(0.50*(wgcFrameGaps.size()-1))];
+                wgcGapP95=wgcFrameGaps[static_cast<size_t>(0.95*(wgcFrameGaps.size()-1))];
+                wgcGapMax=wgcFrameGaps.back();
+            }
             for(size_t i=1;i<callbackSamples.size();++i) {
                 if(callbackSamples[i]>=cutoff) {
                     const double gap=std::chrono::duration<double,std::milli>(
@@ -1708,6 +1739,7 @@ public:
             }
         }
         const bool diag=diagnosticOnly.load();
+        const PidSettings pidLogSettings=runtimeSettingsSnapshot();
         std::wstringstream s;
         s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
          <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
@@ -1830,6 +1862,8 @@ public:
                 <<" | ActiveWorkers="<<inferenceWorkerCount
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
                 <<" | WGCBufferCount="<<wgcBufferCount
+                <<" | WGCMinUpdateIntervalMs="<<wgcMinUpdateMs
+                <<" | MinUpdateIntervalSet="<<(minIntervalSet?1:0)
                 <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
                 <<" | ReadbackAge="<<readbackAge<<"ms"
@@ -1871,6 +1905,7 @@ public:
                 // Compositor/event gaps can grow when the source display is static;
                 // they are not equivalent to the GPU inference duration.
                 <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
+                <<" | WGCFrameGap(P50/P95/Max)="<<wgcGapP50<<"/"<<wgcGapP95<<"/"<<wgcGapMax<<"ms"
                 <<" | WGCEventGapMax="<<cbmax<<"ms"
                 <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
@@ -1911,6 +1946,20 @@ public:
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
                 <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
+                <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
+                <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
+                <<" | ControlEnqueueMs="<<assistControlEnqueueMs.load()
+                <<" | PIDKpXY="<<pidLogSettings.kpX<<","<<pidLogSettings.kpY
+                <<" | PIDKiXY="<<pidLogSettings.kiX<<","<<pidLogSettings.kiY
+                <<" | PIDKdXY="<<pidLogSettings.kdX<<","<<pidLogSettings.kdY
+                <<" | PIDSmooth="<<pidLogSettings.smooth
+                <<" | PIDDeadzone="<<pidLogSettings.deadzone
+                <<" | PIDMaxMove="<<pidLogSettings.maxMove
+                <<" | PredictionEnabled="<<(pidLogSettings.predictionEnabled?1:0)
+                <<" | PredictionLatencyCompMs="<<pidLogSettings.latencyCompMs
+                <<" | PredictionMaxMs="<<pidLogSettings.maxPredictionMs
+                <<" | PredictionMaxLeadPx="<<pidLogSettings.maxLeadPx
+                <<" | VelocityAlphaRef100Hz="<<pidLogSettings.velocityAlpha
                 <<" | UDPPacketsSent="<<assistUpdates.load()
                 <<" | UDPZeroPackets="<<assistZeroPackets.load()
                 <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
@@ -1920,13 +1969,19 @@ public:
                 <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
                 <<" | UDPSendErrors="<<assistSendFailures.load();
             if(controlSender && controlSender->isDirectMakcu()) {
+                const auto timing=controlSender->outputTimingSnapshotAndClear();
                 perfLine<<" | OutputMode=MAKCU_SERIAL"
                         <<" | MakcuBaud="<<controlSender->makcuBaud()
                         <<" | MakcuQueued="<<controlSender->outputAccepted()
                         <<" | MakcuWritten="<<controlSender->outputWritten()
                         <<" | MakcuExpired="<<controlSender->outputExpired()
                         <<" | MakcuCancelled="<<controlSender->outputCancelled()
-                        <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors();
+                        <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors()
+                        <<" | MakcuTimingSamples="<<timing.samples
+                        <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"
+                        <<" | MakcuWriteCallP50/P95/Max="<<timing.writeCall.p50<<"/"<<timing.writeCall.p95<<"/"<<timing.writeCall.maximum<<"ms"
+                        <<" | CaptureToMakcuOldestP50/P95/Max="<<timing.captureToWriteOldest.p50<<"/"<<timing.captureToWriteOldest.p95<<"/"<<timing.captureToWriteOldest.maximum<<"ms"
+                        <<" | CaptureToMakcuNewestP50/P95/Max="<<timing.captureToWriteNewest.p50<<"/"<<timing.captureToWriteNewest.p95<<"/"<<timing.captureToWriteNewest.maximum<<"ms";
             } else {
                 perfLine<<" | OutputMode=UDP";
             }
@@ -2507,7 +2562,7 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
+        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false;
@@ -2561,6 +2616,11 @@ int wmain(int argc,wchar_t** argv) {
                 wgcBuffers=std::stoi(argv[++i]);
                 if(wgcBuffers<1||wgcBuffers>3)
                     throw std::runtime_error("--wgc-buffers must be 1, 2, or 3");
+            }
+            else if(a==L"--wgc-min-interval-ms"&&i+1<argc) {
+                wgcMinIntervalMs=std::stoi(argv[++i]);
+                if(wgcMinIntervalMs<1||wgcMinIntervalMs>16)
+                    throw std::runtime_error("--wgc-min-interval-ms must be between 1 and 16");
             }
             else if(a==L"--dispatch"&&i+1<argc) {
                 std::wstring mode=lowerWide(argv[++i]);
@@ -2727,7 +2787,7 @@ int wmain(int argc,wchar_t** argv) {
         } else {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
-        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch);engine=&e;
+        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
@@ -2757,7 +2817,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.39.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.40.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
