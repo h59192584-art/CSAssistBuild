@@ -70,7 +70,7 @@ class YoloDetector {
     std::vector<int64_t> inputShape_{1,3,416,416};
     int inputSize_=416;
     int outputRows_=300;
-    float confidenceThreshold_=0.01f;
+    float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
     std::vector<float> inputBuffer_;
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;

@@ -45,7 +45,7 @@ class OpenVinoDetector {
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
     std::string queueThrottleName_="MEDIUM";
-    float confidenceThreshold_=0.01f;
+    float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false) {
