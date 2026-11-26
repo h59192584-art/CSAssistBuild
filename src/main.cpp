@@ -1402,8 +1402,8 @@ public:
         :previewEnabled(showPreview),
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
          size(std::clamp(s,64,1440)),offx(ox),offy(oy),
-         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch),
-         wgcMinUpdateMs(std::clamp(minIntervalMs,1,16)){}
+         wgcMinUpdateMs(std::clamp(minIntervalMs,1,16)),
+         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
         const std::wstring& targetTitle,const std::wstring& targetProcess,

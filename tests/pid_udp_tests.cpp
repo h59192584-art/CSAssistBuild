@@ -86,6 +86,25 @@ int main() {
         check(std::abs(second.second-100.0)<1e-6,"stationary axis must not receive cross-axis lead");
     }
 
+    // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
+    // after two 5 ms updates at 200 Hz.
+    {
+        PidSettings predictSettings;
+        predictSettings.velocityAlpha=0.35;
+        predictSettings.predictionEnabled=false;
+        TargetMotionPredictor at100,at200;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        at100.update(0.0,0.0,t0,0.0,0,predictSettings);
+        at100.update(10.0,0.0,t0+std::chrono::milliseconds(10),0.0,0,predictSettings);
+        at200.update(0.0,0.0,t0,0.0,0,predictSettings);
+        at200.update(5.0,0.0,t0+std::chrono::milliseconds(5),0.0,0,predictSettings);
+        at200.update(10.0,0.0,t0+std::chrono::milliseconds(10),0.0,0,predictSettings);
+        check(std::abs(at100.velocityX()-at200.velocityX())<1.0,
+              "velocity EMA response should be frame-rate invariant over equal elapsed time");
+        check(at100.lastHorizonMs()==0.0&&at200.lastHorizonMs()==0.0,
+              "disabled prediction must report zero prediction horizon");
+    }
+
     // Live INI parsing is atomic and supports per-class enable/priority/position.
     {
         const auto path=std::filesystem::temp_directory_path()/L"csassist_v128_runtime_test.ini";

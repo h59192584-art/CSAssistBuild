@@ -51,7 +51,7 @@ struct PidSettings {
     double latencyCompMs=8.0;
     double maxPredictionMs=35.0;
     double maxLeadPx=12.0;
-    double velocityAlpha=0.35;
+    double velocityAlpha=0.35; // EMA alpha at a 10 ms / 100 Hz reference interval.
     double maxTargetSpeed=2500.0;
 };
 
@@ -148,7 +148,7 @@ public:
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
-            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
+            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;
             return {x,y};
         }
 
