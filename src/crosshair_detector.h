@@ -135,7 +135,7 @@ class CrosshairTracker {
         outX=w*0.5;outY=h*0.5;
         if(!enabled_||!pixels||w<=0||h<=0||(channels!=3&&channels!=4))return;
         const bool keyDown=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
-        if(keyDown&&!sampleKeyWasDown_)beginSample();
+        if(keyDown&&!sampleKeyWasDown_&&settings_.colorMode==0)beginSample();
         sampleKeyWasDown_=keyDown;
         if(sampling_){updateSample(pixels,w,h,channels);if(sampling_)return;}
         if(!configured_)return;
