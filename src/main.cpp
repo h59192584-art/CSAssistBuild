@@ -274,6 +274,10 @@ class Engine {
     int inferenceWorkerCount=1;
     std::atomic<uint64_t> supersededResults{0};
     std::thread readbackThread;
+    bool readbackWakeMode=false;
+    std::mutex readbackWakeMtx;
+    std::condition_variable readbackWakeCv;
+    uint64_t readbackWakeGeneration=0;
     std::mutex inferenceMtx;
     std::condition_variable inferenceCv;
     bool pendingInference=false;
@@ -723,11 +727,19 @@ class Engine {
         {std::lock_guard<std::mutex> lock(inferenceMtx);}
         inferenceCv.notify_all();
         crosshairCv.notify_all();
+        {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
+        readbackWakeCv.notify_all();
     }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
+            uint64_t wakeGeneration=0;
+            if(readbackWakeMode) {
+                std::lock_guard<std::mutex> lock(readbackWakeMtx);
+                wakeGeneration=readbackWakeGeneration;
+            }
+            bool hasPendingCopy=false;
             std::vector<uint8_t> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
@@ -780,6 +792,8 @@ class Engine {
                         slots[newest].pending=false;
                         gotFrame=true;
                     }
+                    if(readbackWakeMode)
+                        for(const auto& slot:slots)hasPendingCopy=hasPendingCopy||slot.pending;
                 }
 
                 if(gotFrame) {
@@ -838,7 +852,16 @@ class Engine {
                 requestWorkerStop();
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(readbackWakeMode) {
+                // Experimental read-only path. Sleep until a new submission;
+                // pending copies still use nonblocking GetData checks. Windows
+                // may round the timeout; do not assume a 250 us wake guarantee.
+                std::unique_lock<std::mutex> lock(readbackWakeMtx);
+                const auto timeout=hasPendingCopy?std::chrono::microseconds(250):std::chrono::microseconds(20000);
+                readbackWakeCv.wait_for(lock,timeout,[&]{
+                    return stopping.load()||readbackWakeGeneration!=wakeGeneration;
+                });
+            } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 
@@ -1406,6 +1429,10 @@ class Engine {
                 ++readbackSkipped;
                 return;
             }
+            if(readbackWakeMode) {
+                {std::lock_guard<std::mutex> lock(readbackWakeMtx);++readbackWakeGeneration;}
+                readbackWakeCv.notify_one();
+            }
             auto end=std::chrono::steady_clock::now();
             double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
             {
@@ -1425,6 +1452,7 @@ class Engine {
 
 public:
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
+    void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1836,6 +1864,11 @@ public:
             auto maximum=[](const std::vector<double>& values) {
                 return values.empty()?0.0:*std::max_element(values.begin(),values.end());
             };
+            auto mean=[](const std::vector<double>& values) {
+                double total=0.0;
+                for(double value:values)total+=value;
+                return values.empty()?0.0:total/static_cast<double>(values.size());
+            };
             const double prepP50=percentile(prepTimes,0.50);
             const double prepP95=percentile(prepTimes,0.95);
             const double prepMax=maximum(prepTimes);
@@ -1881,6 +1914,8 @@ public:
                 <<" | PerfSequence="<<++perfSequence
                 <<" | CaptureRoi="<<roi()
                 <<" | RunSamples="<<recentSamples.size()
+                <<" | ResultAgeMean="<<std::fixed<<std::setprecision(4)<<mean(resultAgeTimes)<<"ms"
+                <<" | InferenceMean="<<mean(runTimes)<<"ms"
                 <<" | ResultAgeP50="<<std::fixed<<std::setprecision(2)<<percentile(resultAgeTimes,0.50)<<"ms"
                 <<" | ResultAgeP95="<<percentile(resultAgeTimes,0.95)<<"ms"
                 <<" | ResultAgeP99="<<percentile(resultAgeTimes,0.99)<<"ms"
@@ -1889,6 +1924,7 @@ public:
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
                 <<" | CapturePipeline=LEGACY_1271"
+                <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2609,7 +2645,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false;
+        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false;
         std::wstring ovInputPrecision=L"fp32";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
@@ -2721,6 +2757,7 @@ int wmain(int argc,wchar_t** argv) {
                     throw std::runtime_error("--ov-input must be fp32 or fp16");
             }
             else if(a==L"--fixed-read-only")fixedReadOnly=true;
+            else if(a==L"--readback-wake")readbackWake=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--ov-int8")ovInt8=true;
@@ -2756,6 +2793,7 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
+        if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
         if(fixedReadOnly) {
             if(assistArm||makcuTest)throw std::runtime_error("Fixed read-only test forbids device output");
             crosshairEnable=false;
@@ -2845,6 +2883,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
+        e.setReadbackWakeMode(readbackWake);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);

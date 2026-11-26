@@ -311,6 +311,20 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp16 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_FP16_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Read-only capture wake comparison, FP32, 4ms WGC.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_ReadbackWake_ReadOnly.bat") -Encoding ASCII
       - name: Stage V1.41.0 desktop and source archive
         shell: pwsh
         run: |
