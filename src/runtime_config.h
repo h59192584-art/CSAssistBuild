@@ -67,18 +67,23 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     if(!file) { error="runtime_params.ini not found";return false; }
     std::map<std::string,std::string> values;
     std::string section,line;
+    size_t lineNumber=0;
     while(std::getline(file,line)) {
+        ++lineNumber;
+        if(lineNumber==1&&line.compare(0,3,"\xef\xbb\xbf")==0)line.erase(0,3);
+        if(line.size()>8192||lineNumber>4096) {error="Config exceeds size limits";return false;}
         line=runtime_config_detail::trim(line);
         if(line.empty()||line[0]=='#'||line[0]==';')continue;
         if(line.front()=='['&&line.back()==']') {
             section=runtime_config_detail::trim(line.substr(1,line.size()-2));
+            if(section.empty()||section.find_first_of("[]=")!=std::string::npos){error="Invalid section at line "+std::to_string(lineNumber);return false;}
             continue;
         }
         const auto equal=line.find('=');
-        if(equal==std::string::npos)continue;
+        if(equal==std::string::npos||section.empty()){error="Invalid setting at line "+std::to_string(lineNumber);return false;}
         const auto key=runtime_config_detail::trim(line.substr(0,equal));
         const auto value=runtime_config_detail::trim(line.substr(equal+1));
-        if(!key.empty())values[section+"."+key]=value;
+        if(key.empty()||key.find_first_of("[]")!=std::string::npos||!values.emplace(section+"."+key,value).second){error="Invalid or duplicate key at line "+std::to_string(lineNumber);return false;}
     }
     if(file.bad()) { error="Could not read runtime_params.ini";return false; }
 

@@ -1,5 +1,7 @@
 #include "preprocess.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -9,20 +11,25 @@
 #endif
 
 bool preprocessAvx2Available() noexcept {
-    static const bool available =
-        IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != FALSE;
+#if defined(_WIN32)
+    static const bool available=IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)!=FALSE;
+#elif (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+    static const bool available=__builtin_cpu_supports("avx2")!=0;
+#else
+    static const bool available=false;
+#endif
     return available;
 }
 
 const char* preprocessBackendName() noexcept {
-    return preprocessAvx2Available() ? "AVX2 gather" : "Scalar fallback";
+    return preprocessAvx2Available() ? "AVX2 direct/gather" : "Scalar fallback";
 }
 
 void preprocessBgraToNchw(
     const uint8_t* bgra, int width, int height,
     int inputSize, const int* xMap, const int* yMap, float* output,
     float& meanValue, float& maxValue) noexcept {
-    if (preprocessAvx2Available()) {
+    if (inputSize>0 && inputSize%8==0 && preprocessAvx2Available()) {
         preprocessBgraToNchwAvx2(
             bgra, width, inputSize, xMap, yMap, output, meanValue, maxValue);
     } else {

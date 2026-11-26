@@ -112,6 +112,14 @@ int main() {
               "additional detection classes should be configurable");
         check(std::abs(loaded.pid.classes[2].xRatio-0.45)<1e-9,
               "per-class target point should load");
+        const auto original=loaded;
+        for(const char* invalid:{"[global]\nroi=256\nroi=320\n","[global]\nroi 256\n","roi=256\n","[resource]\nlow=95\nhigh=85\n"}) {
+            {std::ofstream f(path,std::ios::binary|std::ios::trunc);f<<invalid;}
+            check(!loadRuntimeSettingsIni(path,base,loaded,error),"reject malformed/duplicate/inconsistent config");
+            check(loaded.revision==original.revision&&loaded.roi==original.roi,"rejection preserves last valid snapshot");
+        }
+        {std::ofstream f(path,std::ios::binary|std::ios::trunc);f<<"\xef\xbb\xbf[global]\nroi=256\n";}
+        check(loadRuntimeSettingsIni(path,base,loaded,error)&&loaded.roi==256,"accept UTF-8 BOM");
         std::error_code ec;std::filesystem::remove(path,ec);
     }
 

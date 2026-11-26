@@ -12,6 +12,9 @@ int main(){
  check(g.effectiveCap(60,11000)==30,"floor");check(g.effectiveCap(15,11000)==15,"idle stays capped");
  for(uint64_t t=13000;t<=17000;t+=2000)g.sample(40,t,t,60);
  check(g.effectiveCap(60,17000)==40,"upshift");check(g.effectiveCap(60,28000)==60,"stale fallback");
+ g.sample(95,30000,30000,60);check(g.effectiveCap(60,30000)==60,"first sample after gap resets old ceiling");
+ g.sample(95,32000,32000,60);check(g.effectiveCap(60,32000)==50,"second new high sample downshifts");
+ g.sample(95,50000,50000,60);check(g.effectiveCap(60,50000)==60,"gap without effectiveCap call resets ceiling and counts");
  g.configure({false,30,85,65});g.sample(99,29000,29000,60);check(g.effectiveCap(60,29000)==60,"disabled");
  FrameRateGate gate;using namespace std::chrono;auto start=steady_clock::time_point(seconds(1));int admitted=0;
  for(int i=0;i<180;++i)if(gate.allow(start+microseconds(5556LL*i),60,false))++admitted;

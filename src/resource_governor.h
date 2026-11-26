@@ -24,7 +24,7 @@ public:
     ResourceGovernorSettings settings() const noexcept { return cfg_; }
     void sample(int load,uint64_t stamp,uint64_t now,int configuredCap) noexcept {
         if(!cfg_.enabled||load<0||load>100||stamp==0||stamp>now||now-stamp>10000||stamp<=stamp_)return;
-        if(stamp_!=0&&now-stamp_>10000){ceiling_=180;highCount_=lowCount_=0;}
+        if(stamp_!=0&&stamp-stamp_>10000){ceiling_=180;highCount_=lowCount_=0;}
         stamp_=stamp;load_=load;
         const int top=std::clamp(configuredCap,1,180);
         const int floor=std::min(top,cfg_.minimumFps);

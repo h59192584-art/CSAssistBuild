@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CXX="${CXX:-g++}"
-OUT="${TMPDIR:-/tmp}/csassist-v129-tests"
+OUT="${TMPDIR:-/tmp}/csassist-v132-tests"
 mkdir -p "$OUT"
 "$CXX" -std=c++20 -O2 -I"$ROOT/test_shims" -I"$ROOT" "$ROOT/tests/pid_udp_tests.cpp" -o "$OUT/pid_udp_tests"
 "$OUT/pid_udp_tests"
@@ -10,3 +10,9 @@ mkdir -p "$OUT"
 "$OUT/crosshair_tracker_tests"
 "$CXX" -std=c++20 -O2 "$ROOT/tests/resource_governor_tests.cpp" -o "$OUT/resource_governor_tests"
 "$OUT/resource_governor_tests"
+
+if [[ "$(uname -m)" == "x86_64" ]]; then
+ "$CXX" -std=c++20 -O2 -mavx2 -c "$ROOT/src/preprocess_avx2.cpp" -o "$OUT/preprocess_avx2.o"
+ "$CXX" -std=c++20 -O2 "$ROOT/tests/preprocess_tests.cpp" "$ROOT/src/preprocess.cpp" "$OUT/preprocess_avx2.o" -o "$OUT/preprocess_tests"
+ "$OUT/preprocess_tests"
+fi

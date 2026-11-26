@@ -1,3 +1,7 @@
+# CSAssist V1.32.0 — Reliability and resource management
+
+See [V1.32 guide](V1.32.0-Guide.md) and [module audit](V1.32.0-Audit.md) for changes, validation and limitations. V1.31 is retained for rollback.
+
 # CSAssist V1.31.0 — Resource governor and frame pacing
 
 See [V1.31.0 guide](V1.31.0-Guide.md) for new settings, validation and limitations.

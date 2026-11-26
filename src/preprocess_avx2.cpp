@@ -14,7 +14,7 @@ void preprocessBgraToNchwAvx2(
     const __m256i channelMask = _mm256_set1_epi32(255);
     bool identity=width==inputSize;
     for(int x=0;identity&&x<inputSize;++x)identity=xMap[x]==x;
-    __m256 sumVector = _mm256_setzero_ps();
+    __m256i sumVector = _mm256_setzero_si256();
     __m256 maxVector = _mm256_setzero_ps();
 
     for (int y = 0; y < inputSize; ++y) {
@@ -43,17 +43,16 @@ void preprocessBgraToNchwAvx2(
             _mm256_storeu_ps(output + plane + dst, green);
             _mm256_storeu_ps(output + plane * 2 + dst, blue);
 
-            const __m256 pixelSum = _mm256_add_ps(
-                _mm256_add_ps(red, green), blue);
-            sumVector = _mm256_add_ps(sumVector, pixelSum);
+            const __m256i pixelSum = _mm256_add_epi32(_mm256_add_epi32(redI,greenI),blueI);
+            sumVector = _mm256_add_epi32(sumVector,pixelSum);
             maxVector = _mm256_max_ps(
                 maxVector, _mm256_max_ps(red, _mm256_max_ps(green, blue)));
         }
     }
 
-    alignas(32) float sums[8];
+    alignas(32) int32_t sums[8];
     alignas(32) float maxima[8];
-    _mm256_store_ps(sums, sumVector);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(sums),sumVector);
     _mm256_store_ps(maxima, maxVector);
 
     double total = 0.0;
@@ -62,6 +61,6 @@ void preprocessBgraToNchwAvx2(
         total += sums[i];
         maximum = (std::max)(maximum, maxima[i]);
     }
-    meanValue = static_cast<float>(total / (static_cast<double>(plane) * 3.0));
+    meanValue = static_cast<float>(total / (static_cast<double>(plane) * 3.0 * 255.0));
     maxValue = maximum;
 }

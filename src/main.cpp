@@ -265,6 +265,8 @@ class Engine {
     std::atomic<bool> governorFresh{false};
     std::deque<InferenceRunSample> inferenceRunSamples;
     std::mutex gpuMtx;
+    std::condition_variable gpuWorkCv;
+    std::atomic<bool> fatalWorkerFailure{false};
     std::atomic<int64_t> lastPreviewInvalidateNs{0};
     std::deque<std::chrono::steady_clock::time_point> readbackSamples;
     double readbackAgeMs=0;
@@ -553,6 +555,15 @@ class Engine {
         return buffer;
     }
 
+    // Set the shared predicate under each waiter mutex before notifying.
+    // This also wakes workers when no new desktop frames are arriving.
+    void requestWorkerStop() {
+        stopping.store(true,std::memory_order_release);
+        {std::lock_guard<std::mutex> lock(gpuMtx);}
+        gpuWorkCv.notify_all();
+        {std::lock_guard<std::mutex> lock(inferenceMtx);}
+        inferenceCv.notify_all();
+    }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
@@ -565,7 +576,13 @@ class Engine {
                 {
                     // The D3D11 immediate context is shared by WGC submission and
                     // this polling thread. Keep all context/slot access serialized.
-                    std::lock_guard<std::mutex> gpuLock(gpuMtx);
+                    std::unique_lock<std::mutex> gpuLock(gpuMtx);
+                    gpuWorkCv.wait(gpuLock,[this]{
+                        if(stopping.load(std::memory_order_acquire))return true;
+                        for(const auto& slot:slots)if(slot.pending)return true;
+                        return false;
+                    });
+                    if(stopping.load(std::memory_order_acquire))break;
                     std::array<bool,SlotCount> ready{};
                     size_t newest=SlotCount;
                     for(size_t i=0;i<SlotCount;++i) {
@@ -590,13 +607,13 @@ class Engine {
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
                         D3D11_MAPPED_SUBRESOURCE map{};
+                        out=acquireFrameBuffer(static_cast<size_t>(tw)*th*4);
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
                         if(FAILED(mapHr)) {
                             slots[newest].pending=false;
                             check_hresult(mapHr);
                         }
-                        out=acquireFrameBuffer(static_cast<size_t>(tw)*th*4);
                         for(UINT row=0;row<th;++row)
                             std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
@@ -650,16 +667,18 @@ class Engine {
                     std::lock_guard<std::mutex> lock(mtx);
                     readbackFailed=true;
                 }
-                std::wcerr<<L"[READBACK] D3D11 error: "<<e.message().c_str()<<L"\n";
-                stopping=true;
+                std::wcerr<<L"[ERROR] READBACK D3D11 error: "<<e.message().c_str()<<L"\n";
+                fatalWorkerFailure.store(true,std::memory_order_release);
+                requestWorkerStop();
                 break;
             } catch(std::exception const& e) {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     readbackFailed=true;
                 }
-                std::cerr<<"[READBACK] error: "<<e.what()<<std::endl;
-                stopping=true;
+                std::cerr<<"[ERROR] READBACK error: "<<e.what()<<std::endl;
+                fatalWorkerFailure.store(true,std::memory_order_release);
+                requestWorkerStop();
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -956,7 +975,7 @@ class Engine {
 
                 // Fail-closed output: held hotkey + fresh target + valid crosshair
                 // (when enabled) + non-zero quantized movement are required.
-                if(controlSender && isLatest) {
+                if(controlSender && isLatest && !stopping.load(std::memory_order_acquire)) {
                     assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
                     assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
                     assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
@@ -998,7 +1017,7 @@ class Engine {
                         hasLastPidTarget=true;
                         // A release may arrive while this frame is being prepared.
                         // Recheck the atomic gate immediately before enqueueing output.
-                        if(!assistHotkeyDown.load(std::memory_order_acquire)) {
+                        if(stopping.load(std::memory_order_acquire)||!assistHotkeyDown.load(std::memory_order_acquire)) {
                             controlSender->reset();
                             hasLastPidTarget=false;
                             assistHotkeyResetPending.store(false,std::memory_order_release);
@@ -1034,8 +1053,9 @@ class Engine {
                     inferenceFailed=true;
                     inferenceError=e.what();
                 }
-                std::cerr<<"[YOLO] inference worker "<<workerId
-                         <<" stopped: "<<inferenceError<<std::endl;
+                std::cerr<<"[ERROR] Inference worker "<<workerId<<" failed: "<<e.what()<<std::endl;
+                fatalWorkerFailure.store(true,std::memory_order_release);
+                requestWorkerStop();
                 break;
             }
         }
@@ -1121,6 +1141,7 @@ class Engine {
                     ctx->Flush();
                 }
             }
+            if(chosen!=SlotCount)gpuWorkCv.notify_one();
             if(chosen==SlotCount) {
                 ++readbackSkipped;
                 return;
@@ -1257,7 +1278,7 @@ public:
             schedulerThread=std::thread([this]{schedulerLoop();});
     }
     void stop() {
-        stopping.store(true,std::memory_order_release);
+        requestWorkerStop();
         if(runtimeConfigThread.joinable())runtimeConfigThread.join();
         inferenceCv.notify_all();
         if(schedulerThread.joinable())schedulerThread.join();
@@ -1271,6 +1292,7 @@ public:
             if(pool)pool.Close();
         }catch(...){}
     }
+    bool failed() const noexcept {return fatalWorkerFailure.load(std::memory_order_acquire);}
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
@@ -2200,6 +2222,7 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
            (gDesktopParent && WaitForSingleObject(gDesktopParent,0)==WAIT_OBJECT_0)) {
             DestroyWindow(w);return 0;
         }
+        if(engine&&engine->failed()){DestroyWindow(w);return 0;}
         if(engine)engine->title();return 0;
     case WM_DESTROY:PostQuitMessage(0);return 0;
     }
@@ -2458,7 +2481,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync);
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.31.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.32.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
@@ -2470,10 +2493,10 @@ int wmain(int argc,wchar_t** argv) {
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-        KillTimer(window,1);stopGlobalRmbFallback();e.stop();engine=nullptr;
+        KillTimer(window,1);stopGlobalRmbFallback();e.stop();const bool failed=e.failed();engine=nullptr;
         if(gDesktopStopEvent){CloseHandle(gDesktopStopEvent);gDesktopStopEvent=nullptr;}
         if(gDesktopParent){CloseHandle(gDesktopParent);gDesktopParent=nullptr;}
-        return 0;
+        return failed?3:0;
     }catch(winrt::hresult_error const& e){
         if(gDesktopManaged)std::cerr<<"[ERROR] "<<wideToUtf8(e.message().c_str())<<std::endl;
         else MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);
