@@ -394,6 +394,8 @@ class Engine {
                         base.pid=runtimeSettingsSnapshot();
                         base.roi=roi();
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
+                        base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
+                        base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {
                             std::lock_guard<std::mutex> crosshairLock(crosshairMtx);
                             base.crosshair=runtimeCrosshairSettings;
@@ -426,7 +428,7 @@ class Engine {
                             if(next.roi!=roi())resize(next.roi);
                             if(next.crosshairEnabled!=crosshairEnabled.load(std::memory_order_acquire))
                                 setCrosshairEnabled(next.crosshairEnabled);
-                            std::cout<<"[CONFIG] Live settings applied | ROI="<<roi()
+                            std::cout<<"[CONFIG] Live settings applied | revision="<<next.revision<<" | ROI="<<roi()
                                      <<" | prediction="<<(next.pid.predictionEnabled?"ON":"OFF")
                                      <<" | crosshair="<<(next.crosshairEnabled?"ON":"OFF")
                                      <<" | inference FPS idle/active="<<next.idleInferenceFps<<"/"<<next.activeInferenceFps
@@ -532,7 +534,7 @@ class Engine {
         }
         auto buffer=std::make_shared<std::vector<uint8_t>>();
         buffer->resize(bytes);
-        frameBufferPool.push_back(buffer);
+        if(frameBufferPool.size()<8)frameBufferPool.push_back(buffer);
         return buffer;
     }
 
@@ -1829,6 +1831,8 @@ void publishPhysicalHotkey(bool down,RmbInputSource source) {
     }
 }
 
+static HANDLE gDesktopStopEvent=nullptr,gDesktopParent=nullptr;
+static bool gDesktopManaged=false;
 LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
     if(code==HC_ACTION) {
         const auto* m=reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
@@ -2183,7 +2187,12 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
             else if(p==VK_ESCAPE)DestroyWindow(w);
         }
         return 0;
-    case WM_TIMER:if(engine)engine->title();return 0;
+    case WM_TIMER:
+        if((gDesktopStopEvent && WaitForSingleObject(gDesktopStopEvent,0)==WAIT_OBJECT_0)||
+           (gDesktopParent && WaitForSingleObject(gDesktopParent,0)==WAIT_OBJECT_0)) {
+            DestroyWindow(w);return 0;
+        }
+        if(engine)engine->title();return 0;
     case WM_DESTROY:PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(w,m,p,l);
@@ -2198,6 +2207,7 @@ int wmain(int argc,wchar_t** argv) {
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0;
+        std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"low",ovQueueThrottle=L"high";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -2239,6 +2249,8 @@ int wmain(int argc,wchar_t** argv) {
                 if(ovQueueThrottle!=L"low"&&ovQueueThrottle!=L"medium"&&ovQueueThrottle!=L"high")
                     throw std::runtime_error("--ov-queue-throttle must be low, medium, or high");
             }
+            else if(a==L"--stop-event"&&i+1<argc){desktopStopName=argv[++i];gDesktopManaged=true;}
+            else if(a==L"--parent-pid"&&i+1<argc){desktopParentPid=std::stoul(argv[++i]);gDesktopManaged=true;}
             else if(a==L"--cpu")cpu=true;
             else if(a==L"--no-preview")noPreview=true;
             else if(a==L"--preview-fps"&&i+1<argc)previewHz=std::clamp(std::stoi(argv[++i]),1,240);
@@ -2312,6 +2324,14 @@ int wmain(int argc,wchar_t** argv) {
                 else throw std::runtime_error("--dml-queue must be high or normal");
             }
             else throw std::runtime_error("Invalid command-line arguments");
+        }
+        if(!desktopStopName.empty()) {
+            gDesktopStopEvent=OpenEventW(SYNCHRONIZE,FALSE,desktopStopName.c_str());
+            if(!gDesktopStopEvent)throw std::runtime_error("Could not open desktop stop event");
+        }
+        if(desktopParentPid) {
+            gDesktopParent=OpenProcess(SYNCHRONIZE,FALSE,desktopParentPid);
+            if(!gDesktopParent)throw std::runtime_error("Desktop parent process is not available");
         }
         const auto appDirectory=std::filesystem::absolute(argv[0]).parent_path();
         const auto runtimeConfigPath=appDirectory/L"runtime_params.ini";
@@ -2428,7 +2448,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle));
         e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.29.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
+        std::cout<<"[V1.30.0] Live runtime config + seven-class aim points + timestamp prediction + HSV/RGB crosshair + GPU queue resource hints + adaptive inference FPS"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
@@ -2441,10 +2461,16 @@ int wmain(int argc,wchar_t** argv) {
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
         KillTimer(window,1);stopGlobalRmbFallback();e.stop();engine=nullptr;
+        if(gDesktopStopEvent){CloseHandle(gDesktopStopEvent);gDesktopStopEvent=nullptr;}
+        if(gDesktopParent){CloseHandle(gDesktopParent);gDesktopParent=nullptr;}
         return 0;
     }catch(winrt::hresult_error const& e){
-        MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);return 2;
+        if(gDesktopManaged)std::cerr<<"[ERROR] "<<wideToUtf8(e.message().c_str())<<std::endl;
+        else MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);
+        return 2;
     }catch(std::exception const& e){
-        MessageBoxA(nullptr,e.what(),"WGC error",MB_OK|MB_ICONERROR);return 1;
+        if(gDesktopManaged)std::cerr<<"[ERROR] "<<e.what()<<std::endl;
+        else MessageBoxA(nullptr,e.what(),"WGC error",MB_OK|MB_ICONERROR);
+        return 1;
     }
 }

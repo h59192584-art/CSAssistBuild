@@ -1,3 +1,7 @@
+# CSAssist V1.30.0 — WPF Desktop, Model Preflight and Diagnostics
+
+New desktop launcher: `CSAssist.exe`. See [V1.30.0 guide](V1.30.0-Guide.md). The existing V1.29 inference backend is retained.
+
 # CSAssist V1.29.0 — B580 Resource Control, 256/320/416 Profiles, HSV/RGB Crosshair
 
 V1.28.0 is an incremental update built on V1.27.2. The native WGC capture, newest-frame mailbox, OpenVINO/DirectML backends, MAKCU serial queue and existing output path are retained.

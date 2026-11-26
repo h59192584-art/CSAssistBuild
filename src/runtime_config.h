@@ -11,6 +11,7 @@
 
 struct RuntimeSettingsFile {
     PidSettings pid;
+    int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
     int idleInferenceFps=15;
@@ -85,7 +86,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     auto i=[&](const char* key,int& v,int lo,int hi){return parseInt(values,std::string("global.")+key,v,lo,hi);};
     auto b=[&](const char* key,bool& v){return parseBool(values,std::string("global.")+key,v);};
     auto pb=[&](const char* key,bool& v){return parseBool(values,std::string("pid.")+key,v);};
-    if(!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
+    if(!i("revision",candidate.revision,0,2147483647)||!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
        !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,60)||
        !parseInt(values,"global.active_inference_fps",candidate.activeInferenceFps,1,180)||
        !parseInt(values,"crosshair.mode",candidate.crosshair.colorMode,0,2)||

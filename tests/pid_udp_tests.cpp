@@ -91,13 +91,14 @@ int main() {
         const auto path=std::filesystem::temp_directory_path()/L"csassist_v128_runtime_test.ini";
         {
             std::ofstream f(path,std::ios::binary|std::ios::trunc);
-            f<<"[global]\nroi=320\ncrosshair_enabled=1\nidle_inference_fps=12\nactive_inference_fps=60\n"
+            f<<"[global]\nrevision=42\nroi=320\ncrosshair_enabled=1\nidle_inference_fps=12\nactive_inference_fps=60\n"
              <<"[crosshair]\nmode=1\nsearch_radius=42\nmin_pixels=5\nh_min=170\nh_max=10\ns_min=140\ns_max=255\nv_min=100\nv_max=255\nrgb_r=10\nrgb_g=220\nrgb_b=20\nrgb_tolerance=32\n"
              <<"[pid]\nkp_x=0.4\nprediction_enabled=1\nlatency_comp_ms=6\n"
              <<"[classes]\nclass2_enabled=1\nclass2_priority=3\nclass2_x=0.45\nclass2_y=0.6\nclass2_confidence=0.25\n";
         }
         RuntimeSettingsFile base,loaded;std::string error;
         check(loadRuntimeSettingsIni(path,base,loaded,error),"valid runtime INI should load");
+        check(loaded.revision==42,"Config revision should load");
         check(loaded.roi==320&&loaded.crosshairEnabled,"ROI and crosshair live settings should load");
         check(loaded.idleInferenceFps==12&&loaded.activeInferenceFps==60,
               "idle/active inference FPS caps should load");

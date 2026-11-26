@@ -1,0 +1,38 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Web.Script.Serialization;
+namespace CSAssist.Desktop {
+ internal sealed class Spec {
+  public string Group,Key,Label,Default,Tip; public string[] Options; public double? Min,Max; public bool Int,Bool,Live;
+ }
+ internal static class Settings {
+  static readonly CultureInfo C=CultureInfo.InvariantCulture;
+  public static readonly JavaScriptSerializer Json=new JavaScriptSerializer{MaxJsonLength=4*1024*1024};
+  public static readonly List<Spec> Specs=new List<Spec>();
+  static void Opt(string g,string k,string l,string d,string choices,string tip="",bool live=false){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Options=choices.Split('|'),Tip=tip,Live=live});}
+  static void Text(string g,string k,string l,string d,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Tip=tip});}
+  static void Num(string g,string k,string l,string d,double lo,double hi,bool integer=false,bool live=true,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Min=lo,Max=hi,Int=integer,Live=live,Tip=tip});}
+  static void Bool(string g,string k,string l,bool d,bool live=false,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d?"true":"false",Bool=true,Live=live,Tip=tip});}
+  static Settings(){
+   const string m="采集与模型",r="资源与显示",x="准星设置",p="控制参数",d="设备与快捷键";
+   Text(m,"model","ONNX 文件","","导入后自动读取模型尺寸；核心启动时验证兼容性");Opt(m,"model_size","模型输入尺寸","416","256|320|416","模型文件的固定输入尺寸");Opt(m,"roi","采集 ROI","416","256|320|416|512|640|768","采集尺寸独立于模型尺寸",true);Opt(m,"capture","采集源","monitor","monitor|window");Text(m,"window_process","窗口进程名","hl.exe","仅在窗口采集模式使用");Text(m,"window_title","窗口标题关键词","","可选");Opt(m,"buffers","WGC 缓冲数量","2","1|2|3");Opt(m,"backend","推理后端","openvino","openvino|directml");Opt(r,"requests","Request 数量","1","1|2","修改后需重启推理");Bool(r,"preview","显示预览",true);Num(r,"preview_fps","预览 FPS","30",1,240,true,false);Num(r,"idle_inference_fps","闲置 FPS","15",1,60,true);Num(r,"active_inference_fps","触发 FPS","60",1,180,true);Opt(r,"ov_queue_priority","GPU 队列优先级","low","low|medium|high");Opt(r,"ov_queue_throttle","GPU 节流提示","high","low|medium|high","驱动提示，不是硬性占用率限制");
+   Bool(x,"crosshair_enabled","启用准星检测",false,true);Opt(x,"crosshair_mode","颜色模式","sampled-hsv","sampled-hsv|manual-hsv|manual-rgb","F8 仅用于 sampled-hsv",true);Num(x,"crosshair_search_radius","搜索半径","36",4,200,true);Num(x,"crosshair_min_pixels","最少像素","3",1,100,true);
+   foreach(var item in new[]{"h_min","h_max","s_min","s_max","v_min","v_max","rgb_r","rgb_g","rgb_b","rgb_tolerance"}){int max=item.StartsWith("h_")?179:item=="rgb_tolerance"?442:255;string def=item=="h_max"?"179":item.EndsWith("_max")||item=="rgb_g"?"255":item=="s_min"||item=="v_min"?"100":item=="rgb_tolerance"?"45":"0";Num(x,"crosshair_"+item,item.ToUpperInvariant(),def,0,max,true);}
+   foreach(var axis in new[]{"x","y"})foreach(var gain in new[]{"kp","ki","kd"})Num(p,gain+"_"+axis,gain.ToUpperInvariant()+" "+axis.ToUpperInvariant(),gain=="kp"?"0.12":"0",-1000,1000);
+   Num(p,"deadzone","死区 (px)","1.5",0,416);Num(p,"max_move","最大步长 (0 不限)","0",0,32767);Num(p,"smooth","平滑","0.45",0,1);Num(p,"confidence","全局置信度","0.35",0,1);Num(p,"derivative_filter_ms","微分滤波 (ms)","8",1,100);Bool(p,"prediction_enabled","速度预测补偿",true,true);Num(p,"latency_comp_ms","额外延迟 (ms)","8",0,80);Num(p,"max_prediction_ms","最大预测 (ms)","35",0,80);Num(p,"max_lead_px","最大提前 (px)","12",0,64);Num(p,"velocity_alpha","速度平滑","0.35",0.01,1);Num(p,"max_target_speed","最大目标速度","2500",50,10000);
+   var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","启用",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);}
+   Bool(d,"assist_enabled","启用设备输出",false,false,"仅限自行控制的离线测试环境；每次启动需明确启用");Text(d,"hotkey","快捷键","mouse-right");Opt(d,"hotkey_mode","触发方式","hold","hold|toggle");Opt(d,"output_mode","输出方式","udp","udp|makcu");Text(d,"receiver_ip","副机 IPv4","192.168.77.2");Num(d,"port","UDP 端口","46792",1,65535,true,false);Text(d,"makcu_port","COM 端口","COM5");Opt(d,"makcu_baud","波特率","auto","auto|4000000|115200");
+  }
+  public static Dictionary<string,string> Defaults(string host){var d=Specs.ToDictionary(s=>s.Key,s=>s.Default);d["model"]=Path.Combine(host,"cs1.6-26s-416-fp16.onnx");return d;}
+  public static Dictionary<string,string> Read(string path,string host){var d=Defaults(host);if(!File.Exists(path))return d;var raw=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path,Encoding.UTF8));foreach(var kv in raw){if(d.ContainsKey(kv.Key)&&kv.Value!=null)d[kv.Key]=kv.Value is bool?((bool)kv.Value?"true":"false"):Convert.ToString(kv.Value,C);}return d;}
+  public static string Validate(Dictionary<string,string> d){foreach(var s in Specs){string v=d[s.Key];if(v.IndexOfAny(new[]{'\r','\n','\0'})>=0)return s.Label+" 含非法字符";if(s.Options!=null&&!s.Options.Contains(v))return s.Label+" 不在选项中";if(s.Bool&&v!="true"&&v!="false")return s.Label+" 必须为布尔值";if(s.Min.HasValue){double n;int i;if(!double.TryParse(v,NumberStyles.Float,C,out n)||double.IsNaN(n)||double.IsInfinity(n)||n<s.Min||n>s.Max||(s.Int&&!int.TryParse(v,NumberStyles.Integer,C,out i)))return s.Label+" 必须在 "+s.Min+" ～ "+s.Max+" 之间"+(s.Int?"，且为整数":"");}}if(int.Parse(d["crosshair_s_min"],C)>int.Parse(d["crosshair_s_max"],C)||int.Parse(d["crosshair_v_min"],C)>int.Parse(d["crosshair_v_max"],C))return "S/V 最小值不能大于最大值";return null;}
+  public static void Atomic(string path,string value){Directory.CreateDirectory(Path.GetDirectoryName(path));string t=path+"."+Guid.NewGuid().ToString("N")+".tmp";try{File.WriteAllText(t,value,new UTF8Encoding(false));if(File.Exists(path))File.Replace(t,path,null);else File.Move(t,path);}finally{if(File.Exists(t))File.Delete(t);}}
+  public static void Save(string path,Dictionary<string,string> d){var data=new Dictionary<string,object>();foreach(var s in Specs)data[s.Key]=s.Bool?(object)(d[s.Key]=="true"):s.Int?(object)int.Parse(d[s.Key],C):d[s.Key];Atomic(path,Json.Serialize(data));}
+  public static string Ini(Dictionary<string,string>d,int revision){var s=new StringBuilder();Action<string,string> put=(k,v)=>s.AppendLine(k+"="+v);Func<string,string> b=k=>d[k]=="true"?"1":"0";s.AppendLine("[global]");put("revision",revision.ToString(C));foreach(var k in new[]{"roi","idle_inference_fps","active_inference_fps"})put(k,d[k]);put("crosshair_enabled",b("crosshair_enabled"));s.AppendLine("[pid]");foreach(var k in new[]{"kp_x","ki_x","kd_x","kp_y","ki_y","kd_y","deadzone","max_move","smooth","derivative_filter_ms","latency_comp_ms","max_prediction_ms","max_lead_px","velocity_alpha","max_target_speed"})put(k,d[k]);put("min_confidence",d["confidence"]);put("prediction_enabled",b("prediction_enabled"));s.AppendLine("[classes]");foreach(var spec in Specs.Where(x=>x.Key.StartsWith("class")))put(spec.Key,spec.Bool?b(spec.Key):d[spec.Key]);s.AppendLine("[crosshair]");put("mode",Array.IndexOf(new[]{"sampled-hsv","manual-hsv","manual-rgb"},d["crosshair_mode"]).ToString(C));foreach(var spec in Specs.Where(x=>x.Key.StartsWith("crosshair_")&&x.Key!="crosshair_mode"&&x.Key!="crosshair_enabled"))put(spec.Key.Substring(10),d[spec.Key]);return s.ToString();}
+  public static void SelfTest(){var d=Defaults(Path.GetTempPath());if(Validate(d)!=null)throw new Exception("default validation");if(!Ini(d,42).Contains("revision=42")||!Ini(d,42).Contains("search_radius=36"))throw new Exception("ini");d["idle_inference_fps"]="1.5";if(Validate(d)==null)throw new Exception("integer validation");}
+ }
+}
