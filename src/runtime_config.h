@@ -120,6 +120,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("smooth",candidate.pid.smooth,0,1)||
        !d("derivative_filter_ms",candidate.pid.derivativeFilterMs,1,100)||
        !d("min_confidence",candidate.pid.minConfidence,0,1)||
+       !pb("direction_brake",candidate.pid.directionBrake)||
        !pb("prediction_enabled",candidate.pid.predictionEnabled)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||
        !d("max_prediction_ms",candidate.pid.maxPredictionMs,0,80)||

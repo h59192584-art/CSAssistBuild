@@ -1,7 +1,7 @@
 #pragma once
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
-#include <openvino/preprocess/pre_post_process.hpp>
+#include <openvino/core/preprocess/pre_post_process.hpp>
 #include <openvino/runtime/properties.hpp>
 #include <openvino/runtime/intel_gpu/properties.hpp>
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
@@ -44,6 +44,7 @@ class OpenVinoDetector {
     bool asyncMode_=false;
     int inputSize_=416;
     ov::element::Type inputType_=ov::element::f32;
+    bool nativeInput_=false;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -51,7 +52,9 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32") {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false) {
+        nativeInput_=nativeInput;
+        if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {
@@ -194,10 +197,10 @@ public:
             if(compiledOutputShape.size()!=3 || compiledOutputShape[0]!=1 ||
                compiledOutputShape[1]!=static_cast<size_t>(outputRows_) || compiledOutputShape[2]!=6)
                 throw std::runtime_error("Compiled output tensor does not match [1,N,6]");
-            workers_[static_cast<size_t>(i)].hostInput=ov::Tensor(inputType_,ov::Shape{1,3,static_cast<size_t>(inputSize_),static_cast<size_t>(inputSize_)});
+            workers_[static_cast<size_t>(i)].hostInput=nativeInput_?request.get_input_tensor():ov::Tensor(inputType_,ov::Shape{1,3,static_cast<size_t>(inputSize_),static_cast<size_t>(inputSize_)});
             if(inputType_==ov::element::f16)
                 workers_[static_cast<size_t>(i)].inputScratch.resize(static_cast<size_t>(inputSize_)*inputSize_*3);
-            request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
+            if(!nativeInput_)request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
         provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
@@ -205,6 +208,7 @@ public:
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
         provider_+=" [INPUT="+std::string(inputPrecisionName())+"]";
+        provider_+=nativeInput_?" [NATIVE-HOST-TENSOR]":" [EXTERNAL-HOST-TENSOR]";
         provider_+=asyncMode_?" [ASYNC-CALLBACK]":" [SYNC]";
         if(sharedDevice)provider_+=" [D3D11-CONTEXT]";
         try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
@@ -247,7 +251,7 @@ public:
             worker.mapWidth=width;worker.mapHeight=height;
         }
         worker.prepStart=clock::now();
-        request.set_input_tensor(worker.hostInput);
+        if(!nativeInput_)request.set_input_tensor(worker.hostInput);
         auto input=worker.hostInput;
         float* dst=inputType_==ov::element::f16?worker.inputScratch.data():input.data<float>();
         preprocessBgraToNchw(

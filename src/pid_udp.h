@@ -33,6 +33,7 @@ struct PidSettings {
     double kpY=0.12,kiY=0.0,kdY=0.0;
     double deadzone=1.5;
     double maxMove=0.0; // 0 = no user-configured step clamp; packet remains int16-safe.
+    bool directionBrake=false; // optional stability guard; legacy behavior remains default.
     double smooth=0.45; // EMA alpha calibrated at 60 Hz; converted to time-adaptive alpha.
     double derivativeFilterMs=8.0;
     double minConfidence=0.35; // global floor; class threshold may be stricter
@@ -82,6 +83,7 @@ public:
             return 0.0;
         }
 
+        if(settings.directionBrake&&hasPrevious_&&((error>0.0)!=(previousError_>0.0)))reset();
         const double derivativeRaw=hasPrevious_?(error-previousError_)/dt:0.0;
         const double derivativeTau=std::clamp(settings.derivativeFilterMs,1.0,100.0)/1000.0;
         const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
@@ -296,6 +298,10 @@ public:
 
         const double ex=targetX-originX;
         const double ey=targetY-originY;
+        if(settings_.directionBrake) {
+            if((ex>0.0)!=(lastErrorX_>0.0))fractionalX_=0.0;
+            if((ey>0.0)!=(lastErrorY_>0.0))fractionalY_=0.0;
+        }
         lastErrorX_=ex;
         lastErrorY_=ey;
 
@@ -354,7 +360,7 @@ public:
             settings_.kdX!=settings.kdX||settings_.kpY!=settings.kpY||
             settings_.kiY!=settings.kiY||settings_.kdY!=settings.kdY||
             settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
-            settings_.smooth!=settings.smooth||
+            settings_.smooth!=settings.smooth||settings_.directionBrake!=settings.directionBrake||
             settings_.derivativeFilterMs!=settings.derivativeFilterMs;
         settings_=settings;
         if(pidChanged||classChanged)reset();

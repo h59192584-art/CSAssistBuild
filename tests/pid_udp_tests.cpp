@@ -86,6 +86,22 @@ int main() {
         check(std::abs(second.second-100.0)<1e-6,"stationary axis must not receive cross-axis lead");
     }
 
+    // V1.42: generic sign reversal regression.
+    {
+        PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=0.2;
+        BoundedPidAxis legacy,guarded;
+        for(int i=0;i<20;++i) {
+            cfg.directionBrake=false;legacy.update(20.0,0.01,0.5,0.0,0.0,cfg);
+            cfg.directionBrake=true;guarded.update(20.0,0.01,0.5,0.0,0.0,cfg);
+        }
+        cfg.directionBrake=false;
+        const double old=legacy.update(-2.0,0.01,0.5,0.0,0.0,cfg);
+        cfg.directionBrake=true;
+        const double fresh=guarded.update(-2.0,0.01,0.5,0.0,0.0,cfg);
+        check(old>0.0&&fresh<0.0,"optional reversal guard clears prior output");
+        guarded.reset();
+        check(guarded.update(0.0,0.01,0.5,0.0,0.0,cfg)==0.0,"reset and zero error suppress motion");
+    }
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {
