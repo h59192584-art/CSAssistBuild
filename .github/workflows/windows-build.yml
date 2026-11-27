@@ -339,6 +339,46 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (echo Model file not found.& pause & exit /b 1)
+          echo Read-only wake-query A/B: 100us poll.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake --readback-poll-us 100
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ReadbackWake_100us_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (echo Model file not found.& pause & exit /b 1)
+          echo Read-only wake-query A/B: 250us poll.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake --readback-poll-us 250
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ReadbackWake_250us_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (echo Model file not found.& pause & exit /b 1)
+          echo Read-only wake-query A/B: 500us poll.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake --readback-poll-us 500
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ReadbackWake_500us_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (echo Model file not found.& pause & exit /b 1)
+          echo Read-only wake-query A/B: 1000us poll.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake --readback-poll-us 1000
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ReadbackWake_1000us_ReadOnly.bat") -Encoding ASCII
       - name: Stage V1.44.0 desktop and source archive
         shell: pwsh
         run: |
