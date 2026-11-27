@@ -361,6 +361,8 @@ class Engine {
     std::atomic<double> assistPredictedLeadX{0.0},assistPredictedLeadY{0.0};
     std::atomic<double> assistTargetVelocityX{0.0},assistTargetVelocityY{0.0};
     std::atomic<double> assistPredictionHorizonMs{0.0},assistControlEnqueueMs{0.0};
+    std::atomic<double> assistPredictionInnovationPx{0.0},assistPredictionRobustWeight{1.0};
+    std::atomic<double> assistOutputDispatchLatencyMs{0.0};
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
@@ -1077,11 +1079,16 @@ class Engine {
                     std::pair<double,double> predicted;
                     {
                         std::lock_guard<std::mutex> motionLock(motionMtx);
+                        const double dispatchLatencyMs=controlSender
+                            ?controlSender->estimatedDispatchLatencyMs():0.0;
                         predicted=motionPredictor.update(previewAim->first,previewAim->second,
-                            capturedAt,endAge,aimClass,cfg);
+                            capturedAt,endAge,aimClass,cfg,dispatchLatencyMs);
                         assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
                         assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
                         assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
+                        assistPredictionInnovationPx.store(motionPredictor.innovationPx(),std::memory_order_relaxed);
+                        assistPredictionRobustWeight.store(motionPredictor.robustWeight(),std::memory_order_relaxed);
+                        assistOutputDispatchLatencyMs.store(motionPredictor.outputLatencyMs(),std::memory_order_relaxed);
                     }
                     predictedAim=predicted;
                     assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
@@ -1100,6 +1107,9 @@ class Engine {
                     assistTargetVelocityX.store(0.0,std::memory_order_relaxed);
                     assistTargetVelocityY.store(0.0,std::memory_order_relaxed);
                     assistPredictionHorizonMs.store(0.0,std::memory_order_relaxed);
+                    assistPredictionInnovationPx.store(0.0,std::memory_order_relaxed);
+                    assistPredictionRobustWeight.store(1.0,std::memory_order_relaxed);
+                    assistOutputDispatchLatencyMs.store(0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint.reset();
                 }
@@ -2028,6 +2038,9 @@ public:
                 <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
                 <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
+                <<" | PredictorInnovationPx="<<assistPredictionInnovationPx.load()
+                <<" | PredictorRobustWeight="<<assistPredictionRobustWeight.load()
+                <<" | OutputDispatchEmaMs="<<assistOutputDispatchLatencyMs.load()
                 <<" | ControlEnqueueMs="<<assistControlEnqueueMs.load()
                 <<" | PIDKpXY="<<pidLogSettings.kpX<<","<<pidLogSettings.kpY
                 <<" | PIDKiXY="<<pidLogSettings.kiX<<","<<pidLogSettings.kiY

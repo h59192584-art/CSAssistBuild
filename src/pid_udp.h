@@ -130,55 +130,99 @@ class TargetMotionPredictor {
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
+    double residualVariance_=4.0;
+    double lastInnovationPx_=0.0;
+    double lastRobustWeight_=1.0;
+    double lastOutputLatencyMs_=0.0;
     double lastHorizonMs_=0.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
 public:
     void reset() {
         valid_=false;classId_=-1;lastX_=lastY_=0.0;
-        velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;lastFrameAt_={};
+        velocityX_=velocityY_=0.0;
+        residualVariance_=4.0;
+        lastInnovationPx_=0.0;
+        lastRobustWeight_=1.0;
+        lastOutputLatencyMs_=0.0;
+        lastHorizonMs_=0.0;
+        lastFrameAt_={};
     }
 
+    // Robust alpha-beta observer in screen coordinates. The Huber gate limits
+    // isolated detector jumps; a hard outlier is not allowed to move the
+    // measurement anchor, so the next good frame does not create a false
+    // reverse-velocity impulse. This is deliberately not an LQR: the host
+    // receives relative screen error and dispatches relative mouse deltas,
+    // not absolute stage-position feedback.
     std::pair<double,double> update(double x,double y,
         std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
-        int classId,const PidSettings& settings) {
+        int classId,const PidSettings& settings,double downstreamLatencyMs=0.0) {
         if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(frameAgeMs)) {
             reset();return {x,y};
         }
+
+        const double dispatchMs=std::isfinite(downstreamLatencyMs)
+            ?std::clamp(downstreamLatencyMs,0.0,40.0):0.0;
+        lastOutputLatencyMs_=dispatchMs;
+        const double maxSpeed=std::clamp(settings.maxTargetSpeed,50.0,10000.0);
+        const double horizonMs=std::clamp(frameAgeMs+
+            std::clamp(settings.latencyCompMs,0.0,80.0)+dispatchMs,0.0,
+            std::clamp(settings.maxPredictionMs,0.0,80.0));
+
         const double dx=x-lastX_,dy=y-lastY_;
         const double dt=valid_&&frameAt>lastFrameAt_
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
-            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;
-            return {x,y};
-        }
-
-        double rawVx=dx/dt,rawVy=dy/dt;
-        const double maxSpeed=std::clamp(settings.maxTargetSpeed,50.0,10000.0);
-        const double rawSpeed=std::hypot(rawVx,rawVy);
-        if(rawSpeed>maxSpeed) {
-            const double scale=maxSpeed/rawSpeed;rawVx*=scale;rawVy*=scale;
-        }
-        // velocityAlpha is defined at a 10 ms reference interval (100 Hz).
-        // Convert it to the actual capture-frame dt so the filter time constant
-        // is stable when WGC/inference FPS changes. At 100 Hz this is identical
-        // to the previous V1.39 response.
-        const double referenceAlpha=std::clamp(settings.velocityAlpha,0.01,1.0);
-        const double alpha=referenceAlpha>=1.0?1.0:
-            1.0-std::pow(1.0-referenceAlpha,dt/0.010);
-        velocityX_+=alpha*(rawVx-velocityX_);
-        velocityY_+=alpha*(rawVy-velocityY_);
-
-        lastX_=x;lastY_=y;lastFrameAt_=frameAt;
-        if(!settings.predictionEnabled) {
+            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
+            residualVariance_=4.0;
+            lastInnovationPx_=0.0;
+            lastRobustWeight_=1.0;
             lastHorizonMs_=0.0;
             return {x,y};
         }
-        const double horizonMs=std::clamp(frameAgeMs+
-            std::clamp(settings.latencyCompMs,0.0,80.0),0.0,
-            std::clamp(settings.maxPredictionMs,0.0,80.0));
-        lastHorizonMs_=horizonMs;
+
+        const double predictedX=lastX_+velocityX_*dt;
+        const double predictedY=lastY_+velocityY_*dt;
+        const double innovationX=x-predictedX;
+        const double innovationY=y-predictedY;
+        const double innovation=std::hypot(innovationX,innovationY);
+        const double gate=std::clamp(6.0+3.0*std::sqrt(residualVariance_),12.0,28.0);
+        const double hardGate=std::max(2.0*gate,maxSpeed*dt*1.25);
+        lastInnovationPx_=innovation;
+        lastHorizonMs_=settings.predictionEnabled?horizonMs:0.0;
+
+        // Ignore one implausible observation without advancing the time/position
+        // anchor. If the target really moved, the next timestamped observation
+        // spans the gap and can be accepted against the larger elapsed interval.
+        if(innovation>hardGate) {
+            lastRobustWeight_=0.0;
+            if(!settings.predictionEnabled)return {x,y};
+            return {predictedX+velocityX_*horizonMs/1000.0,
+                    predictedY+velocityY_*horizonMs/1000.0};
+        }
+
+        const double robustWeight=innovation>gate?gate/innovation:1.0;
+        lastRobustWeight_=robustWeight;
+        const double referenceAlpha=std::clamp(settings.velocityAlpha,0.01,1.0);
+        const double alpha=referenceAlpha>=1.0?1.0:
+            1.0-std::pow(1.0-referenceAlpha,dt/0.010);
+        velocityX_+=alpha*robustWeight*(innovationX/dt);
+        velocityY_+=alpha*robustWeight*(innovationY/dt);
+
+        const double speed=std::hypot(velocityX_,velocityY_);
+        if(speed>maxSpeed) {
+            const double scale=maxSpeed/speed;
+            velocityX_*=scale;velocityY_*=scale;
+        }
+
+        const double boundedResidual=std::min(innovation*innovation,gate*gate);
+        residualVariance_=std::clamp(0.90*residualVariance_+
+            0.10*boundedResidual,4.0,400.0);
+        lastX_=x;lastY_=y;lastFrameAt_=frameAt;
+
+        if(!settings.predictionEnabled)return {x,y};
         double leadX=velocityX_*horizonMs/1000.0;
         double leadY=velocityY_*horizonMs/1000.0;
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
@@ -192,6 +236,10 @@ public:
     double velocityX() const { return velocityX_; }
     double velocityY() const { return velocityY_; }
     double lastHorizonMs() const { return lastHorizonMs_; }
+    double innovationPx() const { return lastInnovationPx_; }
+    double robustWeight() const { return lastRobustWeight_; }
+    double residualVariance() const { return residualVariance_; }
+    double outputLatencyMs() const { return lastOutputLatencyMs_; }
 };
 
 enum class UdpSendResult {
@@ -377,6 +425,10 @@ public:
     uint64_t outputWriteErrors()const{return makcu_?makcu_->writeErrors():0;}
     MakcuTimingSnapshot outputTimingSnapshotAndClear() {
         return makcu_?makcu_->timingSnapshotAndClear():MakcuTimingSnapshot{};
+    }
+    // Host-side serial queue wait + WriteFile call; not a device ACK.
+    double estimatedDispatchLatencyMs() const {
+        return makcu_?makcu_->estimatedDispatchLatencyMs():0.0;
     }
     uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}

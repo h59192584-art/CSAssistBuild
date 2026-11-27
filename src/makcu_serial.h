@@ -33,6 +33,7 @@ class MakcuSerialSender {
     std::chrono::steady_clock::time_point pendingOldestFrameAt_{};
     std::chrono::steady_clock::time_point pendingNewestFrameAt_{};
     RollingLatencyStats timingStats_;
+    std::atomic<double> dispatchLatencyEmaMs_{0.0};
     std::atomic<bool> failed_{false};
     std::atomic<bool> armed_{false};
     std::atomic<uint64_t> outputGeneration_{0};
@@ -153,6 +154,14 @@ class MakcuSerialSender {
             const double newestAgeMs=newestFrameAt.time_since_epoch().count()
                 ?std::chrono::duration<double,std::milli>(writeCompleted-newestFrameAt).count():0.0;
             timingStats_.record(queueWaitMs,writeCallMs,oldestAgeMs,newestAgeMs);
+            const double dispatchMs=queueWaitMs+writeCallMs;
+            double previous=dispatchLatencyEmaMs_.load(std::memory_order_relaxed);
+            for(;;) {
+                const double next=previous<=0.0?dispatchMs:
+                    0.20*dispatchMs+0.80*previous;
+                if(dispatchLatencyEmaMs_.compare_exchange_weak(previous,next,
+                    std::memory_order_relaxed,std::memory_order_relaxed))break;
+            }
             written_.fetch_add(1,std::memory_order_relaxed);
         }
     }
@@ -242,6 +251,9 @@ public:
     uint64_t expired() const { return expired_.load(std::memory_order_relaxed); }
     uint64_t cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
     uint64_t writeErrors() const { return writeErrors_.load(std::memory_order_relaxed); }
+    double estimatedDispatchLatencyMs() const {
+        return dispatchLatencyEmaMs_.load(std::memory_order_relaxed);
+    }
     MakcuTimingSnapshot timingSnapshotAndClear() { return timingStats_.snapshotAndClear(); }
 };
 
@@ -259,6 +271,7 @@ public:
     uint64_t expired() const { return 0; }
     uint64_t cancelled() const { return 0; }
     uint64_t writeErrors() const { return 0; }
+    double estimatedDispatchLatencyMs() const { return 0.0; }
     MakcuTimingSnapshot timingSnapshotAndClear() { return {}; }
 };
 #endif

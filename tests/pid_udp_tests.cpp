@@ -86,6 +86,46 @@ int main() {
         check(std::abs(second.second-100.0)<1e-6,"stationary axis must not receive cross-axis lead");
     }
 
+    // V1.43: serial dispatch timing is included in the prediction horizon.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=8.0;cfg.maxPredictionMs=35.0;
+        cfg.maxLeadPx=64.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(0.0,0.0,t0,10.0,0,cfg,0.0);
+        const auto point=predictor.update(5.0,0.0,t0+std::chrono::milliseconds(10),
+            10.0,0,cfg,4.0);
+        check(std::abs(point.first-16.0)<1e-6,
+              "dispatch EMA should extend the lead horizon by its measured 4 ms");
+        check(std::abs(predictor.lastHorizonMs()-22.0)<1e-6,
+              "prediction horizon should include frame age, configured latency and dispatch EMA");
+        check(std::abs(predictor.outputLatencyMs()-4.0)<1e-6,
+              "dispatch latency diagnostic should report the supplied software timing");
+    }
+
+    // V1.43: one isolated detector jump must not inject a false velocity reversal.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=0.35;cfg.latencyCompMs=8.0;cfg.maxPredictionMs=35.0;
+        cfg.maxLeadPx=12.0;cfg.maxTargetSpeed=2500.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(100.0,100.0,t0,10.0,0,cfg);
+        predictor.update(105.0,100.0,t0+std::chrono::milliseconds(10),10.0,0,cfg);
+        const auto spike=predictor.update(140.0,100.0,
+            t0+std::chrono::milliseconds(20),10.0,0,cfg);
+        check(predictor.robustWeight()==0.0,
+              "implausible single-frame innovation should be rejected");
+        check(predictor.velocityX()>0.0&&predictor.velocityX()<250.0,
+              "rejected observation must not reverse or inflate the velocity estimate");
+        check(spike.first<120.0,
+              "single-frame outlier must not pull the predicted aim point to the outlier");
+        predictor.update(115.0,100.0,t0+std::chrono::milliseconds(30),10.0,0,cfg);
+        check(predictor.velocityX()>0.0&&predictor.velocityX()<600.0,
+              "observer should recover from an isolated outlier on the next valid frame");
+    }
+
     // V1.42: generic sign reversal regression.
     {
         PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=0.2;
@@ -158,6 +198,6 @@ int main() {
         std::error_code ec;std::filesystem::remove(path,ec);
     }
 
-    std::cout<<"PID/UDP regression tests passed: zero suppression, optional cap, crosshair-relative origin, anti-windup, timestamp lead and live config.\n";
+    std::cout<<"PID/UDP regression tests passed: zero suppression, optional cap, crosshair-relative origin, anti-windup, robust alpha-beta prediction, dispatch-aware lead and live config.\n";
     return 0;
 }
