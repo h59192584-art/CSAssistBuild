@@ -1,0 +1,39 @@
+name: Apply staged V1.44 source patch
+on:
+  push:
+    branches: [v1.44.0-readback-gpu-diagnostics]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: contains(github.event.head_commit.message, 'Stage V1.44 patch')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply verified source patch and commit it
+        shell: pwsh
+        run: |
+          $encoded = Get-Content "Tools/v144.patch.gz.b64" -Raw
+          $compressed = [Convert]::FromBase64String($encoded.Trim())
+          $gzipPath = Join-Path $env:RUNNER_TEMP "v144.patch.gz"
+          $patchPath = Join-Path $env:RUNNER_TEMP "v144.patch"
+          [IO.File]::WriteAllBytes($gzipPath, $compressed)
+          $input = [IO.File]::OpenRead($gzipPath)
+          $output = [IO.File]::Create($patchPath)
+          try {
+            $gzip = [IO.Compression.GzipStream]::new($input, [IO.Compression.CompressionMode]::Decompress)
+            try { $gzip.CopyTo($output) } finally { $gzip.Dispose() }
+          } finally { $output.Dispose(); $input.Dispose() }
+          git apply --check $patchPath
+          if ($LASTEXITCODE -ne 0) { throw "V1.44 patch preflight failed" }
+          git apply $patchPath
+          if ($LASTEXITCODE -ne 0) { throw "V1.44 patch application failed" }
+          Remove-Item "Tools/v144.patch.gz.b64" -Force
+          Remove-Item ".github/workflows/apply-v144-patch.yml" -Force
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "V1.44.0: readback and GPU diagnostics A/B"
+          if ($LASTEXITCODE -ne 0) { throw "V1.44 commit failed" }
+          git push origin "HEAD:$env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw "V1.44 push failed" }
