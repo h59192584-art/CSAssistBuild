@@ -56,11 +56,20 @@ struct PidSettings {
     double maxTargetSpeed=2500.0;
 };
 
+struct MotionControlState {
+    double velocityX=0.0,velocityY=0.0;             // screen pixels per second
+    double accelerationX=0.0,accelerationY=0.0;     // screen pixels per second squared
+    double confidence=0.0;                         // robust observer confidence, 0..1
+    bool reversingX=false,reversingY=false;         // one-sample measured direction reversal
+};
+
 class BoundedPidAxis {
     double integral_=0.0;
     double previousError_=0.0;
     double previousOutput_=0.0;
     double filteredDerivative_=0.0;
+    double lastAdaptiveAlpha_=0.0;
+    uint64_t reversalCount_=0;
     bool hasPrevious_=false;
 public:
     void reset() {
@@ -68,15 +77,22 @@ public:
         previousError_=0.0;
         previousOutput_=0.0;
         filteredDerivative_=0.0;
+        lastAdaptiveAlpha_=0.0;
+        reversalCount_=0;
         hasPrevious_=false;
     }
 
     double update(double error,double dt,double kp,double ki,double kd,
-                  const PidSettings& settings) {
+                  const PidSettings& settings,double motionVelocity=0.0,
+                  double motionAcceleration=0.0,double motionConfidence=0.0,
+                  bool motionReversal=false) {
         if(!std::isfinite(error) || !std::isfinite(dt)) {
             reset();
             return 0.0;
         }
+        if(!std::isfinite(motionVelocity))motionVelocity=0.0;
+        if(!std::isfinite(motionAcceleration))motionAcceleration=0.0;
+        if(!std::isfinite(motionConfidence))motionConfidence=0.0;
         dt=std::clamp(dt,0.001,0.05);
         if(std::abs(error)<=std::max(0.0,settings.deadzone)) {
             reset();
@@ -89,6 +105,8 @@ public:
         const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
         filteredDerivative_ += derivativeAlpha*(derivativeRaw-filteredDerivative_);
 
+        // Do not retain integral accumulated against the current error direction.
+        if(integral_*error<0.0)integral_=0.0;
         const double candidateIntegral=std::clamp(integral_+error*dt,-500.0,500.0);
         double raw=kp*error+ki*candidateIntegral+kd*filteredDerivative_;
         if(!std::isfinite(raw)) {
@@ -109,51 +127,88 @@ public:
             commanded=std::clamp(commanded,-settings.maxMove,settings.maxMove);
         commanded=std::clamp(commanded,-32767.0,32767.0);
 
-        // Preserve the old smooth=alpha behaviour at 60 Hz while making it
-        // independent of inference FPS.
+        // Preserve the V1.43 smooth=alpha behaviour at 60 Hz as the calm-motion
+        // baseline. During confident target motion, blend more of the new PID
+        // command so the controller does not add a second, independent lag filter.
         const double userAlpha=std::clamp(settings.smooth,0.0,1.0);
-        const double alpha=(userAlpha>=1.0)?1.0:
+        double alpha=(userAlpha>=1.0)?1.0:
             (userAlpha<=0.0?0.0:1.0-std::pow(1.0-userAlpha,dt/(1.0/60.0)));
-        const double output=alpha*commanded+(1.0-alpha)*previousOutput_;
+        const double confidence=std::clamp(motionConfidence,0.0,1.0);
+        if(userAlpha>0.0&&userAlpha<1.0&&confidence>0.0) {
+            const double errorScale=std::max(6.0,std::abs(error)*0.35);
+            const double velocityActivity=std::clamp(std::abs(motionVelocity)*dt/errorScale,0.0,1.0);
+            const double accelerationActivity=std::clamp(
+                std::abs(motionAcceleration)*dt*dt/2.0,0.0,1.0);
+            double motionActivity=std::max(velocityActivity,accelerationActivity);
+            if(motionReversal)motionActivity=std::max(motionActivity,0.85);
+            const double responseBoost=0.70*confidence*motionActivity;
+            alpha+= (1.0-alpha)*responseBoost;
+        }
+
+        // Never blend an old-direction output into a new-direction command.
+        // The output restarts from zero, while the normal alpha still limits
+        // the first step in the new direction.
+        if(hasPrevious_&&previousOutput_*commanded < -0.05) {
+            previousOutput_=0.0;
+            if(integral_*error<0.0)integral_=0.0;
+            ++reversalCount_;
+        }
+        if(motionReversal&&confidence>=0.25&&userAlpha>0.0)
+            alpha=std::max(alpha,0.80);
+
+        lastAdaptiveAlpha_=std::clamp(alpha,0.0,1.0);
+        const double output=lastAdaptiveAlpha_*commanded+
+            (1.0-lastAdaptiveAlpha_)*previousOutput_;
         previousError_=error;
         previousOutput_=output;
         hasPrevious_=true;
         return output;
     }
+
+    double lastAdaptiveAlpha() const { return lastAdaptiveAlpha_; }
+    uint64_t reversalCount() const { return reversalCount_; }
 };
 
-// Bounded alpha-beta style target-motion extrapolator. Unlike accumulated
-// per-frame offsets, this uses capture timestamps, so the prediction horizon
-// remains stable when WGC/inference FPS changes.
+// Bounded robust alpha-beta target observer. Capture age and downstream
+// output delay are budgeted separately, then combined once under one horizon cap.
 class TargetMotionPredictor {
     bool valid_=false;
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
+    double accelerationX_=0.0,accelerationY_=0.0;
     double residualVariance_=4.0;
     double lastInnovationPx_=0.0;
     double lastRobustWeight_=1.0;
     double lastOutputLatencyMs_=0.0;
+    double lastFrameAgeHorizonMs_=0.0;
+    double lastOutputDelayHorizonMs_=0.0;
+    double lastConfiguredLatencyMs_=0.0;
     double lastHorizonMs_=0.0;
+    bool reversingX_=false,reversingY_=false;
+    double motionConfidence_=0.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
 public:
     void reset() {
         valid_=false;classId_=-1;lastX_=lastY_=0.0;
         velocityX_=velocityY_=0.0;
+        accelerationX_=accelerationY_=0.0;
         residualVariance_=4.0;
         lastInnovationPx_=0.0;
         lastRobustWeight_=1.0;
         lastOutputLatencyMs_=0.0;
+        lastFrameAgeHorizonMs_=0.0;
+        lastOutputDelayHorizonMs_=0.0;
+        lastConfiguredLatencyMs_=0.0;
         lastHorizonMs_=0.0;
+        reversingX_=reversingY_=false;
+        motionConfidence_=0.0;
         lastFrameAt_={};
     }
 
-    // Robust alpha-beta observer in screen coordinates. The Huber gate limits
-    // isolated detector jumps; a hard outlier is not allowed to move the
-    // measurement anchor, so the next good frame does not create a false
-    // reverse-velocity impulse. This is deliberately not an LQR: the host
-    // receives relative screen error and dispatches relative mouse deltas,
-    // not absolute stage-position feedback.
+    // Robust alpha-beta observer in screen coordinates. Huber weighting limits
+    // isolated detector jumps. A measured axis reversal gets a faster observer
+    // update, but a hard outlier cannot change the trusted velocity state.
     std::pair<double,double> update(double x,double y,
         std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
         int classId,const PidSettings& settings,double downstreamLatencyMs=0.0) {
@@ -165,9 +220,24 @@ public:
             ?std::clamp(downstreamLatencyMs,0.0,40.0):0.0;
         lastOutputLatencyMs_=dispatchMs;
         const double maxSpeed=std::clamp(settings.maxTargetSpeed,50.0,10000.0);
-        const double horizonMs=std::clamp(frameAgeMs+
-            std::clamp(settings.latencyCompMs,0.0,80.0)+dispatchMs,0.0,
-            std::clamp(settings.maxPredictionMs,0.0,80.0));
+        const double maxHorizonMs=std::clamp(settings.maxPredictionMs,0.0,80.0);
+
+        // Capture-to-inference age and output-side delay are different sources.
+        // The configured term is only an unmeasured downstream reserve; measured
+        // MAKCU queue/write timing is added once and never folded into frame age.
+        if(settings.predictionEnabled) {
+            lastFrameAgeHorizonMs_=std::clamp(frameAgeMs,0.0,maxHorizonMs);
+            lastConfiguredLatencyMs_=std::clamp(settings.latencyCompMs,0.0,80.0);
+            const double remaining=std::max(0.0,maxHorizonMs-lastFrameAgeHorizonMs_);
+            lastOutputDelayHorizonMs_=std::min(
+                lastConfiguredLatencyMs_+dispatchMs,remaining);
+            lastHorizonMs_=lastFrameAgeHorizonMs_+lastOutputDelayHorizonMs_;
+        } else {
+            lastFrameAgeHorizonMs_=0.0;
+            lastConfiguredLatencyMs_=0.0;
+            lastOutputDelayHorizonMs_=0.0;
+            lastHorizonMs_=0.0;
+        }
 
         const double dx=x-lastX_,dy=y-lastY_;
         const double dt=valid_&&frameAt>lastFrameAt_
@@ -176,10 +246,15 @@ public:
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
+            accelerationX_=accelerationY_=0.0;
             residualVariance_=4.0;
             lastInnovationPx_=0.0;
             lastRobustWeight_=1.0;
+            lastFrameAgeHorizonMs_=0.0;
+            lastOutputDelayHorizonMs_=0.0;
             lastHorizonMs_=0.0;
+            reversingX_=reversingY_=false;
+            motionConfidence_=0.0;
             return {x,y};
         }
 
@@ -191,25 +266,46 @@ public:
         const double gate=std::clamp(6.0+3.0*std::sqrt(residualVariance_),12.0,28.0);
         const double hardGate=std::max(2.0*gate,maxSpeed*dt*1.25);
         lastInnovationPx_=innovation;
-        lastHorizonMs_=settings.predictionEnabled?horizonMs:0.0;
 
-        // Ignore one implausible observation without advancing the time/position
-        // anchor. If the target really moved, the next timestamped observation
-        // spans the gap and can be accepted against the larger elapsed interval.
+        // Ignore one implausible observation without advancing the anchor.
+        // The extrapolation uses only the last trusted velocity estimate.
         if(innovation>hardGate) {
             lastRobustWeight_=0.0;
+            motionConfidence_=0.0;
+            reversingX_=reversingY_=false;
             if(!settings.predictionEnabled)return {x,y};
-            return {predictedX+velocityX_*horizonMs/1000.0,
-                    predictedY+velocityY_*horizonMs/1000.0};
+            return {predictedX+velocityX_*lastHorizonMs_/1000.0,
+                    predictedY+velocityY_*lastHorizonMs_/1000.0};
         }
 
         const double robustWeight=innovation>gate?gate/innovation:1.0;
         lastRobustWeight_=robustWeight;
+        motionConfidence_=robustWeight;
+        const double measuredVelocityX=dx/dt;
+        const double measuredVelocityY=dy/dt;
+        const double reversalThreshold=120.0;
+        reversingX_=velocityX_*measuredVelocityX<0.0&&
+            std::abs(velocityX_)>=reversalThreshold&&
+            std::abs(measuredVelocityX)>=reversalThreshold&&robustWeight>=0.25;
+        reversingY_=velocityY_*measuredVelocityY<0.0&&
+            std::abs(velocityY_)>=reversalThreshold&&
+            std::abs(measuredVelocityY)>=reversalThreshold&&robustWeight>=0.25;
+
         const double referenceAlpha=std::clamp(settings.velocityAlpha,0.01,1.0);
         const double alpha=referenceAlpha>=1.0?1.0:
             1.0-std::pow(1.0-referenceAlpha,dt/0.010);
-        velocityX_+=alpha*robustWeight*(innovationX/dt);
-        velocityY_+=alpha*robustWeight*(innovationY/dt);
+        const double oldVelocityX=velocityX_,oldVelocityY=velocityY_;
+        const double alphaX=reversingX_?1.0:alpha;
+        const double alphaY=reversingY_?1.0:alpha;
+        velocityX_+=alphaX*robustWeight*(innovationX/dt);
+        velocityY_+=alphaY*robustWeight*(innovationY/dt);
+
+        const double accelerationAlpha=1.0-std::exp(-dt/0.035);
+        accelerationX_+=accelerationAlpha*((velocityX_-oldVelocityX)/dt-accelerationX_);
+        accelerationY_+=accelerationAlpha*((velocityY_-oldVelocityY)/dt-accelerationY_);
+        const double accelerationLimit=maxSpeed*50.0;
+        accelerationX_=std::clamp(accelerationX_,-accelerationLimit,accelerationLimit);
+        accelerationY_=std::clamp(accelerationY_,-accelerationLimit,accelerationLimit);
 
         const double speed=std::hypot(velocityX_,velocityY_);
         if(speed>maxSpeed) {
@@ -223,8 +319,8 @@ public:
         lastX_=x;lastY_=y;lastFrameAt_=frameAt;
 
         if(!settings.predictionEnabled)return {x,y};
-        double leadX=velocityX_*horizonMs/1000.0;
-        double leadY=velocityY_*horizonMs/1000.0;
+        double leadX=velocityX_*lastHorizonMs_/1000.0;
+        double leadY=velocityY_*lastHorizonMs_/1000.0;
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
         const double leadLength=std::hypot(leadX,leadY);
         if(leadLength>leadLimit&&leadLength>0.0) {
@@ -235,11 +331,20 @@ public:
 
     double velocityX() const { return velocityX_; }
     double velocityY() const { return velocityY_; }
+    double accelerationX() const { return accelerationX_; }
+    double accelerationY() const { return accelerationY_; }
     double lastHorizonMs() const { return lastHorizonMs_; }
+    double lastFrameAgeHorizonMs() const { return lastFrameAgeHorizonMs_; }
+    double lastOutputDelayHorizonMs() const { return lastOutputDelayHorizonMs_; }
+    double lastConfiguredLatencyMs() const { return lastConfiguredLatencyMs_; }
     double innovationPx() const { return lastInnovationPx_; }
     double robustWeight() const { return lastRobustWeight_; }
     double residualVariance() const { return residualVariance_; }
     double outputLatencyMs() const { return lastOutputLatencyMs_; }
+    MotionControlState controlState() const {
+        return {velocityX_,velocityY_,accelerationX_,accelerationY_,
+                motionConfidence_,reversingX_,reversingY_};
+    }
 };
 
 enum class UdpSendResult {
@@ -258,6 +363,7 @@ class UdpPidSender {
     std::unique_ptr<MakcuSerialSender> makcu_;
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
+    MotionControlState motionState_{};
     std::chrono::steady_clock::time_point lastUpdate_{};
     double fractionalX_=0.0,fractionalY_=0.0;
     int lastDx_=0,lastDy_=0;
@@ -318,6 +424,18 @@ public:
         lastDx_=lastDy_=0;
         lastRawX_=lastRawY_=0.0;
         lastErrorX_=lastErrorY_=0.0;
+        motionState_={};
+    }
+
+    void setMotionContext(const MotionControlState& state) {
+        auto finiteOrZero=[](double value) { return std::isfinite(value)?value:0.0; };
+        motionState_.velocityX=std::clamp(finiteOrZero(state.velocityX),-100000.0,100000.0);
+        motionState_.velocityY=std::clamp(finiteOrZero(state.velocityY),-100000.0,100000.0);
+        motionState_.accelerationX=std::clamp(finiteOrZero(state.accelerationX),-10000000.0,10000000.0);
+        motionState_.accelerationY=std::clamp(finiteOrZero(state.accelerationY),-10000000.0,10000000.0);
+        motionState_.confidence=std::clamp(finiteOrZero(state.confidence),0.0,1.0);
+        motionState_.reversingX=state.reversingX&&motionState_.confidence>=0.25;
+        motionState_.reversingY=state.reversingY&&motionState_.confidence>=0.25;
     }
 
     UdpSendResult send(double targetX,double targetY,int width,int height) {
@@ -353,8 +471,13 @@ public:
         lastErrorX_=ex;
         lastErrorY_=ey;
 
-        lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_);
-        lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_);
+        const double previousRawX=lastRawX_,previousRawY=lastRawY_;
+        lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_,
+            motionState_.velocityX,motionState_.accelerationX,motionState_.confidence,motionState_.reversingX);
+        lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_,
+            motionState_.velocityY,motionState_.accelerationY,motionState_.confidence,motionState_.reversingY);
+        if(previousRawX*lastRawX_<-0.05)fractionalX_=0.0;
+        if(previousRawY*lastRawY_<-0.05)fractionalY_=0.0;
 
         if(std::abs(ex)<=std::max(0.0,settings_.deadzone))fractionalX_=0.0;
         if(std::abs(ey)<=std::max(0.0,settings_.deadzone))fractionalY_=0.0;
@@ -437,5 +560,8 @@ public:
     double lastErrorY()const{return lastErrorY_;}
     double lastRawX()const{return lastRawX_;}
     double lastRawY()const{return lastRawY_;}
+    double lastAdaptiveAlphaX()const{return pidX_.lastAdaptiveAlpha();}
+    double lastAdaptiveAlphaY()const{return pidY_.lastAdaptiveAlpha();}
+    uint64_t pidReversalCount()const{return pidX_.reversalCount()+pidY_.reversalCount();}
     const PidSettings& settings()const{return settings_;}
 };
