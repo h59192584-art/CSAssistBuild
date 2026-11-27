@@ -92,7 +92,7 @@ public:
     }
     // Startup-only readback tests channel order, nearest-neighbor coordinates,
     // normalization and buffer layout before enabling the GPU path.
-    void selfTest(std::mutex& mu,int id) {
+    std::vector<float> selfTest(std::mutex& mu,int id) {
         constexpr UINT w=17,h=19;std::vector<uint8_t> src(w*h*4);
         for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){auto p=(y*w+x)*4;src[p]=static_cast<uint8_t>(x*11);src[p+1]=static_cast<uint8_t>(y*13);src[p+2]=static_cast<uint8_t>((x*3+y*7)%256);src[p+3]=255;}
         auto t=makeTexture(w,h);{std::lock_guard<std::mutex> lk(mu);ctx_->UpdateSubresource(t.get(),0,nullptr,src.data(),w*4,0);}
@@ -101,6 +101,7 @@ public:
         winrt::com_ptr<ID3D11Buffer> staging;winrt::check_hresult(dev_->CreateBuffer(&bd,nullptr,staging.put()));
         std::vector<float> result(size_*size_*3);
         {std::lock_guard<std::mutex> lk(mu);ctx_->CopyResource(staging.get(),buffer(id));D3D11_MAPPED_SUBRESOURCE m{};winrt::check_hresult(ctx_->Map(staging.get(),0,D3D11_MAP_READ,0,&m));std::memcpy(result.data(),m.pData,result.size()*sizeof(float));ctx_->Unmap(staging.get(),0);}
-        for(int y=0;y<size_;++y)for(int x=0;x<size_;++x){size_t p=(static_cast<UINT>(y)*h/size_*w+static_cast<UINT>(x)*w/size_)*4,i=y*size_+x;for(int c=0;c<3;++c)if(std::abs(result[c*size_*size_+i]-src[p+2-c]/255.0f)>0.00001f)throw std::runtime_error("GPU preprocess self-test failed");}
+        for(int y=0;y<size_;++y)for(int x=0;x<size_;++x){size_t p=(static_cast<UINT>(y)*h/size_*w+static_cast<UINT>(x)*w/size_)*4,i=y*size_+x;for(int c=0;c<3;++c)if(!std::isfinite(result[c*size_*size_+i])||std::abs(result[c*size_*size_+i]-src[p+2-c]/255.0f)>0.00001f)throw std::runtime_error("GPU preprocess self-test failed");}
+        return result;
     }
 };
