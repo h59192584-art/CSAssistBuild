@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer, v1.44.0-b580-capture-profiling]
   workflow_dispatch:
 jobs:
   build:
@@ -180,9 +180,9 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V1.43.0 - Windows 11 x64
+          CSAssist V1.44.0 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V1.43.0-Guide.md for the latency measurement, WGC A/B and tuning steps. INT8 tools are optional advanced features.
+          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V1.44.0-Guide.md for the latency measurement, WGC A/B and tuning steps. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
           Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB).
           PID, per-class enable/priority/box-relative X/Y/confidence, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference.
@@ -339,7 +339,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V1.43.0 desktop and source archive
+      - name: Stage V1.44.0 desktop and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -356,7 +356,7 @@ jobs:
           Copy-Item "desktop-out\*" $stage -Force
           Copy-Item "Tools" $stage -Recurse -Force
           Copy-Item "V1.39.0-Guide.md" $stage -Force
-          Copy-Item "V1.43.0-Guide.md" $stage -Force
+          Copy-Item "V1.44.0-Guide.md" $stage -Force
           if (-not (Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Missing desktop EXE" }
           # Host keeps its own runtime files; root is the desktop launcher only.
           Get-ChildItem $stage -File | Where-Object { $_.Extension -in @('.dll','.lib') -or $_.Name -eq 'WGCMonitorROI.exe' -or $_.Name -eq 'cache.json' -or $_.Name -like 'Run_*.bat' } | Remove-Item -Force
@@ -368,7 +368,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.43.0-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.44.0-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -383,20 +383,20 @@ jobs:
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.43.0-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.44.0-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.43.0-Complete-Build
+          name: CSAssist-V1.44.0-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V1.43.0 source archive
+      - name: Upload V1.44.0 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.43.0-Source
-          path: CSAssist-V1.43.0-Source.zip
+          name: CSAssist-V1.44.0-Source
+          path: CSAssist-V1.44.0-Source.zip
           if-no-files-found: error
 
   quantization-test:

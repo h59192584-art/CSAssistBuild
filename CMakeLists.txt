@@ -41,6 +41,7 @@ add_executable(WGCMonitorROI
   src/resource_governor.h
   src/makcu_serial.h
   src/latency_stats.h
+  src/capture_timing.h
   src/yolo_detector.h
   src/preprocess.h
   src/preprocess.cpp
@@ -70,6 +71,10 @@ target_compile_options(pid_udp_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(pid_udp_tests PRIVATE ws2_32)
 enable_testing()
 add_test(NAME pid_udp_zero_suppression COMMAND pid_udp_tests)
+
+add_executable(capture_timing_tests tests/capture_timing_tests.cpp src/capture_timing.h)
+target_compile_features(capture_timing_tests PRIVATE cxx_std_20)
+add_test(NAME capture_timing_metrics COMMAND capture_timing_tests)
 
 add_executable(latency_stats_tests tests/latency_stats_tests.cpp src/latency_stats.h)
 target_compile_features(latency_stats_tests PRIVATE cxx_std_20)

@@ -10,6 +10,7 @@
 #include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
+#include "capture_timing.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -275,6 +276,8 @@ class Engine {
     std::atomic<uint64_t> supersededResults{0};
     std::thread readbackThread;
     bool readbackWakeMode=false;
+    int readbackPollUs=250;
+    CaptureTimingMetrics captureTiming;
     std::mutex readbackWakeMtx;
     std::condition_variable readbackWakeCv;
     uint64_t readbackWakeGeneration=0;
@@ -746,6 +749,7 @@ class Engine {
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
+            double queryScanMs=0.0,mapCopyMs=0.0;
             try {
                 {
                     // The D3D11 immediate context is shared by WGC submission and
@@ -753,6 +757,7 @@ class Engine {
                     std::lock_guard<std::mutex> gpuLock(gpuMtx);
                     std::array<bool,SlotCount> ready{};
                     size_t newest=SlotCount;
+                    const auto queryScanStart=clock::now();
                     for(size_t i=0;i<SlotCount;++i) {
                         if(!slots[i].pending)continue;
                         BOOL complete=FALSE;
@@ -768,6 +773,8 @@ class Engine {
                             check_hresult(hr);
                         }
                     }
+                    const auto queryScanEnd=clock::now();
+                    queryScanMs=std::chrono::duration<double,std::milli>(queryScanEnd-queryScanStart).count();
                     if(newest!=SlotCount) {
                         // Intermediate completed frames are stale by definition;
                         // keep only the newest completed ROI.
@@ -777,6 +784,7 @@ class Engine {
                         // Allocate before Map so an allocation exception cannot leave a mapped resource.
                         out.resize(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
+                        const auto mapCopyStart=clock::now();
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
                         if(FAILED(mapHr)) {
@@ -789,6 +797,7 @@ class Engine {
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
                         ctx->Unmap(slots[newest].texture.get(),0);
+                        mapCopyMs=std::chrono::duration<double,std::milli>(clock::now()-mapCopyStart).count();
                         capturedAt=slots[newest].capturedAt;
                         completedWidth=tw;completedHeight=th;
                         slots[newest].pending=false;
@@ -798,6 +807,7 @@ class Engine {
                         for(const auto& slot:slots)hasPendingCopy=hasPendingCopy||slot.pending;
                 }
 
+                captureTiming.record(queryScanMs,mapCopyMs,0.0);
                 if(gotFrame) {
                     const auto completedAt=clock::now();
                     const double age=std::chrono::duration<double,std::milli>(
@@ -859,11 +869,17 @@ class Engine {
                 // pending copies still use nonblocking GetData checks. Windows
                 // may round the timeout; do not assume a 250 us wake guarantee.
                 std::unique_lock<std::mutex> lock(readbackWakeMtx);
-                const auto timeout=hasPendingCopy?std::chrono::microseconds(250):std::chrono::microseconds(20000);
+                const auto timeout=hasPendingCopy?std::chrono::microseconds(readbackPollUs):std::chrono::microseconds(20000);
+                const auto waitStart=clock::now();
                 readbackWakeCv.wait_for(lock,timeout,[&]{
                     return stopping.load()||readbackWakeGeneration!=wakeGeneration;
                 });
-            } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                captureTiming.recordWait(std::chrono::duration<double,std::milli>(clock::now()-waitStart).count());
+            } else {
+                const auto waitStart=clock::now();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                captureTiming.recordWait(std::chrono::duration<double,std::milli>(clock::now()-waitStart).count());
+            }
         }
     }
 
@@ -1463,6 +1479,7 @@ class Engine {
 public:
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
+    void setReadbackPollUs(int value){readbackPollUs=std::clamp(value,100,2000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1891,6 +1908,7 @@ public:
             const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
             const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
             const double dispatchWaitMax=maximum(dispatchWaitTimes);
+            const auto captureTimingSnapshot=captureTiming.snapshot();
             static bool logInitialized=false;
             static std::ofstream perfLog;
             if(!logInitialized) {
@@ -1935,6 +1953,11 @@ public:
                 <<" | Inference/s="<<inferCount
                 <<" | CapturePipeline=LEGACY_1271"
                 <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
+                <<" | ReadbackPollUs="<<readbackPollUs
+                <<" | ReadbackQueryScanAvg/Max="<<captureTimingSnapshot.queryAvgMs<<"/"<<captureTimingSnapshot.queryMaxMs<<"ms"
+                <<" | ReadbackMapCopyAvg/Max="<<captureTimingSnapshot.mapCopyAvgMs<<"/"<<captureTimingSnapshot.mapCopyMaxMs<<"ms"
+                <<" | ReadbackWaitAvg/Max="<<captureTimingSnapshot.waitAvgMs<<"/"<<captureTimingSnapshot.waitMaxMs<<"ms"
+                <<" | ReadbackTimingSamples="<<captureTimingSnapshot.samples
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2662,6 +2685,7 @@ int wmain(int argc,wchar_t** argv) {
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
+        int readbackPollUs=250;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         uint32_t makcuBaud=0;
@@ -2772,6 +2796,11 @@ int wmain(int argc,wchar_t** argv) {
             }
             else if(a==L"--fixed-read-only")fixedReadOnly=true;
             else if(a==L"--readback-wake")readbackWake=true;
+            else if(a==L"--readback-poll-us"&&i+1<argc) {
+                readbackPollUs=std::stoi(argv[++i]);
+                if(readbackPollUs<100||readbackPollUs>2000)
+                    throw std::runtime_error("--readback-poll-us must be between 100 and 2000");
+            }
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
@@ -2900,6 +2929,7 @@ int wmain(int argc,wchar_t** argv) {
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
+        e.setReadbackPollUs(readbackPollUs);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
