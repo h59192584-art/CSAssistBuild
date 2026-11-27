@@ -260,6 +260,88 @@ int main() {
         std::error_code ec;std::filesystem::remove(path,ec);
     }
 
-    std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
+    // V1.43.2 read-only diagnostics: expose P/I/D decomposition and
+    // before/after smoothing without changing the computed control output.
+    {
+        PidSettings cfg;
+        cfg.deadzone=0.0;cfg.smooth=0.5;cfg.derivativeFilterMs=8.0;
+        BoundedPidAxis axis;
+        const double first=axis.update(10.0,0.01,0.5,0.2,0.011,cfg);
+        check(std::abs(axis.lastPterm()-5.0)<1e-9,
+              "P-term diagnostic should equal kp times current error");
+        check(std::abs(axis.lastIterm()-0.02)<1e-9,
+              "I-term diagnostic should report the accepted integral contribution");
+        check(std::abs(axis.lastDterm())<1e-9,
+              "first sample derivative term should be zero");
+        check(std::abs(axis.lastCommanded()-(axis.lastPterm()+axis.lastIterm()+axis.lastDterm()))<1e-9,
+              "PID term diagnostics should sum to the pre-smoothing command");
+        check(std::abs(axis.lastOutput()-first)<1e-9,
+              "post-smoothing diagnostic should equal the returned output");
+        const double second=axis.update(12.0,0.01,0.5,0.2,0.011,cfg);
+        check(std::abs(axis.lastOutput()-second)<1e-9,
+              "second post-smoothing diagnostic should equal returned output");
+        check(axis.lastDterm()>0.0,
+              "D-term diagnostic should expose the filtered derivative contribution");
+        check(std::abs(axis.lastCommanded()-axis.lastOutput())>1e-6,
+              "pre-smoothing and post-smoothing diagnostics should distinguish EMA effect");
+    }
+
+    // V1.43.2 distinguishes full DirectionBrake, default output reversal brake,
+    // and deadzone entry as independent diagnostic events.
+    {
+        PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=1.0;cfg.directionBrake=true;
+        BoundedPidAxis axis;
+        axis.update(10.0,0.01,0.5,0.0,0.0,cfg);
+        axis.update(-10.0,0.01,0.5,0.0,0.0,cfg);
+        check(axis.directionBrakeTriggered(),
+              "error sign change should expose full DirectionBrake activation");
+        check(!axis.outputReversalBrakeTriggered(),
+              "full DirectionBrake reset should be distinguishable from output reversal brake");
+
+        cfg.directionBrake=false;
+        BoundedPidAxis outputBrake;
+        outputBrake.update(10.0,0.01,0.5,0.0,0.0,cfg);
+        outputBrake.update(-10.0,0.01,0.5,0.0,0.0,cfg);
+        check(!outputBrake.directionBrakeTriggered()&&outputBrake.outputReversalBrakeTriggered(),
+              "default output reversal brake should be exposed separately");
+
+        BoundedPidAxis deadzone;
+        cfg.deadzone=1.5;
+        check(deadzone.update(1.0,0.01,0.5,0.0,0.0,cfg)==0.0&&deadzone.deadzoneTriggered(),
+              "deadzone entry should be exposed without producing output");
+    }
+
+    // V1.43.2 observer diagnostics expose velocity/lead changes, reinitialization
+    // and hard outlier rejection without altering the predicted coordinates.
+    {
+        PidSettings cfg;cfg.velocityAlpha=1.0;cfg.latencyCompMs=0.0;
+        cfg.maxPredictionMs=20.0;cfg.maxLeadPx=64.0;cfg.maxTargetSpeed=2500.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        const auto first=predictor.update(0.0,0.0,t0,10.0,0,cfg);
+        check(predictor.reinitialized()&&std::abs(first.first)<1e-9,
+              "first observer sample should be marked as reinitialized");
+        const auto second=predictor.update(10.0,0.0,t0+std::chrono::milliseconds(10),10.0,0,cfg);
+        check(!predictor.reinitialized()&&!predictor.hardOutlier(),
+              "normal observer update should clear event flags");
+        check(std::abs(predictor.velocityDeltaX()-1000.0)<1e-6,
+              "velocity delta should report the actual accepted velocity change");
+        check(std::abs(predictor.leadDeltaX()-10.0)<1e-6,
+              "lead delta should report the actual prediction lead change");
+        check(std::abs(second.first-20.0)<1e-6,
+              "diagnostics must not change the observer predicted coordinate");
+        const auto third=predictor.update(20.0,0.0,t0+std::chrono::milliseconds(20),10.0,0,cfg);
+        check(std::abs(predictor.velocityDeltaX())<1e-6&&
+              std::abs(predictor.leadDeltaX())<1e-6,
+              "steady motion should report zero velocity and lead deltas");
+        (void)third;
+        predictor.update(70.0,0.0,t0+std::chrono::milliseconds(30),10.0,0,cfg);
+        check(predictor.hardOutlier()&&!predictor.reinitialized(),
+              "large innovation below the jump reset bound should be marked as a hard outlier");
+        check(std::abs(predictor.velocityDeltaX())<1e-6,
+              "rejected hard outlier must not change trusted velocity");
+    }
+
+    std::cout<<"PID/UDP regression tests passed: zero suppression, PID decomposition diagnostics, brake/deadzone events, predictor deltas, robust reversal, split delay budgeting and live config.\n";
     return 0;
 }
