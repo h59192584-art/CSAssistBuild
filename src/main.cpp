@@ -383,6 +383,8 @@ class Engine {
     std::atomic<bool> assistPredictorHardOutlier{false},assistPredictorReinitialized{false};
     std::atomic<double> assistPidAdaptiveAlphaX{0.0},assistPidAdaptiveAlphaY{0.0};
     std::atomic<uint64_t> assistPidReversalCount{0};
+    std::atomic<double> assistPidErrorX{0.0},assistPidErrorY{0.0};
+    std::atomic<double> assistPidOutputAfterSmoothX{0.0},assistPidOutputAfterSmoothY{0.0};
     std::atomic<double> assistPidPtermX{0.0},assistPidPtermY{0.0};
     std::atomic<double> assistPidItermX{0.0},assistPidItermY{0.0};
     std::atomic<double> assistPidDtermX{0.0},assistPidDtermY{0.0};
@@ -1270,6 +1272,10 @@ class Engine {
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
                             assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
+                            assistPidErrorX.store(controlSender->lastErrorX(),std::memory_order_relaxed);
+                            assistPidErrorY.store(controlSender->lastErrorY(),std::memory_order_relaxed);
+                            assistPidOutputAfterSmoothX.store(controlSender->lastRawX(),std::memory_order_relaxed);
+                            assistPidOutputAfterSmoothY.store(controlSender->lastRawY(),std::memory_order_relaxed);
                             assistPidPtermX.store(controlSender->lastPtermX(),std::memory_order_relaxed);
                             assistPidPtermY.store(controlSender->lastPtermY(),std::memory_order_relaxed);
                             assistPidItermX.store(controlSender->lastItermX(),std::memory_order_relaxed);
@@ -2175,11 +2181,13 @@ public:
                 <<" | MotionConfidence="<<assistMotionConfidence.load()
                 <<" | MotionReversalXY="<<(assistMotionReversalX.load()?1:0)<<","<<(assistMotionReversalY.load()?1:0)
                 <<" | PIDAdaptiveAlphaXY="<<assistPidAdaptiveAlphaX.load()<<","<<assistPidAdaptiveAlphaY.load()
+                <<" | PIDErrorXY="<<assistPidErrorX.load()<<","<<assistPidErrorY.load()
                 <<" | PIDPTermXY="<<assistPidPtermX.load()<<","<<assistPidPtermY.load()
                 <<" | PIDITermXY="<<assistPidItermX.load()<<","<<assistPidItermY.load()
                 <<" | PIDDTermXY="<<assistPidDtermX.load()<<","<<assistPidDtermY.load()
                 <<" | PIDIntegralStateXY="<<assistPidIntegralStateX.load()<<","<<assistPidIntegralStateY.load()
                 <<" | PIDOutputBeforeSmoothXY="<<assistPidOutputBeforeSmoothX.load()<<","<<assistPidOutputBeforeSmoothY.load()
+                <<" | PIDOutputAfterSmoothXY="<<assistPidOutputAfterSmoothX.load()<<","<<assistPidOutputAfterSmoothY.load()
                 <<" | PIDDirectionBrakeTriggeredXY="<<(assistPidDirectionBrakeX.load()?1:0)<<","<<(assistPidDirectionBrakeY.load()?1:0)
                 <<" | PIDOutputReversalBrakeTriggeredXY="<<(assistPidOutputReversalBrakeX.load()?1:0)<<","<<(assistPidOutputReversalBrakeY.load()?1:0)
                 <<" | PIDDeadzoneTriggeredXY="<<(assistPidDeadzoneX.load()?1:0)<<","<<(assistPidDeadzoneY.load()?1:0)
