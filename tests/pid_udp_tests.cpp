@@ -104,6 +104,46 @@ int main() {
               "dispatch latency diagnostic should report the supplied software timing");
     }
 
+    // V1.43.1: capture age and output delay are independently budgeted under
+    // one maximum horizon, so a configured reserve cannot be counted twice.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=8.0;cfg.maxPredictionMs=15.0;
+        cfg.maxLeadPx=64.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(0.0,0.0,t0,0.0,0,cfg,0.0);
+        const auto point=predictor.update(5.0,0.0,t0+std::chrono::milliseconds(10),
+            10.0,0,cfg,4.0);
+        check(std::abs(predictor.lastFrameAgeHorizonMs()-10.0)<1e-6,
+              "capture age must be reported independently");
+        check(std::abs(predictor.lastOutputDelayHorizonMs()-5.0)<1e-6,
+              "output delay must consume only the remaining horizon budget");
+        check(std::abs(predictor.lastHorizonMs()-15.0)<1e-6,
+              "combined horizon must not exceed the configured maximum");
+        check(std::abs(point.first-12.5)<1e-6,
+              "lead must use the capped 15 ms combined horizon exactly once");
+    }
+
+    // V1.43.1: a credible measured direction reversal updates the observer
+    // immediately rather than carrying the previous velocity through several frames.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=0.0;cfg.maxPredictionMs=35.0;
+        cfg.maxLeadPx=64.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(0.0,0.0,t0,0.0,0,cfg);
+        predictor.update(5.0,0.0,t0+std::chrono::milliseconds(10),0.0,0,cfg);
+        const auto reversed=predictor.update(0.0,0.0,
+            t0+std::chrono::milliseconds(20),10.0,0,cfg);
+        const auto state=predictor.controlState();
+        check(state.reversingX&&state.confidence>=0.25,
+              "trusted target reversal must be exposed to the PID motion context");
+        check(predictor.velocityX()<0.0&&reversed.first<0.0,
+              "observer velocity and predicted lead must change direction promptly");
+    }
+
     // V1.43: one isolated detector jump must not inject a false velocity reversal.
     {
         PidSettings cfg;
@@ -138,10 +178,32 @@ int main() {
         const double old=legacy.update(-2.0,0.01,0.5,0.0,0.0,cfg);
         cfg.directionBrake=true;
         const double fresh=guarded.update(-2.0,0.01,0.5,0.0,0.0,cfg);
-        check(old>0.0&&fresh<0.0,"optional reversal guard clears prior output");
+        check(old<0.0&&fresh<0.0,
+              "default output reversal brake and optional full-state guard both remove stale-direction output");
+        check(legacy.reversalCount()>0,
+              "default reversal brake must record an output-direction transition");
         guarded.reset();
         check(guarded.update(0.0,0.01,0.5,0.0,0.0,cfg)==0.0,"reset and zero error suppress motion");
     }
+
+    // V1.43.1: predictor motion context raises PID response during a maneuver,
+    // while calm motion retains the existing time-normalized smoothing baseline.
+    {
+        PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=0.2;
+        BoundedPidAxis calm,adaptive;
+        for(int i=0;i<30;++i) {
+            calm.update(20.0,0.01,0.5,0.0,0.0,cfg);
+            adaptive.update(20.0,0.01,0.5,0.0,0.0,cfg,600.0,0.0,1.0,false);
+        }
+        const double calmOutput=calm.update(10.0,0.01,0.5,0.0,0.0,cfg);
+        const double adaptiveOutput=adaptive.update(
+            10.0,0.01,0.5,0.0,0.0,cfg,-600.0,-50000.0,1.0,true);
+        check(std::abs(adaptiveOutput-5.0)<std::abs(calmOutput-5.0),
+              "motion-aware PID smoothing must follow the new command faster during a reversal");
+        check(adaptive.lastAdaptiveAlpha()>calm.lastAdaptiveAlpha(),
+              "adaptive alpha must increase with confident motion/reversal context");
+    }
+
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {
@@ -198,6 +260,6 @@ int main() {
         std::error_code ec;std::filesystem::remove(path,ec);
     }
 
-    std::cout<<"PID/UDP regression tests passed: zero suppression, optional cap, crosshair-relative origin, anti-windup, robust alpha-beta prediction, dispatch-aware lead and live config.\n";
+    std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
     return 0;
 }
