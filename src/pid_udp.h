@@ -293,10 +293,14 @@ public:
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
+            const bool hadObserverState=valid_;
+            const double priorVelocityX=velocityX_,priorVelocityY=velocityY_;
+            const double priorLeadX=lastLeadX_,priorLeadY=lastLeadY_;
             lastReinitialized_=true;
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
-            lastVelocityDeltaX_=lastVelocityDeltaY_=0.0;
-            lastLeadDeltaX_=lastLeadDeltaY_=0.0;
+            lastVelocityDeltaX_=hadObserverState?-priorVelocityX:0.0;
+            lastVelocityDeltaY_=hadObserverState?-priorVelocityY:0.0;
+            lastLeadDeltaX_=-priorLeadX;lastLeadDeltaY_=-priorLeadY;
             lastLeadX_=lastLeadY_=0.0;
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
             accelerationX_=accelerationY_=0.0;
