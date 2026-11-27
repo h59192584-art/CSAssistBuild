@@ -177,7 +177,7 @@ jobs:
             [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
-          @"
+          $readme = @"
           CSAssist V1.45.1 - Windows x64
           Start CSAssist.exe. The WPF app launches Host/WGCMonitorROI.exe and keeps Host, Receiver and Tools in their subfolders.
           Default tested input profile: OpenVINO GPU, FP32, 1 request, EVENT, WGC 4ms, 2 buffers, 256x256 ROI/model, GPU native input enabled, preview off.
@@ -186,7 +186,8 @@ jobs:
           Device output is disabled by default. Only enable it for an environment you control offline, and confirm the prompt at startup.
           The ONNX model is private and is not included. Put cs1.6-26s-256-fp16.onnx in Host or select your own model in the UI.
           See V1.45.1-Guide.md for architecture, fallback and diagnostics.
-          "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
+          "@
+          Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Value $readme -Encoding UTF8
           $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.45.1-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           foreach($dir in @("src","tests","Tools","test_shims","docs","Host","Receiver")) { if(Test-Path $dir) { Copy-Item $dir $sourceRoot -Recurse -Force } }
