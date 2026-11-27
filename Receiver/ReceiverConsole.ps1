@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 param([switch]$SelfTest)
 # CSAssist V1.43 Receiver - latest valid UDP correction to MAKCU serial.
 Add-Type -AssemblyName System.Windows.Forms
