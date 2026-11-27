@@ -384,7 +384,7 @@ jobs:
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.43.1-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.47.0-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Upload Windows application
@@ -396,8 +396,8 @@ jobs:
       - name: Upload V1.47.0 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.43.1-Source
-          path: CSAssist-V1.43.1-Source.zip
+          name: CSAssist-V1.47.0-Source
+          path: CSAssist-V1.47.0-Source.zip
           if-no-files-found: error
 
   quantization-test:
