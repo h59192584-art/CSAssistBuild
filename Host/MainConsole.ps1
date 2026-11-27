@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# CSAssist V1.43.1 Host GUI. Model profile, GPU resource hints and crosshair color settings.
+# CSAssist V1.43.2 Host GUI. Model profile, GPU resource hints and crosshair color settings.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -45,7 +45,7 @@ function Stop-Core {
 
 Stop-Core
 $form=New-Object Windows.Forms.Form
-$form.Text='CSAssist V1.43.1 主机控制台（GPU资源与准星调参）'
+$form.Text='CSAssist V1.43.2 主机控制台（GPU资源与准星调参）'
 $form.ClientSize=New-Object Drawing.Size(1040,1200);$form.MinimumSize=New-Object Drawing.Size(1056,1239)
 $form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9)
 $form.BackColor=[Drawing.Color]::FromArgb(245,247,251);$form.AutoScroll=$true
