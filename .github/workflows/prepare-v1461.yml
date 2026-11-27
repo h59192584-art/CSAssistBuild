@@ -5,6 +5,7 @@ on:
 permissions:
   contents: write
   actions: write
+  workflows: write
 jobs:
   prepare:
     if: ${{ !contains(github.event.head_commit.message, '[v1461-ready]') }}
