@@ -114,8 +114,8 @@ public:
         const cl_context_properties props[]={CL_CONTEXT_PLATFORM,reinterpret_cast<cl_context_properties>(chosen),
             CL_CONTEXT_D3D11_DEVICE_KHR,reinterpret_cast<cl_context_properties>(d),CL_CONTEXT_INTEROP_USER_SYNC,CL_FALSE,0};
         cl_int err=0;context_=clCreateContext(props,1,&device,nullptr,nullptr,&err);check(err,"Create shared CL context");
-        const cl_queue_properties qp[]={CL_QUEUE_PROPERTIES,CL_QUEUE_PROFILING_ENABLE,0};
-        queue_=clCreateCommandQueueWithProperties(context_,device,qp,&err);check(err,"Create in-order CL queue");
+        // OpenVINO exposes OpenCL 1.2 headers. The 1.2 API creates the same in-order profiling queue.
+        queue_=clCreateCommandQueue(context_,device,CL_QUEUE_PROFILING_ENABLE,&err);check(err,"Create in-order CL queue");
         const char* source=source_;program_=clCreateProgramWithSource(context_,1,&source,nullptr,&err);check(err,"Create preprocessing program");
         err=clBuildProgram(program_,1,&device,"-cl-std=CL1.2",nullptr,nullptr);
         if(err!=CL_SUCCESS){
