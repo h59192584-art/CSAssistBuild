@@ -1,3 +1,9 @@
+# CSAssist V1.43.2 — Native GPU input integration
+
+V1.43.2 is based on the complete V1.43.0 robust-motion-observer release. It integrates the D3D11/OpenCL shared GPU input queue researched in V1.45.0 into the normal desktop workflow. Native GPU input is optional in desktop settings; it requires OpenVINO GPU, FP32, one inference request, event dispatch, and no preview/crosshair scanning. Device output, UDP/MAKCU routing, PID, prediction, hotkeys, and live settings remain part of the normal program. If shared-queue initialization is unavailable, the core attempts D3D11 remote input and then host FP32 fallback. No latency or FPS improvement is claimed without measurements on the target PC.
+
+See [V1.43.2 Guide](V1.43.2-Guide.md).
+
 # V1.41.0 — OpenVINO external input precision A/B
 
 FP32 remains the default; optional FP16 external tensor, fixed read-only A/B configuration, and desktop WGC interval control. See [V1.41.0 guide](V1.41.0-Guide.md).
