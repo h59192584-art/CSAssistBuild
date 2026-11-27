@@ -363,6 +363,13 @@ class Engine {
     std::atomic<double> assistPredictionHorizonMs{0.0},assistControlEnqueueMs{0.0};
     std::atomic<double> assistPredictionInnovationPx{0.0},assistPredictionRobustWeight{1.0};
     std::atomic<double> assistOutputDispatchLatencyMs{0.0};
+    std::atomic<double> assistPredictionFrameAgeHorizonMs{0.0},assistPredictionOutputDelayHorizonMs{0.0};
+    std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
+    std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
+    std::atomic<double> assistMotionConfidence{0.0};
+    std::atomic<bool> assistMotionReversalX{false},assistMotionReversalY{false};
+    std::atomic<double> assistPidAdaptiveAlphaX{0.0},assistPidAdaptiveAlphaY{0.0};
+    std::atomic<uint64_t> assistPidReversalCount{0};
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
     std::atomic<uint64_t> assistHookDownEvents{0},assistHookUpEvents{0};
@@ -1075,6 +1082,7 @@ class Engine {
                 }
 
                 std::optional<std::pair<double,double>> predictedAim;
+                MotionControlState motionState{};
                 if(isLatest && aim && previewAim) {
                     std::pair<double,double> predicted;
                     {
@@ -1083,12 +1091,21 @@ class Engine {
                             ?controlSender->estimatedDispatchLatencyMs():0.0;
                         predicted=motionPredictor.update(previewAim->first,previewAim->second,
                             capturedAt,endAge,aimClass,cfg,dispatchLatencyMs);
+                        motionState=motionPredictor.controlState();
                         assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
                         assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
                         assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
                         assistPredictionInnovationPx.store(motionPredictor.innovationPx(),std::memory_order_relaxed);
                         assistPredictionRobustWeight.store(motionPredictor.robustWeight(),std::memory_order_relaxed);
                         assistOutputDispatchLatencyMs.store(motionPredictor.outputLatencyMs(),std::memory_order_relaxed);
+                        assistPredictionFrameAgeHorizonMs.store(motionPredictor.lastFrameAgeHorizonMs(),std::memory_order_relaxed);
+                        assistPredictionOutputDelayHorizonMs.store(motionPredictor.lastOutputDelayHorizonMs(),std::memory_order_relaxed);
+                        assistPredictionConfiguredLatencyMs.store(motionPredictor.lastConfiguredLatencyMs(),std::memory_order_relaxed);
+                        assistMotionAccelerationX.store(motionState.accelerationX,std::memory_order_relaxed);
+                        assistMotionAccelerationY.store(motionState.accelerationY,std::memory_order_relaxed);
+                        assistMotionConfidence.store(motionState.confidence,std::memory_order_relaxed);
+                        assistMotionReversalX.store(motionState.reversingX,std::memory_order_relaxed);
+                        assistMotionReversalY.store(motionState.reversingY,std::memory_order_relaxed);
                     }
                     predictedAim=predicted;
                     assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
@@ -1110,6 +1127,14 @@ class Engine {
                     assistPredictionInnovationPx.store(0.0,std::memory_order_relaxed);
                     assistPredictionRobustWeight.store(1.0,std::memory_order_relaxed);
                     assistOutputDispatchLatencyMs.store(0.0,std::memory_order_relaxed);
+                    assistPredictionFrameAgeHorizonMs.store(0.0,std::memory_order_relaxed);
+                    assistPredictionOutputDelayHorizonMs.store(0.0,std::memory_order_relaxed);
+                    assistPredictionConfiguredLatencyMs.store(0.0,std::memory_order_relaxed);
+                    assistMotionAccelerationX.store(0.0,std::memory_order_relaxed);
+                    assistMotionAccelerationY.store(0.0,std::memory_order_relaxed);
+                    assistMotionConfidence.store(0.0,std::memory_order_relaxed);
+                    assistMotionReversalX.store(false,std::memory_order_relaxed);
+                    assistMotionReversalY.store(false,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint.reset();
                 }
@@ -1169,12 +1194,23 @@ class Engine {
                         } else {
                             const double originFrameX=aimOriginX/416.0*frameW;
                             const double originFrameY=aimOriginY/416.0*frameH;
+                            MotionControlState scaledMotion=motionState;
+                            const double scaleX=static_cast<double>(frameW)/416.0;
+                            const double scaleY=static_cast<double>(frameH)/416.0;
+                            scaledMotion.velocityX*=scaleX;
+                            scaledMotion.accelerationX*=scaleX;
+                            scaledMotion.velocityY*=scaleY;
+                            scaledMotion.accelerationY*=scaleY;
+                            controlSender->setMotionContext(scaledMotion);
                             const auto controlStarted=Clock::now();
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
                             assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
+                            assistPidAdaptiveAlphaX.store(controlSender->lastAdaptiveAlphaX(),std::memory_order_relaxed);
+                            assistPidAdaptiveAlphaY.store(controlSender->lastAdaptiveAlphaY(),std::memory_order_relaxed);
+                            assistPidReversalCount.store(controlSender->pidReversalCount(),std::memory_order_relaxed);
                             assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
                             assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
                             if(result==UdpSendResult::Sent) {
@@ -2038,9 +2074,17 @@ public:
                 <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
                 <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
+                <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
+                <<" | PredictionOutputDelayHorizonMs="<<assistPredictionOutputDelayHorizonMs.load()
+                <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
                 <<" | PredictorInnovationPx="<<assistPredictionInnovationPx.load()
                 <<" | PredictorRobustWeight="<<assistPredictionRobustWeight.load()
                 <<" | OutputDispatchEmaMs="<<assistOutputDispatchLatencyMs.load()
+                <<" | MotionAccelerationXY="<<assistMotionAccelerationX.load()<<","<<assistMotionAccelerationY.load()
+                <<" | MotionConfidence="<<assistMotionConfidence.load()
+                <<" | MotionReversalXY="<<(assistMotionReversalX.load()?1:0)<<","<<(assistMotionReversalY.load()?1:0)
+                <<" | PIDAdaptiveAlphaXY="<<assistPidAdaptiveAlphaX.load()<<","<<assistPidAdaptiveAlphaY.load()
+                <<" | PIDOutputReversals="<<assistPidReversalCount.load()
                 <<" | ControlEnqueueMs="<<assistControlEnqueueMs.load()
                 <<" | PIDKpXY="<<pidLogSettings.kpX<<","<<pidLogSettings.kpY
                 <<" | PIDKiXY="<<pidLogSettings.kiX<<","<<pidLogSettings.kiY
