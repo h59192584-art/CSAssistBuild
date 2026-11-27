@@ -180,11 +180,11 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V1.43.1 - Windows 11 x64
+          CSAssist V1.47.0 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V1.43.1-Guide.md for the latency measurement, WGC A/B and tuning steps. INT8 tools are optional advanced features.
+          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V1.47.0-Guide.md for the trajectory puzzle module and usage; V1.43.1-Guide.md retains the adaptive-motion-control baseline notes. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
-          Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB).
+          Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The new 轨迹解谜 page loads a trajectory JSON, defaults to 0.50x playback (0.10x–1.00x), and plays once when the physical left and right buttons are both down. Release either button to re-arm; ESC or Stop cancels remaining points. It uses a separate SendInput worker and does not modify PID/predictor state; simultaneous output paths can still add together. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB).
           PID, per-class enable/priority/box-relative X/Y/confidence, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference.
           Model path, model-size profile, inference backend, OpenVINO queue priority/throttle and Request count are startup settings. OpenVINO defaults to MEDIUM queue priority and MEDIUM throttle hint; unsupported driver properties fall back to runtime defaults. Model input is fixed FP32 [1,3,S,S], S=256/320/416, output [1,N,6]. Class IDs must match the seven labels above.
           Model input profiles are restricted to 256, 320, or 416. The GUI checks the selected profile against the fixed ONNX input shape; ROI is a separate capture-crop setting. Use a matching ONNX export for each profile.
