@@ -75,6 +75,10 @@ add_executable(latency_stats_tests tests/latency_stats_tests.cpp src/latency_sta
 target_compile_features(latency_stats_tests PRIVATE cxx_std_20)
 add_test(NAME latency_timing_window_statistics COMMAND latency_stats_tests)
 
+add_executable(readback_metrics_tests tests/readback_metrics_tests.cpp src/readback_metrics.h)
+target_compile_features(readback_metrics_tests PRIVATE cxx_std_20)
+add_test(NAME readback_stage_timing_window COMMAND readback_metrics_tests)
+
 # V1.25 synthetic HSV/connected-component reticle regression test.
 add_executable(crosshair_tracker_tests tests/crosshair_tracker_tests.cpp src/crosshair_detector.h)
 target_compile_features(crosshair_tracker_tests PRIVATE cxx_std_20)

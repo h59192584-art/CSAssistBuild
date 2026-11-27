@@ -1,3 +1,11 @@
+# CSAssist V1.44.0 — B580 GPU与WGC回读诊断
+
+V1.44.0保留V1.43默认推理与采集行为，增加只读回读poll间隔A/B、D3D11回读分阶段时序统计和可选OpenVINO逐算子profiling。
+
+- A/B入口：`Host/Run_V1.44_Readback_AB_256.bat`
+- 完整说明：`V1.44.0-Guide.md`
+- 所有实验模式均为 fixed read-only，不发送鼠标/UDP/MAKCU输出。
+
 # V1.41.0 — OpenVINO external input precision A/B
 
 FP32 remains the default; optional FP16 external tensor, fixed read-only A/B configuration, and desktop WGC interval control. See [V1.41.0 guide](V1.41.0-Guide.md).

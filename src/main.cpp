@@ -10,6 +10,7 @@
 #include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
+#include "readback_metrics.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <windows.graphics.capture.interop.h>
@@ -275,6 +276,10 @@ class Engine {
     std::atomic<uint64_t> supersededResults{0};
     std::thread readbackThread;
     bool readbackWakeMode=false;
+    int readbackPollIntervalUs=1000;
+    ReadbackTimingWindow readbackTimingWindow;
+    std::atomic<uint64_t> readbackPollLoops{0},readbackQueryChecks{0};
+    std::atomic<uint64_t> readbackQueryPendingChecks{0},readbackWakeSignals{0};
     std::mutex readbackWakeMtx;
     std::condition_variable readbackWakeCv;
     uint64_t readbackWakeGeneration=0;
@@ -332,6 +337,10 @@ class Engine {
     bool eventDispatch=true;
     std::unique_ptr<YoloDetector> detector;
     std::unique_ptr<OpenVinoDetector> ovDetector;
+    bool ovProfileEnabled=false;
+    std::atomic<uint64_t> ovProfileFrameCount{0};
+    std::mutex ovProfileMtx;
+    std::ofstream ovProfileLog;
 
     // Global RMB accessibility control. Deliberately no foreground-window or
     // game-process gate: RMB works regardless of which application is active.
@@ -736,6 +745,7 @@ class Engine {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
+            readbackPollLoops.fetch_add(1,std::memory_order_relaxed);
             uint64_t wakeGeneration=0;
             if(readbackWakeMode) {
                 std::lock_guard<std::mutex> lock(readbackWakeMtx);
@@ -746,24 +756,33 @@ class Engine {
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
+            double gpuLockWaitMs=0.0,queryCallMs=0.0,queryReadyAgeMs=0.0,mapMs=0.0,copyMs=0.0;
             try {
                 {
                     // The D3D11 immediate context is shared by WGC submission and
                     // this polling thread. Keep all context/slot access serialized.
-                    std::lock_guard<std::mutex> gpuLock(gpuMtx);
+                    const auto gpuLockStart=clock::now();
+                    std::unique_lock<std::mutex> gpuLock(gpuMtx);
+                    const auto gpuLockAcquired=clock::now();
+                    gpuLockWaitMs=std::chrono::duration<double,std::milli>(gpuLockAcquired-gpuLockStart).count();
                     std::array<bool,SlotCount> ready{};
                     size_t newest=SlotCount;
                     for(size_t i=0;i<SlotCount;++i) {
                         if(!slots[i].pending)continue;
                         BOOL complete=FALSE;
+                        readbackQueryChecks.fetch_add(1,std::memory_order_relaxed);
+                        const auto queryStart=clock::now();
                         const HRESULT hr=ctx->GetData(
                             slots[i].query.get(),&complete,sizeof(complete),
                             D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                        queryCallMs+=std::chrono::duration<double,std::milli>(clock::now()-queryStart).count();
                         if(hr==S_OK && complete) {
                             ready[i]=true;
                             if(newest==SlotCount ||
                                slots[i].capturedAt>slots[newest].capturedAt)
                                 newest=i;
+                        } else if(hr==S_FALSE || (hr==S_OK && !complete)) {
+                            readbackQueryPendingChecks.fetch_add(1,std::memory_order_relaxed);
                         } else if(FAILED(hr)) {
                             check_hresult(hr);
                         }
@@ -774,20 +793,29 @@ class Engine {
                         for(size_t i=0;i<SlotCount;++i)
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
+                        // Query-ready age includes GPU copy completion and the delay
+                        // until this worker observed the event query as complete.
+                        const auto queryReadyAt=clock::now();
+                        queryReadyAgeMs=std::chrono::duration<double,std::milli>(
+                            queryReadyAt-slots[newest].capturedAt).count();
                         // Allocate before Map so an allocation exception cannot leave a mapped resource.
                         out.resize(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
+                        const auto mapStart=clock::now();
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
+                        mapMs=std::chrono::duration<double,std::milli>(clock::now()-mapStart).count();
                         if(FAILED(mapHr)) {
                             slots[newest].pending=false;
                             check_hresult(mapHr);
                         }
+                        const auto copyStart=clock::now();
                         for(UINT row=0;row<th;++row)
                             std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
+                        copyMs=std::chrono::duration<double,std::milli>(clock::now()-copyStart).count();
                         ctx->Unmap(slots[newest].texture.get(),0);
                         capturedAt=slots[newest].capturedAt;
                         completedWidth=tw;completedHeight=th;
@@ -796,6 +824,10 @@ class Engine {
                     }
                     if(readbackWakeMode)
                         for(const auto& slot:slots)hasPendingCopy=hasPendingCopy||slot.pending;
+                }
+                if(gotFrame) {
+                    readbackTimingWindow.record({clock::now(),gpuLockWaitMs,queryCallMs,
+                        queryReadyAgeMs,mapMs,copyMs});
                 }
 
                 if(gotFrame) {
@@ -859,11 +891,13 @@ class Engine {
                 // pending copies still use nonblocking GetData checks. Windows
                 // may round the timeout; do not assume a 250 us wake guarantee.
                 std::unique_lock<std::mutex> lock(readbackWakeMtx);
-                const auto timeout=hasPendingCopy?std::chrono::microseconds(250):std::chrono::microseconds(20000);
+                const auto timeout=hasPendingCopy
+                    ?std::chrono::microseconds(readbackPollIntervalUs)
+                    :std::chrono::microseconds(20000);
                 readbackWakeCv.wait_for(lock,timeout,[&]{
                     return stopping.load()||readbackWakeGeneration!=wakeGeneration;
                 });
-            } else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else std::this_thread::sleep_for(std::chrono::microseconds(readbackPollIntervalUs));
         }
     }
 
@@ -1197,6 +1231,38 @@ class Engine {
                 requestPreview();
     }
 
+    void sampleOpenVinoProfile(int workerId) {
+        if(!ovProfileEnabled||!ovDetector)return;
+        const uint64_t sample=ovProfileFrameCount.fetch_add(1,std::memory_order_relaxed)+1;
+        if(sample%30!=0)return; // one sampled request out of 30 to limit diagnostics overhead
+        try {
+            const auto info=ovDetector->getProfilingInfo(workerId);
+            if(info.empty())return;
+            std::lock_guard<std::mutex> lock(ovProfileMtx);
+            if(!ovProfileLog.is_open()) {
+                std::filesystem::create_directories("logs");
+                ovProfileLog.open(std::filesystem::path("logs")/"openvino_operator_profile.csv",
+                    std::ios::out|std::ios::trunc);
+                if(!ovProfileLog)return;
+                ovProfileLog<<"sample,node_name,node_type,exec_type,status,real_time_us,cpu_time_us\n";
+                std::cout<<"[OV-PROFILE] Writing sampled per-operation data to logs/openvino_operator_profile.csv"<<std::endl;
+            }
+            auto quote=[](const std::string& value) {
+                std::string out="\"";
+                for(char c:value){if(c=='\"')out+='\"';out+=c;}
+                out+='\"';return out;
+            };
+            for(const auto& op:info) {
+                if(op.status!=ov::ProfilingInfo::Status::EXECUTED)continue;
+                ovProfileLog<<sample<<","<<quote(op.node_name)<<","<<quote(op.node_type)<<"," 
+                    <<quote(op.exec_type)<<",EXECUTED,"<<op.real_time.count()<<","<<op.cpu_time.count()<<"\n";
+            }
+            ovProfileLog.flush();
+        } catch(const std::exception& e) {
+            std::cerr<<"[OV-PROFILE] Sampling failed: "<<e.what()<<std::endl;
+        }
+    }
+
     void inferenceLoop(int workerId) {
         // DirectML always uses one serialized worker.
         // OpenVINO dual-request mode creates two independent InferRequest
@@ -1235,6 +1301,7 @@ class Engine {
                 auto results=ovDetector
                     ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
                     : detector->infer(*framePixels,frameW,frameH,stats);
+                if(ovProfileEnabled)sampleOpenVinoProfile(workerId);
                 const auto done=clock::now();
                 publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,dispatchWaitMs);
             } catch(const std::exception& e) {
@@ -1441,6 +1508,7 @@ class Engine {
             }
             if(readbackWakeMode) {
                 {std::lock_guard<std::mutex> lock(readbackWakeMtx);++readbackWakeGeneration;}
+                readbackWakeSignals.fetch_add(1,std::memory_order_relaxed);
                 readbackWakeCv.notify_one();
             }
             auto end=std::chrono::steady_clock::now();
@@ -1463,6 +1531,7 @@ class Engine {
 public:
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
+    void setReadbackPollIntervalUs(int value){readbackPollIntervalUs=std::clamp(value,100,5000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1478,11 +1547,12 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput,bool enableOvProfile) {
         if(!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
+        ovProfileEnabled=enableOvProfile;
         if(preferOpenVino&&!forceCpu) {
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
@@ -1490,7 +1560,7 @@ public:
                 // V1.39 legacy-capture comparison: no GPU remote input is allowed.
                 if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput,ovProfileEnabled);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1891,6 +1961,11 @@ public:
             const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
             const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
             const double dispatchWaitMax=maximum(dispatchWaitTimes);
+            const auto readbackStage=readbackTimingWindow.snapshot(now);
+            const uint64_t readbackPolls=readbackPollLoops.exchange(0,std::memory_order_relaxed);
+            const uint64_t readbackQueries=readbackQueryChecks.exchange(0,std::memory_order_relaxed);
+            const uint64_t readbackPending=readbackQueryPendingChecks.exchange(0,std::memory_order_relaxed);
+            const uint64_t readbackWakes=readbackWakeSignals.exchange(0,std::memory_order_relaxed);
             static bool logInitialized=false;
             static std::ofstream perfLog;
             if(!logInitialized) {
@@ -1932,9 +2007,20 @@ public:
                 <<" | ResultAgeMax="<<maximum(resultAgeTimes)<<"ms"
                 <<" | ReadbackFailed="<<(readbackFailed?1:0)
                 <<" | Readback/s="<<readbackCount
+                <<" | ReadbackPollUs="<<readbackPollIntervalUs
+                <<" | ReadbackPolls/s="<<readbackPolls
+                <<" | ReadbackQueryChecks/s="<<readbackQueries
+                <<" | ReadbackQueryPending/s="<<readbackPending
+                <<" | ReadbackWakeSignals/s="<<readbackWakes
+                <<" | ReadbackStageSamples="<<readbackStage.samples
+                <<" | ReadbackGpuLockP50/P95/Max="<<readbackStage.gpuLockWait.p50<<"/"<<readbackStage.gpuLockWait.p95<<"/"<<readbackStage.gpuLockWait.maximum<<"ms"
+                <<" | ReadbackQueryCallP50/P95/Max="<<readbackStage.queryCall.p50<<"/"<<readbackStage.queryCall.p95<<"/"<<readbackStage.queryCall.maximum<<"ms"
+                <<" | ReadbackReadyAgeP50/P95/Max="<<readbackStage.queryReadyAge.p50<<"/"<<readbackStage.queryReadyAge.p95<<"/"<<readbackStage.queryReadyAge.maximum<<"ms"
+                <<" | ReadbackMapP50/P95/Max="<<readbackStage.map.p50<<"/"<<readbackStage.map.p95<<"/"<<readbackStage.map.maximum<<"ms"
+                <<" | ReadbackMemcpyP50/P95/Max="<<readbackStage.copy.p50<<"/"<<readbackStage.copy.p95<<"/"<<readbackStage.copy.maximum<<"ms"
                 <<" | Inference/s="<<inferCount
                 <<" | CapturePipeline=LEGACY_1271"
-                <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
+                <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"POLL_INTERVAL")
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2659,7 +2745,8 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
+        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false,ovProfile=false;
+        int readbackPollUs=1000;
         std::wstring ovInputPrecision=L"fp32";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
@@ -2772,6 +2859,12 @@ int wmain(int argc,wchar_t** argv) {
             }
             else if(a==L"--fixed-read-only")fixedReadOnly=true;
             else if(a==L"--readback-wake")readbackWake=true;
+            else if(a==L"--readback-poll-us"&&i+1<argc) {
+                readbackPollUs=std::stoi(argv[++i]);
+                if(readbackPollUs<100||readbackPollUs>5000)
+                    throw std::runtime_error("--readback-poll-us must be between 100 and 5000");
+            }
+            else if(a==L"--ov-profile")ovProfile=true;
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
@@ -2809,7 +2902,10 @@ int wmain(int argc,wchar_t** argv) {
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
-        if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
+        if((readbackWake||readbackPollUs!=1000)&&!fixedReadOnly)
+            throw std::runtime_error("Experimental readback polling changes require --fixed-read-only");
+        if(ovProfile&&(!fixedReadOnly||!preferOpenVino||cpu||ovWorkers!=1||ovAsync||ovRemote||ovInt8))
+            throw std::runtime_error("--ov-profile requires fixed read-only OpenVINO GPU, one request, synchronous inference, and non-INT8 model");
         if(fixedReadOnly) {
             if(assistArm||makcuTest)throw std::runtime_error("Fixed read-only test forbids device output");
             crosshairEnable=false;
@@ -2900,6 +2996,7 @@ int wmain(int argc,wchar_t** argv) {
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
+        e.setReadbackPollIntervalUs(readbackPollUs);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -2926,9 +3023,9 @@ int wmain(int argc,wchar_t** argv) {
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput,ovProfile);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.42.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.44.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

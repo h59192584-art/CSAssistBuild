@@ -3,6 +3,7 @@
 #include <openvino/openvino.hpp>
 #include <openvino/core/preprocess/pre_post_process.hpp>
 #include <openvino/runtime/properties.hpp>
+#include <openvino/runtime/profiling_info.hpp>
 #include <openvino/runtime/intel_gpu/properties.hpp>
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
 #include <openvino/op/fake_quantize.hpp>
@@ -45,6 +46,7 @@ class OpenVinoDetector {
     int inputSize_=416;
     ov::element::Type inputType_=ov::element::f32;
     bool nativeInput_=false;
+    bool profilingEnabled_=false;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -52,8 +54,9 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool enableProfiling=false) {
         nativeInput_=nativeInput;
+        profilingEnabled_=enableProfiling;
         if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
@@ -155,6 +158,7 @@ public:
         auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
             ov::AnyMap properties;
             properties.insert(ov::hint::performance_mode(mode));
+            if(profilingEnabled_)properties.insert(ov::enable_profiling(true));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
             if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
             if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
@@ -227,6 +231,12 @@ public:
     const std::string& preprocessPath() const { return preprocessPath_; }
     int inputSize() const { return inputSize_; }
     const char* inputPrecisionName() const { return inputType_==ov::element::f16?"FP16":"FP32"; }
+    bool profilingEnabled() const { return profilingEnabled_; }
+    std::vector<ov::ProfilingInfo> getProfilingInfo(int workerId) {
+        if(!profilingEnabled_)return {};
+        if(workerId<0||workerId>=activeRequests_)throw std::runtime_error("OpenVINO profile worker ID out of range");
+        return requests_.at(static_cast<size_t>(workerId)).get_profiling_info();
+    }
 
     void prepareCpu(
         const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {
