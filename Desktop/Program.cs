@@ -20,7 +20,7 @@ using Microsoft.Win32;
 using IOPath=System.IO.Path;
 namespace CSAssist.Desktop {
  internal static class Program {
-  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V137",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
+  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();TrajectoryDocument.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V147",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
  }
  internal sealed class Telemetry {
   public DateTime At=DateTime.Now;public Dictionary<string,string> Fields=new Dictionary<string,string>();
@@ -36,18 +36,19 @@ namespace CSAssist.Desktop {
   Process child; EventWaitHandle stopEvent; int revision=Environment.TickCount&0x3fffffff,pendingRevision; DateTime pendingAt,stopAt;bool stopping,closing,dark,gpuBusy,starting; DateTime gpuAt; DateTime? sampleUntil; readonly List<Telemetry> sample=new List<Telemetry>();
   readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(350)}; readonly TabControl tabs=new TabControl{TabStripPlacement=Dock.Left};
   TextBlock status,modelStatus,applyStatus,gpuStatus,perfDetails,profileStatus,sampleStatus;TextBox logBox;ComboBox profileList;Canvas graph;Button startButton,stopButton;readonly Dictionary<string,TextBlock> metrics=new Dictionary<string,TextBlock>();
+  TextBox trajectoryPathBox; Slider trajectoryRateSlider; TextBlock trajectoryFileStatus,trajectorySpeedLabel,trajectoryStatus,trajectoryProgress; CheckBox trajectoryTriggerCheck; Button trajectoryStopButton; GlobalMouseChordHook trajectoryHook; TrajectoryDocument trajectoryDocument; CancellationTokenSource trajectoryCancellation; bool trajectoryRunning; int trajectoryRunGeneration;
   PerformanceStudy study; PerformanceStudy.Result measured; TextBlock studyStatus,studyDetails; ComboBox studyDuration,benchmarkLimit; TextBlock permissionStatus; int sessionBenchmark=0;
   static readonly CultureInfo C=CultureInfo.InvariantCulture;
   public MainWindow(){root=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);MessageBox.Show("原配置无法加载，保留原文件。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 1.39.0 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 1.47.0 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
-   header.Children.Add(new TextBlock{Text="CSAssist  1.39",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
+   header.Children.Add(new TextBlock{Text="CSAssist  1.47",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
    status=new TextBlock{Text="就绪",TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0),MaxWidth=260};header.Children.Add(status);
    var footer=new TextBlock{Text="F5 启动 / F6 停止 / Ctrl+S 保存  ·  模型和后端为启动配置，标有 实时 的参数可热更新",Margin=new Thickness(16,8,16,8),TextWrapping=TextWrapping.Wrap};DockPanel.SetDock(footer,Dock.Bottom);shell.Children.Add(footer);shell.Children.Add(tabs);
-   BuildOverview();BuildSettings();BuildProfiles();BuildCalibration();BuildPerformance();BuildHelp();LoadEdits(lastSaved);RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
+   BuildOverview();BuildSettings();BuildTrajectoryPuzzle();BuildProfiles();BuildCalibration();BuildPerformance();BuildHelp();LoadEdits(lastSaved);RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
   }
   void Theme(){var bg=dark?Color.FromRgb(22,27,36):Color.FromRgb(242,245,249);var fg=dark?Colors.WhiteSmoke:Color.FromRgb(24,36,53);Background=new SolidColorBrush(bg);Foreground=new SolidColorBrush(fg); // Native input controls keep system colors for contrast.
    tabs.Background=new SolidColorBrush(dark?Color.FromRgb(35,42,55):Colors.White);foreach(TabItem item in tabs.Items){if(item.Content is ScrollViewer sc&&sc.Content is Panel p){p.Background=Background;p.SetValue(TextElement.ForegroundProperty,Foreground);}}}
@@ -87,6 +88,104 @@ namespace CSAssist.Desktop {
    row.Children.Add(Btn("检查模型",(Func<Task>)InspectModel));
    row.Children.Add(Btn("打开 INT8 校准工具",()=>{var path=IOPath.Combine(root,"Tools","Quantize-INT8.bat");if(!File.Exists(path))throw new FileNotFoundException("量化工具缺失");Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true,WorkingDirectory=IOPath.GetDirectoryName(path)});}));
    m.Children.Add(row);m.Children.Add(Txt("模型输入支持 256 / 320 / 416。只检查结构，不代表模型精度或驱动兼容性已验证。"));
+  }
+  void BuildTrajectoryPuzzle(){
+   var p=Page("轨迹解谜","轨迹解谜","通过选择轨迹 JSON，让鼠标按既定时间轴绘制轨迹。此模块独立于核心 PID / 预测器，不修改其参数或内部状态。");
+   p.Children.Add(Txt("JSON 格式兼容 trajectory_player.cpp：读取 trajectory 数组中的 dx、dy、speed_multiplier、time_ms；metadata、speed_curve 和 version 仅保留，不参与播放。"));
+   var fileGrid=new Grid{Margin=new Thickness(0,4,0,6)};
+   fileGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+   fileGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+   trajectoryPathBox=new TextBox{IsReadOnly=true,MinHeight=36,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(7,3,7,3),Text="尚未选择 JSON"};
+   fileGrid.Children.Add(trajectoryPathBox);
+   var browse=Btn("选择 JSON",ChooseTrajectoryJson);Grid.SetColumn(browse,1);fileGrid.Children.Add(browse);
+   p.Children.Add(fileGrid);
+   trajectoryFileStatus=Txt("尚未加载轨迹文件。");p.Children.Add(trajectoryFileStatus);
+   p.Children.Add(Txt("播放速率（仅调整事件时间，不缩放 dx / dy 位移）"));
+   var speedRow=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+   trajectoryRateSlider=new Slider{Minimum=0.10,Maximum=1.00,Value=0.50,TickFrequency=0.05,IsSnapToTickEnabled=true,Width=360,Margin=new Thickness(0,0,14,0),VerticalAlignment=VerticalAlignment.Center};
+   trajectoryRateSlider.ValueChanged+=(s,e)=>UpdateTrajectorySummary();
+   speedRow.Children.Add(trajectoryRateSlider);
+   trajectorySpeedLabel=Txt("0.50x");trajectorySpeedLabel.VerticalAlignment=VerticalAlignment.Center;speedRow.Children.Add(trajectorySpeedLabel);
+   p.Children.Add(speedRow);
+   p.Children.Add(Txt("范围 0.10x–1.00x，默认 0.50x；低于 1.00x 会按比例延长整条轨迹时间，不会让轨迹比 JSON 原始速度更快。速度设置在下一次触发时读取。"));
+   trajectoryProgress=Txt("进度：尚未执行");p.Children.Add(trajectoryProgress);
+   trajectoryTriggerCheck=new CheckBox{Content="启用全局左右键同时按下触发",IsChecked=false,MinHeight=34,Margin=new Thickness(0,8,0,5),Foreground=Brushes.Black,Background=Brushes.White};
+   trajectoryTriggerCheck.Checked+=(s,e)=>{try{ArmTrajectoryTrigger();}catch(Exception ex){trajectoryTriggerCheck.IsChecked=false;Error(ex.Message);}};
+   trajectoryTriggerCheck.Unchecked+=(s,e)=>DisarmTrajectoryTrigger();
+   p.Children.Add(trajectoryTriggerCheck);
+   var controls=new WrapPanel();
+   trajectoryStopButton=Btn("停止当前轨迹",StopTrajectoryPlayback);trajectoryStopButton.IsEnabled=false;controls.Children.Add(trajectoryStopButton);
+   p.Children.Add(controls);
+   trajectoryStatus=Txt("状态：未启用");p.Children.Add(trajectoryStatus);
+   p.Children.Add(Txt("触发规则：左右键按下顺序不限；当两键首次同时处于按下状态时，播放一次。释放任意一个键后重新允许下一次触发。播放期间无需持续按住。按 ESC 或点击停止可中止后续轨迹点。"));
+   p.Children.Add(Txt("坐标约定：dx > 0 向左，dx < 0 向右；dy > 0 向下，dy < 0 向上。speed_multiplier 控制单点位移倍率；播放速率只改变 time_ms 的时间间隔。播放器仅发送相对移动，不发送点击或键盘事件。"));
+   p.Children.Add(Txt("隔离说明：轨迹播放器使用独立的 SendInput 线程，不读取或写入 PID、预测器、MAKCU 队列或右键热键状态。右键 PID / 预测仍按原配置运行；若两路输出同一时刻发生，游戏实际接收到的移动可能叠加。"));
+  }
+  void ChooseTrajectoryJson(){
+   var dialog=new OpenFileDialog{Filter="鼠标轨迹 JSON (*.json)|*.json|所有文件 (*.*)|*.*",CheckFileExists=true,Multiselect=false};
+   if(dialog.ShowDialog()!=true)return;
+   var loaded=TrajectoryDocument.Load(dialog.FileName);
+   trajectoryDocument=loaded;
+   trajectoryPathBox.Text=dialog.FileName;
+   UpdateTrajectorySummary();
+   trajectoryStatus.Text="状态：JSON 已加载；"+(trajectoryTriggerCheck.IsChecked==true?"组合键触发已启用":"等待启用组合键触发");
+  }
+  void UpdateTrajectorySummary(){
+   if(trajectorySpeedSlider==null)return;
+   double rate=trajectoryRateSlider.Value;
+   trajectorySpeedLabel.Text=rate.ToString("0.00",C)+"x（耗时约 "+(1.0/rate).ToString("0.00",C)+" 倍）";
+   if(trajectoryDocument==null){trajectoryFileStatus.Text="尚未加载轨迹文件。";return;}
+   double seconds=trajectoryDocument.DurationMs/1000.0;
+   trajectoryFileStatus.Text="校验通过："+trajectoryDocument.Count.ToString(C)+" 个轨迹点 | 原始时长 "+seconds.ToString("0.000",C)+" 秒 | 当前预计 "+(seconds/rate).ToString("0.000",C)+" 秒";
+  }
+  void ArmTrajectoryTrigger(){
+   if(trajectoryDocument==null)throw new InvalidOperationException("请先选择并校验 JSON 文件。");
+   if(trajectoryHook!=null)return;
+   trajectoryHook=new GlobalMouseChordHook(()=>{if(!Dispatcher.HasShutdownStarted)Dispatcher.BeginInvoke(new Action(OnTrajectoryChord));});
+   trajectoryStatus.Text="状态：组合键触发已启用；等待左右键同时按下。";
+  }
+  void DisarmTrajectoryTrigger(){
+   if(trajectoryHook!=null){trajectoryHook.Dispose();trajectoryHook=null;}
+   if(!trajectoryRunning&&trajectoryStatus!=null)trajectoryStatus.Text="状态：组合键触发已关闭。";
+  }
+  void OnTrajectoryChord(){
+   if(trajectoryTriggerCheck==null||trajectoryTriggerCheck.IsChecked!=true)return;
+   if(trajectoryRunning){trajectoryStatus.Text="状态：收到新的组合键，但上一条轨迹仍在执行；本次不排队。";return;}
+   _=RunTrajectoryPlayback();
+  }
+  async Task RunTrajectoryPlayback(){
+   if(trajectoryDocument==null||trajectoryRunning)return;
+   trajectoryRunning=true;
+   int generation=++trajectoryRunGeneration;
+   TrajectoryDocument document=trajectoryDocument;
+   double rate=trajectoryRateSlider.Value;
+   trajectoryCancellation=new CancellationTokenSource();
+   CancellationToken token=trajectoryCancellation.Token;
+   trajectoryStopButton.IsEnabled=true;
+   trajectoryRateSlider.IsEnabled=false;
+   trajectoryStatus.Text="状态：正在执行轨迹（"+rate.ToString("0.00",C)+"x）";
+   trajectoryProgress.Text="进度：0 / "+document.Count.ToString(C);
+   try{
+    await Task.Run(()=>TrajectoryPlayer.Play(document,rate,token,(done,total)=>{
+     Dispatcher.BeginInvoke(new Action(()=>{if(generation==trajectoryRunGeneration)trajectoryProgress.Text="进度："+done.ToString(C)+" / "+total.ToString(C)+"（"+(100.0*done/Math.Max(1,total)).ToString("0.0",C)+"%）";}));
+    }),token);
+    if(generation==trajectoryRunGeneration){trajectoryStatus.Text="状态：轨迹执行完成。";trajectoryProgress.Text="进度："+document.Count.ToString(C)+" / "+document.Count.ToString(C);}
+   }catch(OperationCanceledException){
+    if(generation==trajectoryRunGeneration){trajectoryStatus.Text="状态：轨迹已中止；已发送的移动不会回滚。";}
+   }catch(Exception ex){
+    if(generation==trajectoryRunGeneration){trajectoryStatus.Text="状态：执行失败："+ex.Message;Error(ex.Message);}
+   }finally{
+    if(generation==trajectoryRunGeneration){
+     trajectoryRunning=false;trajectoryStopButton.IsEnabled=false;trajectoryRateSlider.IsEnabled=true;
+     if(trajectoryCancellation!=null){trajectoryCancellation.Dispose();trajectoryCancellation=null;}
+    }
+   }
+  }
+  void StopTrajectoryPlayback(){
+   if(trajectoryCancellation!=null&&!trajectoryCancellation.IsCancellationRequested){
+    trajectoryCancellation.Cancel();
+    trajectoryStatus.Text="状态：正在停止轨迹…";
+   }
   }
   FrameworkElement Field(Spec s){
    bool adjustable=s.Min.HasValue&&(s.Group=="控制参数"||s.Group.StartsWith("类别 / "));
@@ -198,7 +297,7 @@ namespace CSAssist.Desktop {
   void OpenFolder(string path){Directory.CreateDirectory(path);Process.Start(new ProcessStartInfo{FileName="explorer.exe",Arguments=Quote(path),UseShellExecute=true});}
   void Error(string s){status.Text=s;MessageBox.Show(s,"CSAssist",MessageBoxButton.OK,MessageBoxImage.Warning);}
   void KeyHandler(object s,KeyEventArgs e){if(e.Key==Key.F5){e.Handled=true;_ = Start();}else if(e.Key==Key.F6){e.Handled=true;Stop();}else if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){e.Handled=true;try{Apply();}catch(Exception x){Error(x.Message);}}}
-  void OnClosing(object s,System.ComponentModel.CancelEventArgs e){if(starting){e.Cancel=true;status.Text="模型检查中，请先等待检查结束";return;}if(Running()){e.Cancel=true;closing=true;Stop();return;}timer.Stop();}
+  void OnClosing(object s,System.ComponentModel.CancelEventArgs e){if(trajectoryTriggerCheck!=null)trajectoryTriggerCheck.IsChecked=false;else DisarmTrajectoryTrigger();StopTrajectoryPlayback();if(starting){e.Cancel=true;status.Text="模型检查中，请先等待检查结束";return;}if(Running()){e.Cancel=true;closing=true;Stop();return;}timer.Stop();}
  }
  internal static class AccessibilityExtensions {public static void AutomationPropertiesName(this Control c,string name){System.Windows.Automation.AutomationProperties.SetName(c,name);}}
 }
