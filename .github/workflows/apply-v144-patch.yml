@@ -6,14 +6,14 @@ permissions:
   contents: write
 jobs:
   apply:
-    if: contains(github.event.head_commit.message, 'Stage V1.44 patch')
+    if: contains(github.event.head_commit.message, 'Stage V1.44 patch part 3')
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - name: Apply verified source patch and commit it
         shell: pwsh
         run: |
-          $encoded = Get-Content "Tools/v144.patch.gz.b64" -Raw
+          $encoded = [IO.File]::ReadAllText("Tools/v144.patch.part01") + [IO.File]::ReadAllText("Tools/v144.patch.part02") + [IO.File]::ReadAllText("Tools/v144.patch.part03")
           $compressed = [Convert]::FromBase64String($encoded.Trim())
           $gzipPath = Join-Path $env:RUNNER_TEMP "v144.patch.gz"
           $patchPath = Join-Path $env:RUNNER_TEMP "v144.patch"
@@ -28,7 +28,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "V1.44 patch preflight failed" }
           git apply $patchPath
           if ($LASTEXITCODE -ne 0) { throw "V1.44 patch application failed" }
-          Remove-Item "Tools/v144.patch.gz.b64" -Force
+          Remove-Item "Tools/v144.patch.gz.b64" -Force -ErrorAction SilentlyContinue
+          Remove-Item "Tools/v144.patch.part01" -Force
+          Remove-Item "Tools/v144.patch.part02" -Force
+          Remove-Item "Tools/v144.patch.part03" -Force
           Remove-Item ".github/workflows/apply-v144-patch.yml" -Force
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
