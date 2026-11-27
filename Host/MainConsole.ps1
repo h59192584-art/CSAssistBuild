@@ -98,7 +98,7 @@ $pg=New-Object Windows.Forms.GroupBox;$pg.Text='PID、延迟补偿与触发设�
 [void](L $pg '全局置信度' 135 72 80);$confidence=T $pg $cfg.confidence 215 68 60
 [void](L $pg '微分滤波(ms)' 295 72 95);$derivative=T $pg $cfg.derivative_filter_ms 390 68 60
 $prediction=C $pg '启用速度预测补偿' $cfg.prediction_enabled 475 68 175
-[void](L $pg '额外延迟(ms)' 660 72 85);$latency=T $pg $cfg.latency_comp_ms 745 68 55
+[void](L $pg '未测下游延迟(ms)' 660 72 85);$latency=T $pg $cfg.latency_comp_ms 745 68 55
 [void](L $pg '最大预测(ms)' 815 72 85);$maxPrediction=T $pg $cfg.max_prediction_ms 900 68 55
 [void](L $pg '最大提前(px)' 15 112 85);$maxLead=T $pg $cfg.max_lead_px 100 108 55
 [void](L $pg '速度平滑' 175 112 65);$velocityAlpha=T $pg $cfg.velocity_alpha 240 108 55
@@ -118,7 +118,7 @@ function Save-Cfg {
  [void](Num $kpy.Text 'KpY' -1000 1000);[void](Num $kiy.Text 'KiY' -1000 1000);[void](Num $kdy.Text 'KdY' -1000 1000)
  [void](Num $dead.Text '死区' 0 416);[void](Num $maxMove.Text '最大步长' 0 32767);[void](Num $smooth.Text '平滑' 0 1)
  [void](Num $confidence.Text '全局置信度' 0 1);[void](Num $derivative.Text '微分滤波' 1 100)
- [void](Num $latency.Text '额外延迟' 0 80);[void](Num $maxPrediction.Text '最大预测' 0 80);[void](Num $maxLead.Text '最大提前' 0 64)
+ [void](Num $latency.Text '未测下游延迟' 0 80);[void](Num $maxPrediction.Text '最大预测' 0 80);[void](Num $maxLead.Text '最大提前' 0 64)
  [void](Num $velocityAlpha.Text '速度平滑' 0.01 1);[void](Num $maxSpeed.Text '最大目标速度' 50 10000)
  [void](Num $idleFps.Text '闲置推理FPS' 1 180);[void](Num $activeFps.Text '触发推理FPS' 1 180)
  [void](Num $crosshairRadius.Text '准星搜索半径' 4 200);[void](Num $crosshairMinPixels.Text '准星最少像素' 1 100)
