@@ -5,7 +5,6 @@ on:
 permissions:
   contents: write
   actions: write
-  workflows: write
 jobs:
   prepare:
     if: ${{ !contains(github.event.head_commit.message, '[v1461-ready]') }}
@@ -49,7 +48,6 @@ jobs:
           python $outputPath --repo . --v1451-source "$env:V1451_SOURCE"
           if ($LASTEXITCODE -ne 0) { throw "V1.46.1 migration script failed" }
           Remove-Item "scripts/apply_v1461.py.gz.b64" -Force
-          Remove-Item ".github/workflows/prepare-v1461.yml" -Force
       - name: Commit the completed V1.46.1 source tree
         shell: pwsh
         env:
