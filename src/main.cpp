@@ -7,6 +7,7 @@
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include "gpu_preprocess.h"
+#include "cl_gpu_input.h"
 #include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
@@ -283,10 +284,10 @@ class Engine {
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
-    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;UINT width=0,height=0;};
+    struct GpuFrame {std::shared_ptr<ClGpuInput::Image> image;UINT width=0,height=0;};
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
-    std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
+    std::unique_ptr<ClGpuInput> gpuPreprocessor;
     std::atomic<bool> gpuPathEnabled{false};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
     bool callbackPipeline=false;
@@ -1257,11 +1258,11 @@ class Engine {
         {
             std::lock_guard<std::mutex> lock(gpuMtx);
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
-            if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
+            if(!out&&gpuFramePool.size()<3){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
-            if(!out->texture||out->width!=w||out->height!=h){out->texture=gpuPreprocessor->makeTexture(w,h);out->width=w;out->height=h;}
+            if(!out->image||out->width!=w||out->height!=h){out->image=gpuPreprocessor->makeImage(w,h);out->width=w;out->height=h;}
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
-            ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
+            ctx->CopySubresourceRegion(out->image->texture.get(),0,0,0,0,src,0,&box);
             // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
             ctx->Flush();
         }
@@ -1309,7 +1310,7 @@ class Engine {
                 auto& job=asyncJobs[id];const auto now=Clock::now();
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
-                if(job.gpu){gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
+                if(job.gpu){gpuPreprocessor->pack(*job.gpu->image,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
@@ -1322,7 +1323,9 @@ class Engine {
                 std::string message="Unknown async dispatch failure";
                 try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
                 // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
+                requestWorkerStop();
                 try{ovDetector->wait(id);}catch(...){}
+                if(gpuPreprocessor)try{gpuPreprocessor->finish();}catch(...){}
                 {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
                 inferenceCv.notify_all();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
@@ -1339,10 +1342,10 @@ class Engine {
             }
             try {
                 // The callback already signaled completion; wait here only drains the callback itself.
-                ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
+                ovDetector->wait(id);auto& job=asyncJobs[id];if(job.gpu)gpuPreprocessor->finish();if(job.error)std::rethrow_exception(job.error);
                 auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait);
-            }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
+            }catch(const std::exception& e){asyncFailure("completion",e);if(gpuPreprocessor)try{gpuPreprocessor->finish();}catch(...){}}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);if(gpuPreprocessor)try{gpuPreprocessor->finish();}catch(...){}}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
             inferenceCv.notify_all();
         }
@@ -1410,6 +1413,18 @@ class Engine {
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
+            if(gpuPathEnabled.load()) {
+                if(d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)throw std::runtime_error("Unexpected WGC texture format");
+                const auto submitStart=Clock::now();
+                enqueueGpuFrame(src.get(),w,h,x,y,capturedAt);
+                const auto end=Clock::now();
+                std::lock_guard<std::mutex> lock(mtx);
+                fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
+                const double submit=std::chrono::duration<double,std::milli>(end-submitStart).count();
+                const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
+                ms=ms==0?submit:0.15*submit+0.85*ms;callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
+                return;
+            }
             // Submit the ROI GPU copy quickly. A separate worker polls and maps
             // completed staging slots, so WGC's callback never performs CPU readback.
             size_t chosen=SlotCount;
@@ -1455,8 +1470,13 @@ class Engine {
             }
         } catch(winrt::hresult_error const& e) {
             std::wcerr<<L"WGC frame error: "<<e.message().c_str()<<L"\n";
+            if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
+        } catch(const std::exception& e) {
+            std::cerr<<"WGC frame error: "<<e.what()<<std::endl;
+            if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
         } catch(...) {
             std::wcerr<<L"WGC frame error\n";
+            if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
         }
     }
 
@@ -1487,10 +1507,16 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                // V1.39 legacy-capture comparison: no GPU remote input is allowed.
-                if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput);
+                if(ovRemote)gpuPreprocessor=std::make_unique<ClGpuInput>(dev.get(),ctx.get());
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput,gpuPreprocessor?gpuPreprocessor->queue():nullptr);
+                if(gpuPreprocessor){
+                    gpuPreprocessor->configure(native->inputSize());
+                    gpuPreprocessor->selfTest(gpuMtx);
+                    native->bindClRemote(gpuPreprocessor->buffer());
+                    gpuPreprocessor->finish();
+                    gpuPathEnabled.store(true);
+                }
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1576,11 +1602,16 @@ public:
             std::wcerr<<L"Could not set MinUpdateInterval: "<<e.message().c_str()<<L"\n";
         }
 
+        if(gpuPathEnabled.load()){
+            const UINT w=static_cast<UINT>(std::min(size.load(),sz.Width));
+            const UINT h=static_cast<UINT>(std::min(size.load(),sz.Height));
+            for(int i=0;i<3;++i){auto f=std::make_shared<GpuFrame>();f->image=gpuPreprocessor->makeImage(w,h);f->width=w;f->height=h;gpuFramePool.push_back(std::move(f));}
+        }
         token=pool.FrameArrived({this,&Engine::frame});
         subscribed=true;
         session.StartCapture();
-        readbackThread=std::thread([this]{readbackLoop();});
-        crosshairThread=std::thread([this]{crosshairLoop();});
+        if(!gpuPathEnabled.load())readbackThread=std::thread([this]{readbackLoop();});
+        if(!gpuPathEnabled.load())crosshairThread=std::thread([this]{crosshairLoop();});
         if(callbackPipeline){
             completionThread=std::thread([this]{asyncCompletionLoop();});
             inferenceThreads.emplace_back([this]{asyncDispatchLoop();});
@@ -1933,7 +1964,7 @@ public:
                 <<" | ReadbackFailed="<<(readbackFailed?1:0)
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
-                <<" | CapturePipeline=LEGACY_1271"
+                <<" | CapturePipeline="<<(gpuPathEnabled.load()?"WGC_CL_REMOTE_SHARED_QUEUE":"LEGACY_1271")
                 <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
@@ -2659,7 +2690,7 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
+        bool ovAsync=false,ovRemote=true,ovInt8=false,fixedReadOnly=true,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
@@ -2775,6 +2806,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
+            else if(a==L"--host-input")ovRemote=false;
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
@@ -2808,6 +2840,14 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
+        // V1.45 is a visual research executable: no actuator or input output modes.
+        if(assistArm||makcuTest)throw std::runtime_error("V1.45 vision research build forbids all device output");
+        fixedReadOnly=true;
+        if(ovRemote){
+            if(!preferOpenVino||cpu||ovWorkers!=1||!eventDispatch||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake)
+                throw std::runtime_error("Shared GPU input requires OpenVINO, FP32, one request and EVENT; use --host-input for legacy comparison");
+            ovAsync=true;noPreview=true;
+        }
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
         if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
         if(fixedReadOnly) {
@@ -2928,7 +2968,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.42.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.45.0 VISION READ-ONLY] "<<(ovRemote?"WGC shared OpenCL input":"Legacy host input")
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

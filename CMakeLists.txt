@@ -35,6 +35,7 @@ add_executable(WGCMonitorROI
   src/main.cpp
   src/openvino_detector.h
   src/gpu_preprocess.h
+  src/cl_gpu_input.h
   src/crosshair_detector.h
   src/pid_udp.h
   src/runtime_config.h
@@ -47,7 +48,7 @@ add_executable(WGCMonitorROI
   src/preprocess_avx2.cpp
 )
 target_compile_features(WGCMonitorROI PRIVATE cxx_std_20)
-target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE)
+target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE CL_USE_DEPRECATED_OPENCL_1_2_APIS)
 target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 # Keep AVX2 instructions isolated in one translation unit. The dispatcher
 # checks Windows CPU/OS support before calling it; older CPUs use scalar code.

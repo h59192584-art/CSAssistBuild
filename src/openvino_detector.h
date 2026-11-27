@@ -7,6 +7,7 @@
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
 #include <openvino/op/fake_quantize.hpp>
 #include <openvino/runtime/intel_gpu/ocl/dx.hpp>
+#include <openvino/runtime/intel_gpu/ocl/ocl.hpp>
 #include <d3d11.h>
 #include <memory>
 #include <functional>
@@ -52,9 +53,9 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,cl_command_queue sharedQueue=nullptr) {
         nativeInput_=nativeInput;
-        if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
+        if(nativeInput_&&(sharedDevice||sharedQueue))throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
         const auto toPriority=[](const std::string& value) {
@@ -115,7 +116,7 @@ public:
         if(inputPrecision!="fp32"&&inputPrecision!="fp16")
             throw std::runtime_error("Input precision must be fp32 or fp16");
         inputType_=inputPrecision=="fp16"?ov::element::f16:ov::element::f32;
-        if(sharedDevice&&inputType_!=ov::element::f32)
+        if((sharedDevice||sharedQueue)&&inputType_!=ov::element::f32)
             throw std::runtime_error("Remote input currently supports only FP32");
         if(inputType_!=originalType) {
             ov::preprocess::PrePostProcessor ppp(model);
@@ -138,6 +139,11 @@ public:
         // expects a VA display/device handle; ID3D11Device* must be wrapped by
         // D3DContext rather than passed through va_device.
         std::unique_ptr<ov::intel_gpu::ocl::D3DContext> shared;
+        std::unique_ptr<ov::intel_gpu::ocl::ClContext> sharedCl;
+        if(sharedQueue) {
+            if(sharedDevice||activeRequests_!=1||!asyncMode_)throw std::runtime_error("Shared queue requires one async request");
+            sharedCl=std::make_unique<ov::intel_gpu::ocl::ClContext>(core_,sharedQueue);
+        }
         if(sharedDevice) {
             shared=std::make_unique<ov::intel_gpu::ocl::D3DContext>(core_,sharedDevice,-1);
             std::cout<<"[OpenVINO] Official D3D11 remote context created"<<std::endl;
@@ -157,8 +163,8 @@ public:
             properties.insert(ov::hint::performance_mode(mode));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
             if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
-            if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
-            compiled_=shared?core_.compile_model(model,*shared,properties):core_.compile_model(model,"GPU",properties);
+            if(applyQueueHints&&!sharedQueue){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
+            compiled_=sharedCl?core_.compile_model(model,*sharedCl,properties):shared?core_.compile_model(model,*shared,properties):core_.compile_model(model,"GPU",properties);
         };
         bool queueHintsApplied=true;
         try {
@@ -181,7 +187,7 @@ public:
                 }
             }
         }
-        if(!queueHintsApplied) {
+        if(!queueHintsApplied||sharedQueue) {
             queuePriorityName_="runtime-default";
             queueThrottleName_="runtime-default";
         }
@@ -208,16 +214,17 @@ public:
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
         provider_+=" [INPUT="+std::string(inputPrecisionName())+"]";
-        provider_+=nativeInput_?" [NATIVE-HOST-TENSOR]":" [EXTERNAL-HOST-TENSOR]";
+        provider_+=sharedQueue?" [CL-REMOTE-TENSOR]":nativeInput_?" [NATIVE-HOST-TENSOR]":" [EXTERNAL-HOST-TENSOR]";
         provider_+=asyncMode_?" [ASYNC-CALLBACK]":" [SYNC]";
         if(sharedDevice)provider_+=" [D3D11-CONTEXT]";
+        if(sharedQueue){provider_+=" [SHARED-CL-QUEUE]";preprocessPath_="OpenCL image-to-NCHW";}
         try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
             const size_t count=static_cast<size_t>(inputSize_)*inputSize_*3;
             if(inputType_==ov::element::f16)std::fill_n(input.data<ov::float16>(),count,ov::float16(0.0f));
             else std::fill_n(input.data<float>(),count,0.0f);
-            for(int warm=0;warm<3;++warm)requests_[static_cast<size_t>(i)].infer();
+            for(int warm=0;warm<3;++warm){auto& r=requests_[static_cast<size_t>(i)];if(sharedQueue){r.start_async();r.wait();}else r.infer();}
         }
         std::cout<<"[OpenVINO] GPU model compiled; input="<<inputSize_<<"x"<<inputSize_
                  <<" output rows="<<outputRows_<<" precision="<<precisionName_<<std::endl;
@@ -272,6 +279,14 @@ public:
         // Validate remote import with a completed, initialized GPU buffer.
         requests_.at(id).infer();
         requests_.at(id).set_input_tensor(worker.hostInput);
+    }
+    void bindClRemote(cl_mem buffer) {
+        auto& worker=workers_.at(0);
+        auto context=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
+        worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),buffer);
+        auto& request=requests_.at(0);request.set_input_tensor(worker.remoteInput);
+        request.start_async();request.wait();
+        std::cout<<"[GPU INPUT] RemoteTensor startup inference PASS"<<std::endl;
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& worker=workers_.at(id);worker.prepStart=start;
