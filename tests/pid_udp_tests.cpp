@@ -83,7 +83,8 @@ int main() {
         auto second=predictor.update(110.0,100.0,t0+std::chrono::milliseconds(10),10.0,0,predictSettings);
         check(std::abs(first.first-100.0)<1e-6,"first prediction sample must not invent velocity");
         check(std::abs(second.first-122.0)<1e-6,"lead should use measured age and clamp to maxLeadPx");
-        check(predictor.innovation()<1e-6,"constant-velocity motion should have near-zero innovation");
+        auto third=predictor.update(120.0,100.0,t0+std::chrono::milliseconds(20),10.0,0,predictSettings);
+        check(std::abs(predictor.innovation())<1e-6,"constant-velocity motion should have near-zero innovation after velocity initialization");
         check(std::abs(second.second-100.0)<1e-6,"stationary axis must not receive cross-axis lead");
     }
 
