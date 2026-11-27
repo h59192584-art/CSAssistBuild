@@ -70,6 +70,11 @@ class BoundedPidAxis {
     double filteredDerivative_=0.0;
     double lastAdaptiveAlpha_=0.0;
     uint64_t reversalCount_=0;
+    double lastPterm_=0.0,lastIterm_=0.0,lastDterm_=0.0;
+    double lastIntegralState_=0.0,lastCommanded_=0.0,lastOutput_=0.0;
+    bool lastDirectionBrakeTriggered_=false;
+    bool lastOutputReversalBrakeTriggered_=false;
+    bool lastDeadzoneTriggered_=false;
     bool hasPrevious_=false;
 public:
     void reset() {
@@ -79,6 +84,11 @@ public:
         filteredDerivative_=0.0;
         lastAdaptiveAlpha_=0.0;
         reversalCount_=0;
+        lastPterm_=lastIterm_=lastDterm_=0.0;
+        lastIntegralState_=lastCommanded_=lastOutput_=0.0;
+        lastDirectionBrakeTriggered_=false;
+        lastOutputReversalBrakeTriggered_=false;
+        lastDeadzoneTriggered_=false;
         hasPrevious_=false;
     }
 
@@ -94,12 +104,19 @@ public:
         if(!std::isfinite(motionAcceleration))motionAcceleration=0.0;
         if(!std::isfinite(motionConfidence))motionConfidence=0.0;
         dt=std::clamp(dt,0.001,0.05);
+        lastDirectionBrakeTriggered_=false;
+        lastOutputReversalBrakeTriggered_=false;
+        lastDeadzoneTriggered_=false;
         if(std::abs(error)<=std::max(0.0,settings.deadzone)) {
             reset();
+            lastDeadzoneTriggered_=true;
             return 0.0;
         }
 
-        if(settings.directionBrake&&hasPrevious_&&((error>0.0)!=(previousError_>0.0)))reset();
+        if(settings.directionBrake&&hasPrevious_&&((error>0.0)!=(previousError_>0.0))) {
+            reset();
+            lastDirectionBrakeTriggered_=true;
+        }
         const double derivativeRaw=hasPrevious_?(error-previousError_)/dt:0.0;
         const double derivativeTau=std::clamp(settings.derivativeFilterMs,1.0,100.0)/1000.0;
         const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
@@ -115,17 +132,26 @@ public:
         }
 
         // Conditional integration: do not wind the integral further into saturation.
+        bool integralAccepted=true;
         if(settings.maxMove>0.0 &&
            ((raw>settings.maxMove && error>0.0) || (raw< -settings.maxMove && error<0.0))) {
             raw=kp*error+ki*integral_+kd*filteredDerivative_;
+            integralAccepted=false;
         } else {
             integral_=candidateIntegral;
         }
+        // Read-only decomposition of the exact terms used by the existing raw output.
+        // These values are diagnostic only and never feed back into the controller.
+        lastPterm_=kp*error;
+        lastIterm_=ki*(integralAccepted?candidateIntegral:integral_);
+        lastDterm_=kd*filteredDerivative_;
+        lastIntegralState_=integral_;
 
         double commanded=raw;
         if(settings.maxMove>0.0)
             commanded=std::clamp(commanded,-settings.maxMove,settings.maxMove);
         commanded=std::clamp(commanded,-32767.0,32767.0);
+        lastCommanded_=commanded;
 
         // Preserve the V1.43 smooth=alpha behaviour at 60 Hz as the calm-motion
         // baseline. During confident target motion, blend more of the new PID
@@ -150,6 +176,7 @@ public:
         // the first step in the new direction.
         if(hasPrevious_&&previousOutput_*commanded < -0.05) {
             previousOutput_=0.0;
+            lastOutputReversalBrakeTriggered_=true;
             if(integral_*error<0.0)integral_=0.0;
             ++reversalCount_;
         }
@@ -161,12 +188,23 @@ public:
             (1.0-lastAdaptiveAlpha_)*previousOutput_;
         previousError_=error;
         previousOutput_=output;
+        lastOutput_=output;
+        lastIntegralState_=integral_;
         hasPrevious_=true;
         return output;
     }
 
     double lastAdaptiveAlpha() const { return lastAdaptiveAlpha_; }
     uint64_t reversalCount() const { return reversalCount_; }
+    double lastPterm() const { return lastPterm_; }
+    double lastIterm() const { return lastIterm_; }
+    double lastDterm() const { return lastDterm_; }
+    double lastIntegralState() const { return lastIntegralState_; }
+    double lastCommanded() const { return lastCommanded_; }
+    double lastOutput() const { return lastOutput_; }
+    bool directionBrakeTriggered() const { return lastDirectionBrakeTriggered_; }
+    bool outputReversalBrakeTriggered() const { return lastOutputReversalBrakeTriggered_; }
+    bool deadzoneTriggered() const { return lastDeadzoneTriggered_; }
 };
 
 // Bounded robust alpha-beta target observer. Capture age and downstream
@@ -185,6 +223,10 @@ class TargetMotionPredictor {
     double lastOutputDelayHorizonMs_=0.0;
     double lastConfiguredLatencyMs_=0.0;
     double lastHorizonMs_=0.0;
+    double lastVelocityDeltaX_=0.0,lastVelocityDeltaY_=0.0;
+    double lastLeadX_=0.0,lastLeadY_=0.0;
+    double lastLeadDeltaX_=0.0,lastLeadDeltaY_=0.0;
+    bool lastHardOutlier_=false,lastReinitialized_=false;
     bool reversingX_=false,reversingY_=false;
     double motionConfidence_=0.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
@@ -201,6 +243,9 @@ public:
         lastOutputDelayHorizonMs_=0.0;
         lastConfiguredLatencyMs_=0.0;
         lastHorizonMs_=0.0;
+        lastVelocityDeltaX_=lastVelocityDeltaY_=0.0;
+        lastLeadX_=lastLeadY_=lastLeadDeltaX_=lastLeadDeltaY_=0.0;
+        lastHardOutlier_=lastReinitialized_=false;
         reversingX_=reversingY_=false;
         motionConfidence_=0.0;
         lastFrameAt_={};
@@ -212,6 +257,10 @@ public:
     std::pair<double,double> update(double x,double y,
         std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
         int classId,const PidSettings& settings,double downstreamLatencyMs=0.0) {
+        lastVelocityDeltaX_=lastVelocityDeltaY_=0.0;
+        lastLeadDeltaX_=lastLeadDeltaY_=0.0;
+        lastHardOutlier_=false;
+        lastReinitialized_=false;
         if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(frameAgeMs)) {
             reset();return {x,y};
         }
@@ -244,7 +293,11 @@ public:
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
+            lastReinitialized_=true;
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
+            lastVelocityDeltaX_=lastVelocityDeltaY_=0.0;
+            lastLeadDeltaX_=lastLeadDeltaY_=0.0;
+            lastLeadX_=lastLeadY_=0.0;
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
             accelerationX_=accelerationY_=0.0;
             residualVariance_=4.0;
@@ -270,10 +323,15 @@ public:
         // Ignore one implausible observation without advancing the anchor.
         // The extrapolation uses only the last trusted velocity estimate.
         if(innovation>hardGate) {
+            lastHardOutlier_=true;
             lastRobustWeight_=0.0;
             motionConfidence_=0.0;
             reversingX_=reversingY_=false;
-            if(!settings.predictionEnabled)return {x,y};
+            if(!settings.predictionEnabled) {
+                lastLeadDeltaX_=-lastLeadX_;lastLeadDeltaY_=-lastLeadY_;
+                lastLeadX_=lastLeadY_=0.0;
+                return {x,y};
+            }
             double leadX=velocityX_*lastHorizonMs_/1000.0;
             double leadY=velocityY_*lastHorizonMs_/1000.0;
             const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
@@ -281,6 +339,8 @@ public:
             if(leadLength>leadLimit&&leadLength>0.0) {
                 const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
             }
+            lastLeadDeltaX_=leadX-lastLeadX_;lastLeadDeltaY_=leadY-lastLeadY_;
+            lastLeadX_=leadX;lastLeadY_=leadY;
             return {predictedX+leadX,predictedY+leadY};
         }
 
@@ -318,13 +378,19 @@ public:
             const double scale=maxSpeed/speed;
             velocityX_*=scale;velocityY_*=scale;
         }
+        lastVelocityDeltaX_=velocityX_-oldVelocityX;
+        lastVelocityDeltaY_=velocityY_-oldVelocityY;
 
         const double boundedResidual=std::min(innovation*innovation,gate*gate);
         residualVariance_=std::clamp(0.90*residualVariance_+
             0.10*boundedResidual,4.0,400.0);
         lastX_=x;lastY_=y;lastFrameAt_=frameAt;
 
-        if(!settings.predictionEnabled)return {x,y};
+        if(!settings.predictionEnabled) {
+            lastLeadDeltaX_=-lastLeadX_;lastLeadDeltaY_=-lastLeadY_;
+            lastLeadX_=lastLeadY_=0.0;
+            return {x,y};
+        }
         double leadX=velocityX_*lastHorizonMs_/1000.0;
         double leadY=velocityY_*lastHorizonMs_/1000.0;
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
@@ -332,6 +398,8 @@ public:
         if(leadLength>leadLimit&&leadLength>0.0) {
             const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
         }
+        lastLeadDeltaX_=leadX-lastLeadX_;lastLeadDeltaY_=leadY-lastLeadY_;
+        lastLeadX_=leadX;lastLeadY_=leadY;
         return {x+leadX,y+leadY};
     }
 
@@ -347,6 +415,12 @@ public:
     double robustWeight() const { return lastRobustWeight_; }
     double residualVariance() const { return residualVariance_; }
     double outputLatencyMs() const { return lastOutputLatencyMs_; }
+    double velocityDeltaX() const { return lastVelocityDeltaX_; }
+    double velocityDeltaY() const { return lastVelocityDeltaY_; }
+    double leadDeltaX() const { return lastLeadDeltaX_; }
+    double leadDeltaY() const { return lastLeadDeltaY_; }
+    bool hardOutlier() const { return lastHardOutlier_; }
+    bool reinitialized() const { return lastReinitialized_; }
     MotionControlState controlState() const {
         return {velocityX_,velocityY_,accelerationX_,accelerationY_,
                 motionConfidence_,reversingX_,reversingY_};
@@ -566,6 +640,24 @@ public:
     double lastErrorY()const{return lastErrorY_;}
     double lastRawX()const{return lastRawX_;}
     double lastRawY()const{return lastRawY_;}
+    double lastPtermX()const{return pidX_.lastPterm();}
+    double lastPtermY()const{return pidY_.lastPterm();}
+    double lastItermX()const{return pidX_.lastIterm();}
+    double lastItermY()const{return pidY_.lastIterm();}
+    double lastDtermX()const{return pidX_.lastDterm();}
+    double lastDtermY()const{return pidY_.lastDterm();}
+    double lastIntegralStateX()const{return pidX_.lastIntegralState();}
+    double lastIntegralStateY()const{return pidY_.lastIntegralState();}
+    double lastOutputBeforeSmoothX()const{return pidX_.lastCommanded();}
+    double lastOutputBeforeSmoothY()const{return pidY_.lastCommanded();}
+    bool directionBrakeTriggeredX()const{return pidX_.directionBrakeTriggered();}
+    bool directionBrakeTriggeredY()const{return pidY_.directionBrakeTriggered();}
+    bool outputReversalBrakeTriggeredX()const{return pidX_.outputReversalBrakeTriggered();}
+    bool outputReversalBrakeTriggeredY()const{return pidY_.outputReversalBrakeTriggered();}
+    bool deadzoneTriggeredX()const{return pidX_.deadzoneTriggered();}
+    bool deadzoneTriggeredY()const{return pidY_.deadzoneTriggered();}
+    double quantizationResidualX()const{return fractionalX_;}
+    double quantizationResidualY()const{return fractionalY_;}
     double lastAdaptiveAlphaX()const{return pidX_.lastAdaptiveAlpha();}
     double lastAdaptiveAlphaY()const{return pidY_.lastAdaptiveAlpha();}
     uint64_t pidReversalCount()const{return pidX_.reversalCount()+pidY_.reversalCount();}
