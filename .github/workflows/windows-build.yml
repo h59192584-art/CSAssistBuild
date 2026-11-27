@@ -182,7 +182,7 @@ jobs:
           @"
           CSAssist V1.43.2 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V1.43.2-Guide.md for the latency measurement, WGC A/B and tuning steps. INT8 tools are optional advanced features.
+          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this build. Crosshair tracking runs independently and falls back to ROI center when unseen. V1.43.2 adds read-only target-selection, predictor and PID diagnostics; it does not retune the V1.43.1 control path. See V1.43.2-Guide.md for field definitions and the jitter diagnosis procedure. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
           Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB).
           PID, per-class enable/priority/box-relative X/Y/confidence, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference.
