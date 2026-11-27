@@ -1,0 +1,29 @@
+name: Build CSAssist V1.44.0 Windows x64
+on:
+  push:
+    branches: [v1.44.0-readback-gpu-diagnostics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, test and package V1.44.0
+        shell: pwsh
+        run: .\Tools\build_v144.ps1
+      - name: Upload complete Windows application
+        uses: actions/upload-artifact@v4
+        with:
+          name: CSAssist-V1.44.0-Complete-Build
+          path: package/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload full source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: CSAssist-V1.44.0-Source
+          path: CSAssist-V1.44.0-Source.zip
+          if-no-files-found: error
+          retention-days: 14
