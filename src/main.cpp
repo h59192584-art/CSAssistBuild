@@ -2057,6 +2057,7 @@ public:
                         <<" | MakcuWritten="<<controlSender->outputWritten()
                         <<" | MakcuExpired="<<controlSender->outputExpired()
                         <<" | MakcuCancelled="<<controlSender->outputCancelled()
+                        <<" | MakcuCoalescedReplaced="<<controlSender->outputCoalesced()
                         <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors()
                         <<" | MakcuTimingSamples="<<timing.samples
                         <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"

@@ -14,6 +14,22 @@ static void check(bool ok,const char* message) {
 }
 
 int main() {
+    // Pending mouse corrections are latest-sample commands, not additive
+    // increments: replacing a stale queued correction must not sum it.
+    {
+        LatestMouseCommandSlot slot;
+        slot.publish(12,-4);
+        slot.publish(3,5);
+        int x=0,y=0;
+        check(slot.take(x,y)&&x==3&&y==5,
+              "latest pending mouse correction must replace, not sum, the old correction");
+        check(slot.replaced()==1,"replaced pending command should be counted");
+        slot.publish(8,9);
+        slot.cancel();
+        check(!slot.pending()&&!slot.take(x,y),
+              "cancel must suppress a stale pending mouse correction");
+    }
+
     PidSettings settings;
     settings.kpX=0.5;
     settings.kpY=0.12;
@@ -68,6 +84,26 @@ int main() {
     double out=0.0;
     for(int i=0;i<2000;++i)out=axis.update(10.0,0.01,settings.kpX,settings.kiX,settings.kdX,settings);
     check(out<=2.000001&&out>=-2.000001,"anti-windup output must remain within configured limit");
+
+    // Controller dt must follow capture timestamps rather than completion cadence.
+    {
+        PidSettings clockSettings;
+        clockSettings.kpX=0.5;clockSettings.kpY=0.0;
+        clockSettings.kiX=clockSettings.kiY=0.0;
+        clockSettings.kdX=0.2;clockSettings.kdY=0.0;
+        clockSettings.deadzone=0.0;clockSettings.smooth=1.0;
+        UdpPidSender timed("127.0.0.1",9,clockSettings);
+        const auto t0=std::chrono::steady_clock::now()-std::chrono::milliseconds(50);
+        timed.send(220.0,208.0,208.0,208.0,t0);
+        timed.send(230.0,208.0,208.0,208.0,t0+std::chrono::milliseconds(20));
+        check(std::abs(timed.lastSampleDtMs()-20.0)<0.1,
+              "PID dt must use the 20 ms capture interval");
+        check(timed.lastRawX()>5.0&&timed.lastRawX()<20.0,
+              "derivative contribution must use capture-time dt");
+        const auto outOfOrder=timed.send(240.0,208.0,208.0,208.0,t0+std::chrono::milliseconds(10));
+        check(outOfOrder==UdpSendResult::NoMovement&&timed.lastSampleDtMs()==0.0,
+              "out-of-order frame must reset and suppress output");
+    }
 
     // Timestamp-based lead is bounded and independent of inference FPS.
     {

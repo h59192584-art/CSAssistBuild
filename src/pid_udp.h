@@ -77,7 +77,7 @@ public:
             reset();
             return 0.0;
         }
-        dt=std::clamp(dt,0.001,0.05);
+        dt=std::clamp(dt,0.001,0.10);
         if(std::abs(error)<=std::max(0.0,settings.deadzone)) {
             reset();
             return 0.0;
@@ -210,7 +210,10 @@ class UdpPidSender {
     std::unique_ptr<MakcuSerialSender> makcu_;
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
-    std::chrono::steady_clock::time_point lastUpdate_{};
+    // Use the capture timestamp, not inference-completion time, for the
+    // discrete controller interval. WGC/inference cadence can be irregular.
+    std::chrono::steady_clock::time_point lastSourceFrameAt_{};
+    double lastSampleDtMs_=0.0;
     double fractionalX_=0.0,fractionalY_=0.0;
     int lastDx_=0,lastDy_=0;
     double lastErrorX_=0.0,lastErrorY_=0.0;
@@ -265,7 +268,9 @@ public:
     void reset() {
         pidX_.reset();
         pidY_.reset();
-        lastUpdate_={};
+        lastSourceFrameAt_={};
+        lastSampleDtMs_=0.0;
+        if(makcu_)makcu_->cancelPending();
         fractionalX_=fractionalY_=0.0;
         lastDx_=lastDy_=0;
         lastRawX_=lastRawY_=0.0;
@@ -292,9 +297,20 @@ public:
         }
 
         const auto now=clock::now();
-        const double dt=lastUpdate_.time_since_epoch().count()
-            ?std::chrono::duration<double>(now-lastUpdate_).count():0.01;
-        lastUpdate_=now;
+        const auto sampleAt=sourceCapturedAt.time_since_epoch().count()?sourceCapturedAt:now;
+        double dt=0.01;
+        if(lastSourceFrameAt_.time_since_epoch().count()) {
+            if(sampleAt<=lastSourceFrameAt_) {
+                // Out-of-order inference results must never move the controller
+                // state backwards in time or emit a stale correction.
+                reset();
+                return UdpSendResult::NoMovement;
+            }
+            dt=std::chrono::duration<double>(sampleAt-lastSourceFrameAt_).count();
+        }
+        lastSourceFrameAt_=sampleAt;
+        dt=std::clamp(dt,0.001,0.10);
+        lastSampleDtMs_=dt*1000.0;
 
         const double ex=targetX-originX;
         const double ey=targetY-originY;
@@ -318,8 +334,10 @@ public:
 
         // No target/zero movement means no datagram. Fractional residuals are
         // retained so sub-pixel PID output can accumulate into a real step.
-        if(dx==0&&dy==0)
+        if(dx==0&&dy==0) {
+            if(makcu_)makcu_->cancelPending();
             return UdpSendResult::NoMovement;
+        }
 
         if(makcu_) {
             if(makcu_->sendMove(dx,dy,sourceCapturedAt)) {
@@ -368,6 +386,8 @@ public:
 
     void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
+    uint64_t outputCoalesced(){return makcu_?makcu_->coalescedReplacements():0;}
+    double lastSampleDtMs()const{return lastSampleDtMs_;}
     bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
     uint32_t makcuBaud()const{return makcu_?makcu_->baud():0;}
     bool outputFailed()const{return makcu_?makcu_->failed():false;}

@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-visual-feedback-fix]
   workflow_dispatch:
 jobs:
   build:

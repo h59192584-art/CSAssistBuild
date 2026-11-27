@@ -17,6 +17,32 @@
 #include <thread>
 #include "latency_stats.h"
 
+// A mouse command is an absolute correction computed from the newest visual
+// error sample. Pending corrections must therefore be replaced, not summed:
+// summing stale PID outputs applies several corrections calculated from
+// overlapping observations and can overshoot when the serial worker is busy.
+class LatestMouseCommandSlot {
+    int x_=0,y_=0;
+    bool pending_=false;
+    uint64_t replaced_=0;
+public:
+    void publish(int x,int y) {
+        x=std::clamp(x,-32767,32767);
+        y=std::clamp(y,-32767,32767);
+        if(x==0&&y==0) { cancel(); return; }
+        if(pending_)++replaced_;
+        x_=x;y_=y;pending_=true;
+    }
+    bool take(int& x,int& y) {
+        if(!pending_)return false;
+        x=x_;y=y_;x_=y_=0;pending_=false;
+        return true;
+    }
+    void cancel() { x_=y_=0;pending_=false; }
+    bool pending() const { return pending_; }
+    uint64_t replaced() const { return replaced_; }
+};
+
 #ifdef _WIN32
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
@@ -27,8 +53,7 @@ class MakcuSerialSender {
     std::mutex mtx_;
     std::condition_variable cv_;
     bool stopping_=false;
-    bool pending_=false;
-    int pendingX_=0,pendingY_=0;
+    LatestMouseCommandSlot pendingCommand_;
     std::chrono::steady_clock::time_point pendingAt_{};
     std::chrono::steady_clock::time_point pendingOldestFrameAt_{};
     std::chrono::steady_clock::time_point pendingNewestFrameAt_{};
@@ -110,14 +135,13 @@ class MakcuSerialSender {
             std::chrono::steady_clock::time_point queuedAt{},oldestFrameAt{},newestFrameAt{};
             {
                 std::unique_lock<std::mutex> lock(mtx_);
-                cv_.wait(lock,[&]{return stopping_||pending_;});
+                cv_.wait(lock,[&]{return stopping_||pendingCommand_.pending();});
                 if(stopping_) break;
-                x=pendingX_; y=pendingY_;
+                if(!pendingCommand_.take(x,y))continue;
                 generation=pendingGeneration_;
                 queuedAt=pendingAt_;
                 oldestFrameAt=pendingOldestFrameAt_;
                 newestFrameAt=pendingNewestFrameAt_;
-                pendingX_=pendingY_=0; pending_=false;
                 const auto age=std::chrono::steady_clock::now()-queuedAt;
                 if(age>std::chrono::milliseconds(40)) {
                     expired_.fetch_add(1,std::memory_order_relaxed);
@@ -191,7 +215,7 @@ public:
     ~MakcuSerialSender() {
         {
             std::lock_guard<std::mutex> lock(mtx_);
-            stopping_=true; pending_=false; pendingX_=pendingY_=0;
+            stopping_=true; pendingCommand_.cancel();
         }
         cv_.notify_all();
         if(worker_.joinable()) worker_.join();
@@ -204,12 +228,25 @@ public:
         const bool previous=armed_.exchange(enabled,std::memory_order_acq_rel);
         if(previous!=enabled)outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
     }
+    // Invalidate both a queued command and a command already dequeued but not
+    // yet written. A write already in progress cannot be recalled.
+    void cancelPending() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        const bool hadPending=pendingCommand_.pending();
+        pendingCommand_.cancel();
+        outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
+        if(hadPending)cancelled_.fetch_add(1,std::memory_order_relaxed);
+    }
+    uint64_t coalescedReplacements() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return pendingCommand_.replaced();
+    }
     bool sendMove(int dx,int dy) {
         return sendMove(dx,dy,std::chrono::steady_clock::now());
     }
     bool sendMove(int dx,int dy,std::chrono::steady_clock::time_point sourceCapturedAt) {
         if(failed_.load(std::memory_order_acquire)) return false;
-        if(dx==0&&dy==0) return true;
+        if(dx==0&&dy==0) { cancelPending(); return true; }
         if(!armed_.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lock(mtx_);
         if(stopping_||failed_.load(std::memory_order_relaxed) ||
@@ -217,19 +254,17 @@ public:
         const uint64_t generation=outputGeneration_.load(std::memory_order_acquire);
         const auto now=std::chrono::steady_clock::now();
         if(!sourceCapturedAt.time_since_epoch().count())sourceCapturedAt=now;
-        if(!pending_ || pendingGeneration_!=generation) {
-            pendingX_=pendingY_=0;
-            pendingAt_=now;
-            pendingOldestFrameAt_=sourceCapturedAt;
-            pendingNewestFrameAt_=sourceCapturedAt;
-            pendingGeneration_=generation;
-            pending_=true;
-        } else {
-            if(sourceCapturedAt<pendingOldestFrameAt_)pendingOldestFrameAt_=sourceCapturedAt;
-            if(sourceCapturedAt>pendingNewestFrameAt_)pendingNewestFrameAt_=sourceCapturedAt;
+        if(pendingGeneration_!=generation) {
+            if(pendingCommand_.pending())cancelled_.fetch_add(1,std::memory_order_relaxed);
+            pendingCommand_.cancel();
         }
-        pendingX_=std::clamp(pendingX_+dx,-32767,32767);
-        pendingY_=std::clamp(pendingY_+dy,-32767,32767);
+        // The pending slot represents the latest visual correction only.
+        // Refresh its queue age and frame timestamp whenever it is replaced.
+        pendingAt_=now;
+        pendingOldestFrameAt_=sourceCapturedAt;
+        pendingNewestFrameAt_=sourceCapturedAt;
+        pendingGeneration_=generation;
+        pendingCommand_.publish(dx,dy);
         accepted_.fetch_add(1,std::memory_order_relaxed);
         cv_.notify_one();
         return true;
