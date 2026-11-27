@@ -1,3 +1,7 @@
+# CSAssist V1.43.1 — Adaptive Motion Control
+
+Based on V1.43.0. Couples the robust target-motion observer to motion-aware PID smoothing, adds prompt confidence-gated reversal response, separates capture age from downstream output-delay compensation, and logs the components needed for controlled A/B validation. See [V1.43.1 guide](V1.43.1-Guide.md). The V1.43.0 baseline remains available on its original branch.
+
 # V1.41.0 — OpenVINO external input precision A/B
 
 FP32 remains the default; optional FP16 external tensor, fixed read-only A/B configuration, and desktop WGC interval control. See [V1.41.0 guide](V1.41.0-Guide.md).
