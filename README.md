@@ -1,3 +1,7 @@
+# CSAssist V1.47.0 — Trajectory Puzzle Module
+
+Based on the V1.43.1 adaptive-motion-control baseline. Adds an isolated “轨迹解谜” desktop module: choose a trajectory JSON, validate its `trajectory` array, and play once on a physical left+right button chord. Playback rate is independently adjustable from 0.10x to 1.00x (default 0.50x) by stretching the `time_ms` timeline; point displacement and `speed_multiplier` semantics are preserved. The module uses its own SendInput worker and does not modify the native PID, target-motion predictor, MAKCU queue, or right-button hotkey state. See [V1.47.0 guide](V1.47.0-Guide.md).
+
 # CSAssist V1.43.1 — Adaptive Motion Control
 
 Based on V1.43.0. Couples the robust target-motion observer to motion-aware PID smoothing, adds prompt confidence-gated reversal response, separates capture age from downstream output-delay compensation, and logs the components needed for controlled A/B validation. See [V1.43.1 guide](V1.43.1-Guide.md). The V1.43.0 baseline remains available on its original branch.
