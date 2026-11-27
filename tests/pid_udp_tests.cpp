@@ -265,24 +265,24 @@ int main() {
     {
         PidSettings cfg;
         cfg.deadzone=0.0;cfg.smooth=0.5;cfg.derivativeFilterMs=8.0;
-        BoundedPidAxis axis;
-        const double first=axis.update(10.0,0.01,0.5,0.2,0.011,cfg);
-        check(std::abs(axis.lastPterm()-5.0)<1e-9,
+        BoundedPidAxis diagnosticAxis;
+        const double first=diagnosticAxis.update(10.0,0.01,0.5,0.2,0.011,cfg);
+        check(std::abs(diagnosticAxis.lastPterm()-5.0)<1e-9,
               "P-term diagnostic should equal kp times current error");
-        check(std::abs(axis.lastIterm()-0.02)<1e-9,
+        check(std::abs(diagnosticAxis.lastIterm()-0.02)<1e-9,
               "I-term diagnostic should report the accepted integral contribution");
-        check(std::abs(axis.lastDterm())<1e-9,
+        check(std::abs(diagnosticAxis.lastDterm())<1e-9,
               "first sample derivative term should be zero");
-        check(std::abs(axis.lastCommanded()-(axis.lastPterm()+axis.lastIterm()+axis.lastDterm()))<1e-9,
+        check(std::abs(diagnosticAxis.lastCommanded()-(diagnosticAxis.lastPterm()+diagnosticAxis.lastIterm()+diagnosticAxis.lastDterm()))<1e-9,
               "PID term diagnostics should sum to the pre-smoothing command");
-        check(std::abs(axis.lastOutput()-first)<1e-9,
+        check(std::abs(diagnosticAxis.lastOutput()-first)<1e-9,
               "post-smoothing diagnostic should equal the returned output");
-        const double second=axis.update(12.0,0.01,0.5,0.2,0.011,cfg);
-        check(std::abs(axis.lastOutput()-second)<1e-9,
+        const double second=diagnosticAxis.update(12.0,0.01,0.5,0.2,0.011,cfg);
+        check(std::abs(diagnosticAxis.lastOutput()-second)<1e-9,
               "second post-smoothing diagnostic should equal returned output");
-        check(axis.lastDterm()>0.0,
+        check(diagnosticAxis.lastDterm()>0.0,
               "D-term diagnostic should expose the filtered derivative contribution");
-        check(std::abs(axis.lastCommanded()-axis.lastOutput())>1e-6,
+        check(std::abs(diagnosticAxis.lastCommanded()-diagnosticAxis.lastOutput())>1e-6,
               "pre-smoothing and post-smoothing diagnostics should distinguish EMA effect");
     }
 
@@ -290,12 +290,12 @@ int main() {
     // and deadzone entry as independent diagnostic events.
     {
         PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=1.0;cfg.directionBrake=true;
-        BoundedPidAxis axis;
-        axis.update(10.0,0.01,0.5,0.0,0.0,cfg);
-        axis.update(-10.0,0.01,0.5,0.0,0.0,cfg);
-        check(axis.directionBrakeTriggered(),
+        BoundedPidAxis directionBrakeAxis;
+        directionBrakeAxis.update(10.0,0.01,0.5,0.0,0.0,cfg);
+        directionBrakeAxis.update(-10.0,0.01,0.5,0.0,0.0,cfg);
+        check(directionBrakeAxis.directionBrakeTriggered(),
               "error sign change should expose full DirectionBrake activation");
-        check(!axis.outputReversalBrakeTriggered(),
+        check(!directionBrakeAxis.outputReversalBrakeTriggered(),
               "full DirectionBrake reset should be distinguishable from output reversal brake");
 
         cfg.directionBrake=false;
