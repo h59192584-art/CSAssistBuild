@@ -1,3 +1,7 @@
+# CSAssist V1.43.2 — Motion / PID Diagnostics Only
+
+Based on V1.43.1. Adds read-only target-selection, predictor-delta, PID-term, brake/deadzone and quantization diagnostics to investigate mild tracking jitter. The V1.43.1 control equations, target selection, prediction, PID gains, smoothing, output path and safety gates are retained. No controller tuning is applied by this release. See [V1.43.2 guide](V1.43.2-Guide.md). Keep V1.43.1 as the known-good rollback baseline.
+
 # CSAssist V1.43.1 — Adaptive Motion Control
 
 Based on V1.43.0. Couples the robust target-motion observer to motion-aware PID smoothing, adds prompt confidence-gated reversal response, separates capture age from downstream output-delay compensation, and logs the components needed for controlled A/B validation. See [V1.43.1 guide](V1.43.1-Guide.md). The V1.43.0 baseline remains available on its original branch.
