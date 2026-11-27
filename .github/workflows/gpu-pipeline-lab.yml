@@ -1,0 +1,39 @@
+name: Build standalone GPU Pipeline Lab
+on:
+  push:
+    branches: [gpu-pipeline-lab-v0.1]
+    paths:
+      - 'gpu_pipeline_lab/**'
+      - '.github/workflows/gpu-pipeline-lab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile standalone tool
+        run: |
+          cmake -S gpu_pipeline_lab -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package standalone executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item build/Release/gpu_pipeline_lab.exe dist/
+          Copy-Item gpu_pipeline_lab/Run.bat,gpu_pipeline_lab/README.md dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPU-Pipeline-Lab-0.1-Windows-x64
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPU-Pipeline-Lab-0.1-Source
+          path: gpu_pipeline_lab/
+          if-no-files-found: error
