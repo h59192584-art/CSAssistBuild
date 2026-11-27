@@ -353,6 +353,9 @@ class Engine {
     int lockedTargetClass=-1;
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
+    // Retain the observer through brief detector dropouts; control output remains
+    // fail-closed while no target is currently observed.
+    Clock::time_point lastMotionObservationAt{};
     std::atomic<bool> assistHotkeyDown{false};
     std::atomic<bool> assistHotkeyResetPending{false};
     std::atomic<uint64_t> assistHotkeyDownAtMs{0};
@@ -364,6 +367,7 @@ class Engine {
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
     std::atomic<uint64_t> assistNoTargetPackets{0},assistNoMoveSuppressed{0};
     std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
+    std::atomic<uint64_t> assistPredictionOutlierSuppressed{0};
     std::atomic<double> assistPidRawX{0.0},assistPidRawY{0.0};
     std::atomic<double> assistPredictedLeadX{0.0},assistPredictedLeadY{0.0};
     std::atomic<double> assistTargetVelocityX{0.0},assistTargetVelocityY{0.0};
@@ -1095,6 +1099,7 @@ class Engine {
                 }
 
                 std::optional<std::pair<double,double>> predictedAim;
+                bool motionObservationAccepted=true;
                 if(isLatest && aim && previewAim) {
                     std::pair<double,double> predicted;
                     {
@@ -1103,6 +1108,8 @@ class Engine {
                             ?controlSender->estimatedDispatchLatencyMs():0.0;
                         predicted=motionPredictor.update(previewAim->first,previewAim->second,
                             capturedAt,endAge,aimClass,cfg,dispatchLatencyMs);
+                        motionObservationAccepted=motionPredictor.lastObservationAccepted();
+                        lastMotionObservationAt=capturedAt;
                         assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
                         assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
                         assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
@@ -1118,9 +1125,18 @@ class Engine {
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint=predictedAim;
                 } else if(isLatest) {
+                    motionObservationAccepted=false;
                     {
                         std::lock_guard<std::mutex> motionLock(motionMtx);
-                        motionPredictor.reset();
+                        // Keep the velocity estimate across a short detector miss.
+                        // The PID/output path below still sends nothing without a
+                        // current detection. Expire the observer after the same
+                        // 180 ms window used by the spatial target lock.
+                        if(lastMotionObservationAt.time_since_epoch().count()==0 ||
+                           done-lastMotionObservationAt>std::chrono::milliseconds(180)) {
+                            motionPredictor.reset();
+                            lastMotionObservationAt={};
+                        }
                     }
                     assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
                     assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
@@ -1163,13 +1179,21 @@ class Engine {
                         assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
+                    } else if(!motionObservationAccepted) {
+                        // Do not let a one-frame detector jump create a large
+                        // control command or contaminate the PID state.
+                        assistPredictionOutlierSuppressed.fetch_add(1,std::memory_order_relaxed);
                     } else if(std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count()>100.0) {
                         assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
                     } else {
-                        const double targetX=aim->first;
-                        const double targetY=aim->second;
+                        // Track continuity against the measured point, not the
+                        // changing predicted point. The lead is fed to P only.
+                        const double targetX=previewAim->first/416.0*frameW;
+                        const double targetY=previewAim->second/416.0*frameH;
+                        const double leadX=aim->first-targetX;
+                        const double leadY=aim->second-targetY;
                         const double jumpX=targetX-lastPidTargetX;
                         const double jumpY=targetY-lastPidTargetY;
                         if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
@@ -1190,7 +1214,8 @@ class Engine {
                             const double originFrameX=aimOriginX/416.0*frameW;
                             const double originFrameY=aimOriginY/416.0*frameH;
                             const auto controlStarted=Clock::now();
-                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
+                            const auto result=controlSender->sendWithLead(
+                                targetX,targetY,originFrameX,originFrameY,leadX,leadY,capturedAt);
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
@@ -2130,6 +2155,7 @@ public:
                 <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
                 <<" | UDPNoMoveSuppressed="<<assistNoMoveSuppressed.load()
                 <<" | UDPStaleTargetSuppressed="<<assistStaleTargetSuppressed.load()
+                <<" | PredictionOutlierSuppressed="<<assistPredictionOutlierSuppressed.load()
                 <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
                 <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
                 <<" | UDPSendErrors="<<assistSendFailures.load();

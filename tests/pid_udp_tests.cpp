@@ -104,26 +104,62 @@ int main() {
               "dispatch latency diagnostic should report the supplied software timing");
     }
 
-    // V1.43: one isolated detector jump must not inject a false velocity reversal.
+    // V1.43/V1.45.1: a hard innovation is output-suppressed and must not
+    // extrapolate the stale velocity through a possible direction reversal.
     {
         PidSettings cfg;
-        cfg.velocityAlpha=0.35;cfg.latencyCompMs=8.0;cfg.maxPredictionMs=35.0;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=8.0;cfg.maxPredictionMs=35.0;
         cfg.maxLeadPx=12.0;cfg.maxTargetSpeed=2500.0;
         TargetMotionPredictor predictor;
         const auto t0=std::chrono::steady_clock::time_point{};
         predictor.update(100.0,100.0,t0,10.0,0,cfg);
         predictor.update(105.0,100.0,t0+std::chrono::milliseconds(10),10.0,0,cfg);
-        const auto spike=predictor.update(140.0,100.0,
+        const auto spike=predictor.update(150.0,100.0,
             t0+std::chrono::milliseconds(20),10.0,0,cfg);
-        check(predictor.robustWeight()==0.0,
-              "implausible single-frame innovation should be rejected");
-        check(predictor.velocityX()>0.0&&predictor.velocityX()<250.0,
-              "rejected observation must not reverse or inflate the velocity estimate");
-        check(spike.first<120.0,
-              "single-frame outlier must not pull the predicted aim point to the outlier");
-        predictor.update(115.0,100.0,t0+std::chrono::milliseconds(30),10.0,0,cfg);
-        check(predictor.velocityX()>0.0&&predictor.velocityX()<600.0,
-              "observer should recover from an isolated outlier on the next valid frame");
+        check(predictor.robustWeight()==0.0&&!predictor.lastObservationAccepted(),
+              "implausible single-frame innovation must be rejected for control");
+        check(std::abs(spike.first-150.0)<1e-6&&predictor.lastHorizonMs()==0.0,
+              "rejected observation must not be extrapolated or receive a lead");
+        check(std::abs(predictor.velocityX())<1e-9,
+              "hard innovation must clear stale velocity direction");
+        predictor.update(110.0,100.0,t0+std::chrono::milliseconds(30),10.0,0,cfg);
+        check(predictor.lastObservationAccepted()&&predictor.velocityX()>0.0&&
+              predictor.velocityX()<600.0,
+              "observer should reacquire the measured direction after an outlier");
+    }
+
+    // A large same-class discontinuity rebases the observer but suppresses
+    // the first frame so it cannot create a one-frame control snap.
+    {
+        PidSettings cfg;cfg.velocityAlpha=1.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(10.0,10.0,t0,5.0,0,cfg);
+        predictor.update(15.0,10.0,t0+std::chrono::milliseconds(10),5.0,0,cfg);
+        const auto jump=predictor.update(150.0,10.0,
+            t0+std::chrono::milliseconds(20),5.0,0,cfg);
+        check(!predictor.lastObservationAccepted()&&predictor.robustWeight()==0.0,
+              "large same-class reacquisition should suppress one output sample");
+        check(std::abs(jump.first-150.0)<1e-6,
+              "discontinuity should rebase to the newly observed position");
+        predictor.update(152.0,10.0,t0+std::chrono::milliseconds(30),5.0,0,cfg);
+        check(predictor.lastObservationAccepted()&&predictor.velocityX()>0.0,
+              "observer should resume from the rebased target on the next frame");
+    }
+
+    // Prediction is a P-only feed-forward offset: it must not create a
+    // derivative kick or contaminate the integral's measured-error history.
+    {
+        PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=1.0;cfg.derivativeFilterMs=1.0;
+        BoundedPidAxis derivative;
+        const double first=derivative.update(10.0,0.01,0.0,0.0,1.0,cfg,0.0);
+        const double second=derivative.update(10.0,0.01,0.0,0.0,1.0,cfg,25.0);
+        check(std::abs(first)<1e-6&&std::abs(second)<1e-6,
+              "changing predicted lead must not create a derivative kick");
+        BoundedPidAxis proportional;
+        const double p=proportional.update(10.0,0.01,0.5,0.0,0.0,cfg,4.0);
+        check(std::abs(p-7.0)<1e-6,
+              "predicted lead should affect the proportional term only");
     }
 
     // V1.42: generic sign reversal regression.

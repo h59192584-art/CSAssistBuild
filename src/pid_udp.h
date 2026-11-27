@@ -71,14 +71,18 @@ public:
         hasPrevious_=false;
     }
 
+    // The optional lead is a proportional feed-forward offset only. The
+    // integral and derivative observers continue to learn from measured error.
     double update(double error,double dt,double kp,double ki,double kd,
-                  const PidSettings& settings) {
-        if(!std::isfinite(error) || !std::isfinite(dt)) {
+                  const PidSettings& settings,double proportionalOffset=0.0) {
+        if(!std::isfinite(error) || !std::isfinite(dt) || !std::isfinite(proportionalOffset)) {
             reset();
             return 0.0;
         }
         dt=std::clamp(dt,0.001,0.05);
-        if(std::abs(error)<=std::max(0.0,settings.deadzone)) {
+        const double proportionalError=error+proportionalOffset;
+        const double deadzone=std::max(0.0,settings.deadzone);
+        if(std::abs(error)<=deadzone && std::abs(proportionalError)<=deadzone) {
             reset();
             return 0.0;
         }
@@ -90,7 +94,7 @@ public:
         filteredDerivative_ += derivativeAlpha*(derivativeRaw-filteredDerivative_);
 
         const double candidateIntegral=std::clamp(integral_+error*dt,-500.0,500.0);
-        double raw=kp*error+ki*candidateIntegral+kd*filteredDerivative_;
+        double raw=kp*proportionalError+ki*candidateIntegral+kd*filteredDerivative_;
         if(!std::isfinite(raw)) {
             reset();
             return 0.0;
@@ -98,7 +102,8 @@ public:
 
         // Conditional integration: do not wind the integral further into saturation.
         if(settings.maxMove>0.0 &&
-           ((raw>settings.maxMove && error>0.0) || (raw< -settings.maxMove && error<0.0))) {
+           ((raw>settings.maxMove && proportionalError>0.0) ||
+            (raw< -settings.maxMove && proportionalError<0.0))) {
             raw=kp*error+ki*integral_+kd*filteredDerivative_;
         } else {
             integral_=candidateIntegral;
@@ -127,6 +132,7 @@ public:
 // remains stable when WGC/inference FPS changes.
 class TargetMotionPredictor {
     bool valid_=false;
+    bool lastObservationAccepted_=true;
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
@@ -138,7 +144,7 @@ class TargetMotionPredictor {
     std::chrono::steady_clock::time_point lastFrameAt_{};
 public:
     void reset() {
-        valid_=false;classId_=-1;lastX_=lastY_=0.0;
+        valid_=false;lastObservationAccepted_=true;classId_=-1;lastX_=lastY_=0.0;
         velocityX_=velocityY_=0.0;
         residualVariance_=4.0;
         lastInnovationPx_=0.0;
@@ -158,7 +164,7 @@ public:
         std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
         int classId,const PidSettings& settings,double downstreamLatencyMs=0.0) {
         if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(frameAgeMs)) {
-            reset();return {x,y};
+            reset();lastObservationAccepted_=false;lastRobustWeight_=0.0;return {x,y};
         }
 
         const double dispatchMs=std::isfinite(downstreamLatencyMs)
@@ -173,12 +179,15 @@ public:
         const double dt=valid_&&frameAt>lastFrameAt_
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
+        const bool sameTrackDiscontinuity=valid_&&classId==classId_&&
+            dt>=0.001&&dt<=0.20&&jump>80.0;
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
             residualVariance_=4.0;
             lastInnovationPx_=0.0;
-            lastRobustWeight_=1.0;
+            lastObservationAccepted_=!sameTrackDiscontinuity;
+            lastRobustWeight_=lastObservationAccepted_?1.0:0.0;
             lastHorizonMs_=0.0;
             return {x,y};
         }
@@ -197,11 +206,16 @@ public:
         // anchor. If the target really moved, the next timestamped observation
         // spans the gap and can be accepted against the larger elapsed interval.
         if(innovation>hardGate) {
+            // A discontinuity invalidates the old velocity direction. Return the
+            // measurement for diagnostics, but the caller must suppress output
+            // for this sample; do not extrapolate stale velocity through a turn.
+            lastObservationAccepted_=false;
             lastRobustWeight_=0.0;
-            if(!settings.predictionEnabled)return {x,y};
-            return {predictedX+velocityX_*horizonMs/1000.0,
-                    predictedY+velocityY_*horizonMs/1000.0};
+            velocityX_=velocityY_=0.0;
+            lastHorizonMs_=0.0;
+            return {x,y};
         }
+        lastObservationAccepted_=true;
 
         const double robustWeight=innovation>gate?gate/innovation:1.0;
         lastRobustWeight_=robustWeight;
@@ -238,6 +252,7 @@ public:
     double lastHorizonMs() const { return lastHorizonMs_; }
     double innovationPx() const { return lastInnovationPx_; }
     double robustWeight() const { return lastRobustWeight_; }
+    bool lastObservationAccepted() const { return lastObservationAccepted_; }
     double residualVariance() const { return residualVariance_; }
     double outputLatencyMs() const { return lastOutputLatencyMs_; }
 };
@@ -332,9 +347,18 @@ public:
 
     UdpSendResult send(double targetX,double targetY,double originX,double originY,
                        std::chrono::steady_clock::time_point sourceCapturedAt) {
+        return sendWithLead(targetX,targetY,originX,originY,0.0,0.0,sourceCapturedAt);
+    }
+
+    // The predictor supplies a bounded lead separately from the measured
+    // target point. PID D/I operate on measured error; lead affects P only.
+    UdpSendResult sendWithLead(double targetX,double targetY,double originX,double originY,
+                       double leadX,double leadY,
+                       std::chrono::steady_clock::time_point sourceCapturedAt) {
         using clock=std::chrono::steady_clock;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
-           !std::isfinite(originX)||!std::isfinite(originY)) {
+           !std::isfinite(originX)||!std::isfinite(originY)||
+           !std::isfinite(leadX)||!std::isfinite(leadY)) {
             reset();
             return UdpSendResult::Failed;
         }
@@ -353,11 +377,11 @@ public:
         lastErrorX_=ex;
         lastErrorY_=ey;
 
-        lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_);
-        lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_);
+        lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_,leadX);
+        lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_,leadY);
 
-        if(std::abs(ex)<=std::max(0.0,settings_.deadzone))fractionalX_=0.0;
-        if(std::abs(ey)<=std::max(0.0,settings_.deadzone))fractionalY_=0.0;
+        if(std::abs(ex+leadX)<=std::max(0.0,settings_.deadzone))fractionalX_=0.0;
+        if(std::abs(ey+leadY)<=std::max(0.0,settings_.deadzone))fractionalY_=0.0;
 
         const int dx=quantize(lastRawX_,fractionalX_);
         const int dy=quantize(lastRawY_,fractionalY_);
