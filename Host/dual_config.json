@@ -33,7 +33,10 @@
   "output_mode": "udp",
   "makcu_port": "COM5",
   "makcu_baud": "auto",
-  "ov_remote": false,
-  "ov_async": false,
-  "assist_enabled": false
+  "ov_remote": true,
+  "ov_async": true,
+  "assist_enabled": false,
+  "ov_input": "fp32",
+  "gpu_input": true,
+  "gpu_input_version": 1
 }

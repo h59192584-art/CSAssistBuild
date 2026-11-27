@@ -1,6 +1,22 @@
-# CSAssist V1.43.1 — Adaptive Motion Control
+# CSAssist V1.46.1 — OpenCL + RemoteTensor GPU-native capture input
 
-Based on V1.43.0. Couples the robust target-motion observer to motion-aware PID smoothing, adds prompt confidence-gated reversal response, separates capture age from downstream output-delay compensation, and logs the components needed for controlled A/B validation. See [V1.43.1 guide](V1.43.1-Guide.md). The V1.43.0 baseline remains available on its original branch.
+V1.46.1 is based on the exact V1.43.1 commit `04026cef40045b9122e3e4cc7474153280b63626`. It replaces the active WGC → CPU readback → host preprocessing inference route with the verified V1.45.0 OpenCL + OpenVINO RemoteTensor input pipeline. The V1.43.1 target-motion observer, prediction horizon accounting, motion-aware PID response, target selection, output transport and hotkey safety gates are retained. See [V1.46.1 guide](V1.46.1-Guide.md).
+
+## V1.46.1 pipeline
+
+- WGC delivers the desktop/game frame as a D3D11 BGRA texture.
+- The callback crops the selected ROI into a small D3D11 texture pool; no CPU pixels are copied into the YOLO mailbox.
+- OpenCL imports the D3D11 texture through `cl_khr_d3d11_sharing`, resizes and packs FP32 planar NCHW into a shared OpenCL buffer.
+- OpenVINO wraps the same in-order OpenCL queue with `ClContext`, imports the buffer as `RemoteTensor`, and submits inference asynchronously.
+- Per-frame inference does not map/read the ROI back to CPU. Optional crosshair tracking has a separate throttled readback path and is not part of YOLO input.
+
+## GPU-native requirements
+
+Windows x64, Intel Arc B580 on the captured display adapter, a working Intel OpenCL D3D11 interop driver, OpenVINO GPU plugin, FP32 external input, one infer request and EVENT dispatch. The default model profile remains 416; 256/320/416 are supported when the model's fixed input shape matches. GPU-native mode disables the old CPU preview. `--host-input` explicitly selects the legacy Host Tensor path for compatibility/A-B tests. The private ONNX model is not included.
+
+## Algorithm preservation
+
+`src/pid_udp.h` and the V1.43.1 motion observer / PID integration in `src/main.cpp` are retained from the V1.43.1 base. The GPU migration is isolated to WGC frame routing, preprocessing/input tensors, asynchronous dispatch lifecycle, and UI/build wiring. The current default ROI/model profile remains 416 rather than adopting the 256 profile from the V1.45.1 experiment branch.
 
 # V1.41.0 — OpenVINO external input precision A/B
 

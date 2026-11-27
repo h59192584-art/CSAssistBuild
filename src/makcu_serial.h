@@ -263,6 +263,7 @@ public:
     explicit MakcuSerialSender(const std::string&,uint32_t=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     bool sendMove(int,int) { return false; }
+    bool sendMove(int,int,std::chrono::steady_clock::time_point) { return false; }
     uint32_t baud() const { return 0; }
     std::string firmwareReply() const { return {}; }
     bool failed() const { return true; }
