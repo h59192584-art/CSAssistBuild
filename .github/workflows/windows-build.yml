@@ -395,8 +395,8 @@ jobs:
       - name: Upload V1.43.1 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.43.0-Source
-          path: CSAssist-V1.43.0-Source.zip
+          name: CSAssist-V1.43.1-Source
+          path: CSAssist-V1.43.1-Source.zip
           if-no-files-found: error
 
   quantization-test:
