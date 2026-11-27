@@ -145,6 +145,7 @@ public:
             check(clEnqueueNDRangeKernel(queue_,kernel_,2,nullptr,global,nullptr,0,nullptr,nullptr),"pack kernel");
             check(release_(queue_,1,&im.mem,0,nullptr,nullptr),"release image");owned=false;
             check(clEnqueueBarrierWithWaitList(queue_,0,nullptr,nullptr),"inference barrier");
+            check(clFlush(queue_),"flush shared preprocessing queue");
         }catch(...){
             if(owned){std::lock_guard<std::mutex> lock(immediateMutex);release_(queue_,1,&im.mem,0,nullptr,nullptr);}
             clFinish(queue_);throw;

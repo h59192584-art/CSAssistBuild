@@ -1,7 +1,7 @@
-name: V1.45 read-only GPU vision build
+name: CSAssist V1.45.1 complete GPU-native build
 on:
   push:
-    branches: [v1.45.0-gpu-vision-readonly]
+    branches: [v1.45.1-gpu-native-input-integrated]
   workflow_dispatch:
 jobs:
   build:
@@ -128,11 +128,20 @@ jobs:
           if (-not $onnx) { throw "OpenVINO ONNX frontend missing from official runtime" }
           Write-Host "GPU plugin: $($gpu.FullName)"
           Write-Host "ONNX frontend: $($onnx.FullName)"
-      - name: Stage application package
+      - name: Build WPF desktop control panel
+        shell: pwsh
+        run: |
+          dotnet build Desktop/CSAssist.Desktop.csproj -c Release -o desktop-out
+          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
+          $p = Start-Process -FilePath (Join-Path $PWD "desktop-out/CSAssist.exe") -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Desktop self-tests failed: $($p.ExitCode)" }
+      - name: Stage complete V1.45.1 application and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $hostStage = Join-Path $stage "Host"
+          $receiverStage = Join-Path $stage "Receiver"
+          New-Item -ItemType Directory -Force -Path $hostStage,$receiverStage | Out-Null
           Copy-Item "build\Release\*" $stage -Recurse -Force
           Remove-Item (Join-Path $stage "gpu_preprocess_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "ov_callback_tests.exe") -ErrorAction SilentlyContinue
@@ -141,55 +150,65 @@ jobs:
           Remove-Item (Join-Path $stage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "latency_stats_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "crosshair_tracker_tests.exe") -ErrorAction SilentlyContinue
-          Write-Host "Copying ONLY required OpenVINO GPU/ONNX runtime components..."
-          $ovRequired=@(
-            "openvino.dll",
-            "openvino_intel_gpu_plugin.dll",
-            "openvino_onnx_frontend.dll",
-            "openvino_ir_frontend.dll",
-            "cache.json"
-          )
+          $ovRequired=@("openvino.dll","openvino_intel_gpu_plugin.dll","openvino_onnx_frontend.dll","openvino_ir_frontend.dll","cache.json")
           foreach($name in $ovRequired) {
             $path=Join-Path $env:OV_BIN_DIR $name
-            if(-not (Test-Path $path)) {
-              if($name -eq "cache.json") { continue }
-              throw "Missing required OpenVINO file: $name"
-            }
+            if(-not (Test-Path $path)) { if($name -eq "cache.json") { continue }; throw "Missing required OpenVINO file: $name" }
             Copy-Item $path $stage -Force
           }
-          # CPU/NPU plugins and other unused frontends are intentionally omitted
-          # to keep the GPU-only download practical. DirectML remains a fallback.
           Remove-Item (Join-Path $stage "*.lib") -ErrorAction SilentlyContinue
-          foreach ($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
-            if (Test-Path (Join-Path $stage $lib)) { continue }
-            $found = Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse |
-              Where-Object { $_.DirectoryName -notmatch "Debug" } | Select-Object -First 1
-            if ($found) { Copy-Item $found.FullName $stage -Force }
+          foreach($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
+            if(Test-Path (Join-Path $stage $lib)) { continue }
+            $found=Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse | Where-Object {$_.DirectoryName -notmatch "Debug"} | Select-Object -First 1
+            if($found) { Copy-Item $found.FullName $stage -Force }
           }
-          if (-not (Test-Path (Join-Path $stage "openvino_intel_gpu_plugin.dll"))) {
-            throw "GPU plugin missing from staged application"
+          # Put all native binaries beside the Host launcher; the WPF root app resolves Host/WGCMonitorROI.exe.
+          Get-ChildItem $stage -File | Copy-Item -Destination $hostStage -Force
+          Copy-Item "Host\*" $hostStage -Recurse -Force
+          Copy-Item "Receiver\*" $receiverStage -Recurse -Force
+          Copy-Item "desktop-out\*" $stage -Recurse -Force
+          Copy-Item "Tools" $stage -Recurse -Force
+          Copy-Item "V1.45.1-Guide.md" $stage -Force
+          foreach($g in @("V1.43.0-Guide.md","V1.39.0-Guide.md")) { if(Test-Path $g) { Copy-Item $g $stage -Force } }
+          # Root contains the desktop launcher; native runtime belongs only in Host.
+          Get-ChildItem $stage -File | Where-Object {$_.Extension -in @(".dll",".lib") -or $_.Name -eq "WGCMonitorROI.exe" -or $_.Name -eq "cache.json"} | Remove-Item -Force
+          foreach($scriptPath in @("Host\MainConsole.ps1","Host\Run_Admin.ps1","Receiver\ReceiverConsole.ps1")) {
+            $tokens=$null; $parseErrors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
+            if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
-          if (-not (Test-Path (Join-Path $stage "openvino_onnx_frontend.dll"))) {
-            throw "ONNX frontend missing from staged application"
-          }
-          Copy-Item "V1.45.0-Vision-Guide.md" $stage -Force
-          Copy-Item "research/Run_Vision_GPU.bat","research/Run_Vision_Host.bat" $stage -Force
-      - name: Upload Windows visual research application
+          @"
+          CSAssist V1.45.1 - Windows x64
+          Start CSAssist.exe. The WPF app launches Host/WGCMonitorROI.exe and keeps Host, Receiver and Tools in their subfolders.
+          Default tested input profile: OpenVINO GPU, FP32, 1 request, EVENT, WGC 4ms, 2 buffers, 256x256 ROI/model, GPU native input enabled, preview off.
+          If your ONNX model has another fixed input size, select the matching 256/320/416 profile in the UI.
+          GPU native input can be disabled in advanced settings to return to Host Tensor input. GPU mode requires OpenVINO + FP32 + 1 request + async EVENT.
+          Device output is disabled by default. Only enable it for an environment you control offline, and confirm the prompt at startup.
+          The ONNX model is private and is not included. Put cs1.6-26s-256-fp16.onnx in Host or select your own model in the UI.
+          See V1.45.1-Guide.md for architecture, fallback and diagnostics.
+          " @ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.45.1-Source"
+          New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
+          foreach($dir in @("src","tests","Tools","test_shims","docs","Host","Receiver")) { if(Test-Path $dir) { Copy-Item $dir $sourceRoot -Recurse -Force } }
+          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot "Desktop") | Out-Null
+          Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
+          Copy-Item "CMakeLists.txt","README.md" $sourceRoot -Force
+          if(Test-Path ".gitattributes") { Copy-Item ".gitattributes" $sourceRoot -Force }
+          Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
+          Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V1.45.1-Source.zip"
+          Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
+          Write-Host "Complete source archive: $sourceZip"
+      - name: Upload complete Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.45.0-Vision-ReadOnly-Windows-x64
-          path: package/
+          name: CSAssist-V1.45.1-Complete-Windows-x64
+          path: package/*
           if-no-files-found: error
-      - name: Upload source
+      - name: Upload complete source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V1.45.0-Vision-ReadOnly-Source
-          path: |
-            src/
-            tests/
-            test_shims/
-            CMakeLists.txt
-            V1.45.0-Vision-Guide.md
-            research/Run_Vision_GPU.bat
-            research/Run_Vision_Host.bat
+          name: CSAssist-V1.45.1-Source
+          path: CSAssist-V1.45.1-Source.zip
           if-no-files-found: error

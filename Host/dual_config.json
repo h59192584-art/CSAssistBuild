@@ -1,13 +1,13 @@
 {
   "receiver_ip": "192.168.77.2",
   "port": 46792,
-  "roi": 416,
+  "roi": 256,
   "capture": "monitor",
   "buffers": 2,
   "backend": "openvino",
   "requests": 1,
   "preview": false,
-  "model_size": 416,
+  "model_size": 256,
   "idle_inference_fps": 180,
   "active_inference_fps": 180,
   "adaptive_gpu": false,
@@ -33,7 +33,10 @@
   "output_mode": "udp",
   "makcu_port": "COM5",
   "makcu_baud": "auto",
-  "ov_remote": false,
-  "ov_async": false,
-  "assist_enabled": false
+  "ov_remote": true,
+  "ov_async": true,
+  "assist_enabled": false,
+  "ov_input": "fp32",
+  "gpu_input": true,
+  "gpu_input_version": 1
 }

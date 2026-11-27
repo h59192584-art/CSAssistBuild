@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# CSAssist V1.29.0 Host GUI. Model profile, GPU resource hints and crosshair color settings.
+# CSAssist V1.45.1 Host GUI. GPU-native OpenCL RemoteTensor input is the default for OpenVINO + one request.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -8,8 +8,8 @@ $exe=Join-Path $root 'WGCMonitorROI.exe'
 $cfgPath=Join-Path $root 'dual_config.json'
 $runtimePath=Join-Path $root 'runtime_params.ini'
 $defaults=[ordered]@{
- receiver_ip='192.168.77.2';port=46792;roi=416;model_size=416;capture='monitor';buffers=2;backend='openvino';requests=1;preview=$true;idle_inference_fps=180;active_inference_fps=180;ov_queue_priority='medium';ov_queue_throttle='medium'
- model=(Join-Path $root 'cs1.6-26s-416-fp16.onnx')
+ receiver_ip='192.168.77.2';port=46792;roi=256;model_size=256;capture='monitor';buffers=2;backend='openvino';requests=1;gpu_input=$true;preview=$false;idle_inference_fps=180;active_inference_fps=180;ov_queue_priority='medium';ov_queue_throttle='medium'
+ model=(Join-Path $root 'cs1.6-26s-256-fp16.onnx')
  hotkey='mouse-right';hotkey_mode='hold';crosshair_enabled=$false;crosshair_mode='sampled-hsv';crosshair_search_radius=36;crosshair_min_pixels=3;crosshair_h_min=0;crosshair_h_max=179;crosshair_s_min=100;crosshair_s_max=255;crosshair_v_min=100;crosshair_v_max=255;crosshair_rgb_r=0;crosshair_rgb_g=255;crosshair_rgb_b=0;crosshair_rgb_tolerance=45;output_mode='udp';makcu_port='COM5';makcu_baud='auto'
  kp_x='0.12';ki_x='0';kd_x='0';kp_y='0.12';ki_y='0';kd_y='0';deadzone='1.5';max_move='0';smooth='0.45';confidence='0.35';derivative_filter_ms='8'
  prediction_enabled=$true;latency_comp_ms='8';max_prediction_ms='35';max_lead_px='12';velocity_alpha='0.35';max_target_speed='2500'
@@ -22,7 +22,9 @@ $defaults=[ordered]@{
  class6_enabled=$false;class6_priority='100';class6_x='0.5';class6_y='0.5';class6_confidence='0.35'
 }
 try{$cfg=Get-Content $cfgPath -Raw -Encoding UTF8|ConvertFrom-Json}catch{$cfg=[pscustomobject]$defaults}
+$hasGpuInputVersion=($null -ne $cfg.gpu_input_version)
 foreach($k in $defaults.Keys){if($null -eq $cfg.$k){$cfg|Add-Member -NotePropertyName $k -NotePropertyValue $defaults[$k] -Force}}
+if(-not $hasGpuInputVersion){$cfg.gpu_input=$true;$cfg.ov_remote=$true;$cfg.ov_async=$true;$cfg.gpu_input_version=1;$cfg.preview=$false}
 if([string]$cfg.idle_inference_fps -eq '15' -and [string]$cfg.active_inference_fps -eq '60'){$cfg.idle_inference_fps=180;$cfg.active_inference_fps=180}
 if([string]$cfg.ov_queue_priority -eq 'low' -and [string]$cfg.ov_queue_throttle -eq 'high'){$cfg.ov_queue_priority='medium';$cfg.ov_queue_throttle='medium'}
 $script:child=$null;$script:started=[datetime]::MinValue
@@ -45,7 +47,7 @@ function Stop-Core {
 
 Stop-Core
 $form=New-Object Windows.Forms.Form
-$form.Text='CSAssist V1.29.0 主机控制台（GPU资源与准星调参）'
+$form.Text='CSAssist V1.45.1 主机控制台（GPU原生输入）'
 $form.ClientSize=New-Object Drawing.Size(1040,1200);$form.MinimumSize=New-Object Drawing.Size(1056,1239)
 $form.StartPosition='CenterScreen';$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',9)
 $form.BackColor=[Drawing.Color]::FromArgb(245,247,251);$form.AutoScroll=$true
@@ -61,7 +63,8 @@ $browse.Add_Click({$d=New-Object Windows.Forms.OpenFileDialog;$d.Filter='ONNX �
 [void](L $g '后端' 600 75 40);$backend=S $g @('openvino','directml') $cfg.backend 640 70 95
 [void](L $g 'Request' 750 75 55);$requests=S $g @('1','2') $cfg.requests 805 70 50
 $preview=C $g '预览' $cfg.preview 880 70 90
-[void](L $g '模型必须与所选尺寸一致：固定 FP32 [1,3,S,S]，输出 [1,N,6]。本版仅支持 256 / 320 / 416。' 15 101 970)
+$gpuInput=C $g 'GPU 原生输入' $cfg.gpu_input 720 70 145
+[void](L $g '默认 WGC → OpenCL → RemoteTensor；要求 OpenVINO / FP32 / 1 Request / EVENT；GPU 模式关闭预览。' 15 101 970)
 
 $net=New-Object Windows.Forms.GroupBox;$net.Text='控制输出：双机 UDP / MAKCU 主机直连';$net.SetBounds(15,145,1010,70);$form.Controls.Add($net)
 [void](L $net '副机 IPv4' 15 30 75);$ip=T $net $cfg.receiver_ip 90 26 160
@@ -103,7 +106,7 @@ $prediction=C $pg '启用速度预测补偿' $cfg.prediction_enabled 475 68 175
 [void](L $pg '最大提前(px)' 15 112 85);$maxLead=T $pg $cfg.max_lead_px 100 108 55
 [void](L $pg '速度平滑' 175 112 65);$velocityAlpha=T $pg $cfg.velocity_alpha 240 108 55
 [void](L $pg '最大目标速度' 315 112 90);$maxSpeed=T $pg $cfg.max_target_speed 405 108 70
-$assist=C $pg '启用全局热键输出' $true 500 108 165
+$assist=C $pg '启用全局热键输出' $false 500 108 165
 [void](L $pg '热键' 680 112 40);$hotkey=SF $pg @('mouse-right','mouse-middle','mouse-x1','mouse-x2','mouse-left','key-f9','key-space','key-leftshift','key-leftctrl','key-alt','key-q','key-e','key-ctrl+f9','key-ctrl+shift+f9','key-alt+f9') $cfg.hotkey 720 108 150
 [void](L $pg '模式' 880 112 40);$hotkeyMode=S $pg @('hold','toggle') $cfg.hotkey_mode 920 108 70
 [void](L $pg '闲置FPS' 15 150 60);$idleFps=T $pg $cfg.idle_inference_fps 75 146 45
@@ -132,7 +135,7 @@ function Save-Cfg {
   $cf=Num $row.Cells['Confidence'].Value "类别$i置信度" 0 1
   $classValues+=@([pscustomobject]@{enabled=[bool]$row.Cells['Enabled'].Value;priority=$priority;x=$x;y=$y;confidence=$cf})
  }
- $o=[ordered]@{receiver_ip=$ip.Text;port=[int]$port.Text;roi=[int]$roi.SelectedItem;model_size=[int]$modelSize.SelectedItem;idle_inference_fps=[int]$idleFps.Text;active_inference_fps=[int]$activeFps.Text;ov_queue_priority=[string]$queuePriority.SelectedItem;ov_queue_throttle=[string]$queueThrottle.SelectedItem;crosshair_mode=[string]$crosshairMode.SelectedItem;crosshair_search_radius=[int]$crosshairRadius.Text;crosshair_min_pixels=[int]$crosshairMinPixels.Text;crosshair_h_min=[int]$crosshairHMin.Text;crosshair_h_max=[int]$crosshairHMax.Text;crosshair_s_min=[int]$crosshairSMin.Text;crosshair_s_max=[int]$crosshairSMax.Text;crosshair_v_min=[int]$crosshairVMin.Text;crosshair_v_max=[int]$crosshairVMax.Text;crosshair_rgb_r=[int]$crosshairR.Text;crosshair_rgb_g=[int]$crosshairG.Text;crosshair_rgb_b=[int]$crosshairB.Text;crosshair_rgb_tolerance=[int]$crosshairRgbTolerance.Text;capture=[string]$capture.SelectedItem;buffers=[int]$buffers.SelectedItem;backend=[string]$backend.SelectedItem;requests=[int]$requests.SelectedItem;preview=[bool]$preview.Checked;model=$model.Text;kp_x=$kpx.Text;ki_x=$kix.Text;kd_x=$kdx.Text;kp_y=$kpy.Text;ki_y=$kiy.Text;kd_y=$kdy.Text;deadzone=$dead.Text;max_move=$maxMove.Text;smooth=$smooth.Text;confidence=$confidence.Text;derivative_filter_ms=$derivative.Text;prediction_enabled=[bool]$prediction.Checked;latency_comp_ms=$latency.Text;max_prediction_ms=$maxPrediction.Text;max_lead_px=$maxLead.Text;velocity_alpha=$velocityAlpha.Text;max_target_speed=$maxSpeed.Text;hotkey=[string]$hotkey.Text;hotkey_mode=[string]$hotkeyMode.SelectedItem;crosshair_enabled=[bool]$crosshair.Checked;output_mode=[string]$outputMode.SelectedItem;makcu_port=$makcuPort.Text;makcu_baud=[string]$makcuBaud.SelectedItem}
+ $o=[ordered]@{receiver_ip=$ip.Text;port=[int]$port.Text;roi=[int]$roi.SelectedItem;model_size=[int]$modelSize.SelectedItem;idle_inference_fps=[int]$idleFps.Text;active_inference_fps=[int]$activeFps.Text;ov_queue_priority=[string]$queuePriority.SelectedItem;ov_queue_throttle=[string]$queueThrottle.SelectedItem;crosshair_mode=[string]$crosshairMode.SelectedItem;crosshair_search_radius=[int]$crosshairRadius.Text;crosshair_min_pixels=[int]$crosshairMinPixels.Text;crosshair_h_min=[int]$crosshairHMin.Text;crosshair_h_max=[int]$crosshairHMax.Text;crosshair_s_min=[int]$crosshairSMin.Text;crosshair_s_max=[int]$crosshairSMax.Text;crosshair_v_min=[int]$crosshairVMin.Text;crosshair_v_max=[int]$crosshairVMax.Text;crosshair_rgb_r=[int]$crosshairR.Text;crosshair_rgb_g=[int]$crosshairG.Text;crosshair_rgb_b=[int]$crosshairB.Text;crosshair_rgb_tolerance=[int]$crosshairRgbTolerance.Text;capture=[string]$capture.SelectedItem;buffers=[int]$buffers.SelectedItem;backend=[string]$backend.SelectedItem;requests=[int]$requests.SelectedItem;gpu_input=[bool]$gpuInput.Checked;gpu_input_version=1;ov_remote=[bool]$gpuInput.Checked;ov_async=[bool]$gpuInput.Checked;ov_input='fp32';preview=[bool]$preview.Checked;model=$model.Text;kp_x=$kpx.Text;ki_x=$kix.Text;kd_x=$kdx.Text;kp_y=$kpy.Text;ki_y=$kiy.Text;kd_y=$kdy.Text;deadzone=$dead.Text;max_move=$maxMove.Text;smooth=$smooth.Text;confidence=$confidence.Text;derivative_filter_ms=$derivative.Text;prediction_enabled=[bool]$prediction.Checked;latency_comp_ms=$latency.Text;max_prediction_ms=$maxPrediction.Text;max_lead_px=$maxLead.Text;velocity_alpha=$velocityAlpha.Text;max_target_speed=$maxSpeed.Text;hotkey=[string]$hotkey.Text;hotkey_mode=[string]$hotkeyMode.SelectedItem;crosshair_enabled=[bool]$crosshair.Checked;output_mode=[string]$outputMode.SelectedItem;makcu_port=$makcuPort.Text;makcu_baud=[string]$makcuBaud.SelectedItem}
  for($i=0;$i-lt7;$i++){$o["class${i}_enabled"]=$classValues[$i].enabled;$o["class${i}_priority"]=[string]$classValues[$i].priority;$o["class${i}_x"]=[string]$classValues[$i].x;$o["class${i}_y"]=[string]$classValues[$i].y;$o["class${i}_confidence"]=[string]$classValues[$i].confidence}
  ($o|ConvertTo-Json -Depth 5)|Set-Content -LiteralPath $cfgPath -Encoding UTF8
  $lines=New-Object 'System.Collections.Generic.List[string]'
@@ -182,6 +185,7 @@ $start.Add_Click({
   Save-Cfg
   $modelArg=[string][char]34+$model.Text+[string][char]34
   $argsList=@('--capture',[string]$capture.SelectedItem,'--roi',[string]$roi.SelectedItem,'--model',$modelArg,'--model-size',[string]$modelSize.SelectedItem,'--backend',[string]$backend.SelectedItem,'--ov-requests',[string]$requests.SelectedItem,'--ov-queue-priority',[string]$queuePriority.SelectedItem,'--ov-queue-throttle',[string]$queueThrottle.SelectedItem,'--dispatch','event','--wgc-buffers',[string]$buffers.SelectedItem,'--output-mode',$selectedOutput)
+   if($gpuInput.Checked){if($backend.SelectedItem -ne 'openvino' -or [string]$requests.SelectedItem -ne '1'){throw 'GPU 原生输入要求 OpenVINO 且 1 Request。'};$argsList+=@('--ov-remote','--ov-async')}else{$argsList+='--host-input'}
   if($selectedOutput -eq 'udp'){$argsList+=@('--udp-ip',$ip.Text,'--udp-port',[string]$p)}else{$argsList+=@('--makcu-port',$makcuPort.Text,'--makcu-baud',[string]$makcuBaud.SelectedItem)}
   if($assist.Checked){$argsList+=@('--assist-arm','--assist-hotkey',[string]$hotkey.Text,'--assist-hotkey-mode',[string]$hotkeyMode.SelectedItem,'--pid-kp-x',$kpx.Text,'--pid-ki-x',$kix.Text,'--pid-kd-x',$kdx.Text,'--pid-kp-y',$kpy.Text,'--pid-ki-y',$kiy.Text,'--pid-kd-y',$kdy.Text,'--pid-deadzone',$dead.Text,'--pid-max',$maxMove.Text,'--pid-smooth',$smooth.Text)}
   if($crosshair.Checked){$argsList+='--crosshair-enable'}
