@@ -90,7 +90,7 @@ int main() {
         PidSettings clockSettings;
         clockSettings.kpX=0.5;clockSettings.kpY=0.0;
         clockSettings.kiX=clockSettings.kiY=0.0;
-        clockSettings.kdX=0.01;clockSettings.kdY=0.0;
+        clockSettings.kdX=0.2;clockSettings.kdY=0.0;
         clockSettings.deadzone=0.0;clockSettings.smooth=1.0;
         UdpPidSender timed("127.0.0.1",9,clockSettings);
         const auto t0=std::chrono::steady_clock::now()-std::chrono::milliseconds(50);
