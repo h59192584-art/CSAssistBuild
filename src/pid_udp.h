@@ -33,7 +33,7 @@ struct PidSettings {
     double kpY=0.12,kiY=0.0,kdY=0.0;
     double deadzone=1.5;
     double maxMove=0.0; // 0 = no user-configured step clamp; packet remains int16-safe.
-    bool directionBrake=false; // optional stability guard; legacy behavior remains default.
+    bool directionBrake=false; // optional legacy full-state reset on error sign change.
     double smooth=0.45; // EMA alpha calibrated at 60 Hz; converted to time-adaptive alpha.
     double derivativeFilterMs=8.0;
     double minConfidence=0.35; // global floor; class threshold may be stricter
@@ -49,8 +49,8 @@ struct PidSettings {
     // Timestamp-based lead compensation. It predicts only the measured target
     // motion over the observed frame age plus a small downstream-latency budget.
     bool predictionEnabled=true;
-    double latencyCompMs=8.0;
-    double maxPredictionMs=35.0;
+    double latencyCompMs=8.0; // unmeasured downstream delay reserve; capture age and measured dispatch are separate.
+    double maxPredictionMs=35.0; // shared cap for capture-age plus output-delay horizon.
     double maxLeadPx=12.0;
     double velocityAlpha=0.35; // EMA alpha at a 10 ms / 100 Hz reference interval.
     double maxTargetSpeed=2500.0;
@@ -274,8 +274,14 @@ public:
             motionConfidence_=0.0;
             reversingX_=reversingY_=false;
             if(!settings.predictionEnabled)return {x,y};
-            return {predictedX+velocityX_*lastHorizonMs_/1000.0,
-                    predictedY+velocityY_*lastHorizonMs_/1000.0};
+            double leadX=velocityX_*lastHorizonMs_/1000.0;
+            double leadY=velocityY_*lastHorizonMs_/1000.0;
+            const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
+            const double leadLength=std::hypot(leadX,leadY);
+            if(leadLength>leadLimit&&leadLength>0.0) {
+                const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
+            }
+            return {predictedX+leadX,predictedY+leadY};
         }
 
         const double robustWeight=innovation>gate?gate/innovation:1.0;
