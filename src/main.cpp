@@ -7,6 +7,7 @@
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include "gpu_preprocess.h"
+#include "gpu_shared_queue.h"
 #include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
@@ -290,6 +291,9 @@ class Engine {
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
+    std::unique_ptr<GpuSharedQueue> gpuSharedQueue;
+    std::atomic<double> gpuAcquireMs{-1},gpuKernelMs{-1},gpuReleaseMs{-1};
+    std::atomic<uint64_t> gpuFallbacks{0};
     std::atomic<bool> gpuPathEnabled{false};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
     bool callbackPipeline=false;
@@ -1275,7 +1279,7 @@ class Engine {
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
-            if(!out->texture||out->width!=w||out->height!=h){out->texture=gpuPreprocessor->makeTexture(w,h);out->width=w;out->height=h;}
+            if(!out->texture||out->width!=w||out->height!=h){out->texture=gpuSharedQueue?gpuSharedQueue->makeTexture(w,h):gpuPreprocessor->makeTexture(w,h);out->width=w;out->height=h;}
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
             ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
             // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
@@ -1325,7 +1329,7 @@ class Engine {
                 auto& job=asyncJobs[id];const auto now=Clock::now();
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
-                if(job.gpu){gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
+                if(job.gpu){if(gpuSharedQueue){std::lock_guard<std::mutex> lock(gpuMtx);gpuSharedQueue->enqueue(job.gpu->texture.get(),job.gpu->width,job.gpu->height);}else gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
@@ -1356,6 +1360,7 @@ class Engine {
             try {
                 // The callback already signaled completion; wait here only drains the callback itself.
                 ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
+                if(job.gpu&&gpuSharedQueue){const auto timing=gpuSharedQueue->completedTiming();gpuAcquireMs.store(timing.acquire);gpuKernelMs.store(timing.kernel);gpuReleaseMs.store(timing.release);}
                 auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
@@ -1426,6 +1431,15 @@ class Engine {
             UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
             int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
             int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
+            if(gpuPathEnabled.load(std::memory_order_acquire)&&!previewEnabled&&!crosshairEnabled.load(std::memory_order_acquire)&&d.Format==DXGI_FORMAT_B8G8R8A8_UNORM){
+                try{
+                    enqueueGpuFrame(src.get(),w,h,x,y,capturedAt);
+                    const double work=std::chrono::duration<double,std::milli>(Clock::now()-callbackWorkStart).count();
+                    {std::lock_guard<std::mutex> lock(mtx);fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);ms=ms==0?work:0.15*work+0.85*ms;callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;}
+                    return;
+                }catch(winrt::hresult_error const& e){gpuPathEnabled.store(false);++gpuFallbacks;std::wcerr<<L"[GPU-INPUT] Capture fallback to host: "<<e.message().c_str()<<std::endl;}
+                 catch(const std::exception& e){gpuPathEnabled.store(false);++gpuFallbacks;std::cerr<<"[GPU-INPUT] Capture fallback to host: "<<e.what()<<std::endl;}
+            }
             // Submit the ROI GPU copy quickly. A separate worker polls and maps
             // completed staging slots, so WGC's callback never performs CPU readback.
             size_t chosen=SlotCount;
@@ -1504,10 +1518,39 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                // V1.39 legacy-capture comparison: no GPU remote input is allowed.
-                if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput);
+                if(ovRemote){
+                    // This native input experiment is restricted to the fixed
+                    // read-only launcher. No device-output path is enabled.
+                    auto describe=[](){try{throw;}catch(winrt::hresult_error const& e){return wideToUtf8(e.message().c_str());}catch(const std::exception& e){return std::string(e.what());}catch(...){return std::string("Unknown GPU initialization error");}};
+                    auto reset=[&](){native.reset();gpuSharedQueue.reset();gpuPreprocessor.reset();gpuPathEnabled.store(false);native=std::make_unique<OpenVinoDetector>();++gpuFallbacks;};
+                    callbackPipeline=true;
+                    try{
+                        auto mt=ctx.try_as<ID3D11Multithread>();if(!mt)throw std::runtime_error("D3D11 multithread protection unavailable");mt->SetMultithreadProtected(TRUE);
+                        // Resolve actual model size before allocating any remote
+                        // resource; no inference model or precision assumption.
+                        ov::Core probe;auto model=probe.read_model(modelPath);const auto sh=model->input().get_shape();
+                        if(sh.size()!=4||sh[0]!=1||sh[1]!=3||sh[2]!=sh[3]||(sh[2]!=256&&sh[2]!=320&&sh[2]!=416))throw std::runtime_error("Unsupported native input shape");
+                        gpuSharedQueue=std::make_unique<GpuSharedQueue>();gpuSharedQueue->initialize(dev.get(),ctx.get(),static_cast<int>(sh[2]));
+                        native->initialize(modelPath,1,ovQueuePriority,ovQueueThrottle,true,nullptr,ovInt8,"fp32",false,gpuSharedQueue->queue());
+                        auto expected=gpuSharedQueue->selfTest(gpuMtx);native->bindClRemote(0,gpuSharedQueue->buffer(),expected);
+                        gpuPathEnabled.store(true);std::cout<<"[GPU-INPUT] SHARED_CL_QUEUE startup pixel and model parity checks passed"<<std::endl;
+                    }catch(...){
+                        std::cerr<<"[GPU-INPUT] Shared queue unavailable: "<<describe()<<std::endl;reset();
+                        try{
+                            auto mt=ctx.try_as<ID3D11Multithread>();if(!mt)throw std::runtime_error("D3D11 multithread protection unavailable");mt->SetMultithreadProtected(TRUE);
+                            native->initialize(modelPath,1,ovQueuePriority,ovQueueThrottle,true,dev.get(),ovInt8,"fp32",false);
+                            gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),native->inputSize(),1);
+                            auto expected=gpuPreprocessor->selfTest(gpuMtx,0);native->bindRemote(0,gpuPreprocessor->buffer(0),expected);
+                            gpuPathEnabled.store(true);std::cout<<"[GPU-INPUT] D3D11_REMOTE startup pixel and model parity checks passed"<<std::endl;
+                        }catch(...){
+                            std::cerr<<"[GPU-INPUT] D3D11 remote unavailable: "<<describe()<<std::endl;reset();
+                            callbackPipeline=false;
+                            native->initialize(modelPath,1,ovQueuePriority,ovQueueThrottle,false,nullptr,ovInt8,"fp32",false);
+                            std::cout<<"[GPU-INPUT] HOST_FP32 fallback active"<<std::endl;
+                        }
+                    }
+                }else native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -1987,6 +2030,11 @@ public:
                 <<" | Postprocess="<<post<<"ms"
                 <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
                 <<" | CallbackCompleted="<<callbackCompleted.load()
+                <<" | GpuInputMode="<<(gpuPathEnabled.load()?(gpuSharedQueue?"SHARED_CL_QUEUE":"D3D11_REMOTE"):"HOST_FP32")
+                <<" | GpuInputFallbacks="<<gpuFallbacks.load()
+                <<" | GpuAcquireDeviceMs="<<gpuAcquireMs.load()
+                <<" | GpuKernelDeviceMs="<<gpuKernelMs.load()
+                <<" | GpuReleaseDeviceMs="<<gpuReleaseMs.load()
                 <<" | GpuInputReady="<<(gpuPathEnabled.load()?1:0)
                 <<" | GpuInputFrames="<<gpuFrames.load()
                 <<" | GpuInputCompleted="<<gpuCompleted.load()
@@ -2837,6 +2885,8 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
+        if(ovRemote&&(!fixedReadOnly||!preferOpenVino||cpu||!noPreview||!eventDispatch||ovWorkers!=1||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
+            throw std::runtime_error("V1.45 native GPU input requires fixed read-only OpenVINO GPU, FP32, one request, EVENT, no preview, no host input experiment");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
         if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
         if(fixedReadOnly) {
@@ -2958,7 +3008,7 @@ int wmain(int argc,wchar_t** argv) {
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.42.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.45.0] Native input read-only preview / legacy staging fallback; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

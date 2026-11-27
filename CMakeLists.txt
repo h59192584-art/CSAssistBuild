@@ -35,6 +35,7 @@ add_executable(WGCMonitorROI
   src/main.cpp
   src/openvino_detector.h
   src/gpu_preprocess.h
+  src/gpu_shared_queue.h
   src/crosshair_detector.h
   src/pid_udp.h
   src/runtime_config.h

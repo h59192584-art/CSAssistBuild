@@ -1,3 +1,7 @@
+# V1.45.0 GPU native input read-only engineering preview
+
+See [V1.45.0-Guide.md](V1.45.0-Guide.md). The normal desktop and device output routes remain unchanged. No measured speedup is claimed.
+
 # V1.41.0 — OpenVINO external input precision A/B
 
 FP32 remains the default; optional FP16 external tensor, fixed read-only A/B configuration, and desktop WGC interval control. See [V1.41.0 guide](V1.41.0-Guide.md).
