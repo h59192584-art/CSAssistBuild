@@ -1,6 +1,6 @@
 #requires -Version 5.1
 param([switch]$SelfTest)
-# CSAssist V1.25 Receiver - tokenless direct Ethernet UDP to MAKCU serial.
+# CSAssist V1.43 Receiver - latest valid UDP correction to MAKCU serial.
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -73,7 +73,7 @@ public sealed class CSAssistReceiver : IDisposable {
   try{serial.Open();udp=new UdpClient(new IPEndPoint(IPAddress.Parse(localIp),port));udp.Client.ReceiveTimeout=180;}
   catch{if(udp!=null){udp.Close();udp=null;}if(serial!=null){try{if(serial.IsOpen)serial.Close();}catch{}serial.Dispose();serial=null;}throw;}
   lastSequence=-1;lastArrival=DateTime.MinValue;Interlocked.Exchange(ref received,0);Interlocked.Exchange(ref accepted,0);Interlocked.Exchange(ref dropped,0);Interlocked.Exchange(ref moved,0);Interlocked.Exchange(ref zero,0);Interlocked.Exchange(ref stale,0);Interlocked.Exchange(ref errors,0);Interlocked.Exchange(ref coalesced,0);
-  reason="";armed=true;running=true;thread=new Thread(Loop);thread.IsBackground=true;thread.Name="CSAssist V1.25 UDP receiver";thread.Start();Interlocked.Exchange(ref last,"Serial port open. Armed.");
+  reason="";armed=true;running=true;thread=new Thread(Loop);thread.IsBackground=true;thread.Name="CSAssist V1.43 UDP receiver";thread.Start();Interlocked.Exchange(ref last,"Serial port open. Armed.");
  }
  private void Loop(){
   while(running){
@@ -127,7 +127,7 @@ if($SelfTest){
  $older=New-Object CSAssistPacket -ArgumentList @(100,1,2,1000)
  $newer=New-Object CSAssistPacket -ArgumentList @(101,3,4,1010)
  $chosen=[CSAssistReceiver]::ChooseNewest($older,$newer)
- if($chosen.Sequence-ne 101 -or $chosen.Dx-ne 3 -or $chosen.Dy-ne 4){throw "Receiver latest-packet selection regression failed"}
+ if($chosen.Sequence -ne 101 -or $chosen.Dx -ne 3 -or $chosen.Dy -ne 4){throw "Receiver latest-packet selection regression failed"}
  Write-Output "Receiver latest-packet selection self-test passed."
  exit 0
 }
