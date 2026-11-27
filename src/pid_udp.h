@@ -104,7 +104,7 @@ public:
         if(settings.maxMove>0.0 &&
            ((raw>settings.maxMove && proportionalError>0.0) ||
             (raw< -settings.maxMove && proportionalError<0.0))) {
-            raw=kp*error+ki*integral_+kd*filteredDerivative_;
+            raw=kp*proportionalError+ki*integral_+kd*filteredDerivative_;
         } else {
             integral_=candidateIntegral;
         }
@@ -202,9 +202,9 @@ public:
         lastInnovationPx_=innovation;
         lastHorizonMs_=settings.predictionEnabled?horizonMs:0.0;
 
-        // Ignore one implausible observation without advancing the time/position
-        // anchor. If the target really moved, the next timestamped observation
-        // spans the gap and can be accepted against the larger elapsed interval.
+        // A hard outlier does not advance the position/time anchor. Its velocity
+        // direction is cleared, and the caller suppresses this one output sample.
+        // The next timestamped observation can then re-estimate direction.
         if(innovation>hardGate) {
             // A discontinuity invalidates the old velocity direction. Return the
             // measurement for diagnostics, but the caller must suppress output

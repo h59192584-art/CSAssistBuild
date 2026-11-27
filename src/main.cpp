@@ -355,7 +355,7 @@ class Engine {
     std::chrono::steady_clock::time_point lockedTargetAt{};
     // Retain the observer through brief detector dropouts; control output remains
     // fail-closed while no target is currently observed.
-    Clock::time_point lastMotionObservationAt{};
+    std::chrono::steady_clock::time_point lastMotionObservationAt{};
     std::atomic<bool> assistHotkeyDown{false};
     std::atomic<bool> assistHotkeyResetPending{false};
     std::atomic<uint64_t> assistHotkeyDownAtMs{0};

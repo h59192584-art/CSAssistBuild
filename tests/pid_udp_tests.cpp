@@ -160,6 +160,15 @@ int main() {
         const double p=proportional.update(10.0,0.01,0.5,0.0,0.0,cfg,4.0);
         check(std::abs(p-7.0)<1e-6,
               "predicted lead should affect the proportional term only");
+
+        BoundedPidAxis integralBase,integralLead;
+        for(int i=0;i<8;++i) {
+            const double offset=(i%2)?20.0:0.0;
+            const double base=integralBase.update(10.0,0.01,0.5,0.1,0.0,cfg,0.0);
+            const double withLead=integralLead.update(10.0,0.01,0.5,0.1,0.0,cfg,offset);
+            check(std::abs((withLead-base)-0.5*offset)<1e-6,
+                  "prediction lead must not enter the integral history");
+        }
     }
 
     // V1.42: generic sign reversal regression.
