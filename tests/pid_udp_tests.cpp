@@ -119,8 +119,11 @@ int main() {
               "implausible single-frame innovation should be rejected");
         check(predictor.velocityX()>0.0&&predictor.velocityX()<250.0,
               "rejected observation must not reverse or inflate the velocity estimate");
-        check(spike.first<120.0,
-              "single-frame outlier must not pull the predicted aim point to the outlier");
+        check(std::abs(spike.first-140.0)<1e-6 &&
+              std::abs(spike.second-100.0)<1e-6 &&
+              predictor.lastHorizonMs()==0.0,
+              "rejected measurement must report zero speculative displacement and zero horizon");
+        // The caller rejects this sample for output; anchor and velocity remain intact.
         predictor.update(115.0,100.0,t0+std::chrono::milliseconds(30),10.0,0,cfg);
         check(predictor.velocityX()>0.0&&predictor.velocityX()<600.0,
               "observer should recover from an isolated outlier on the next valid frame");

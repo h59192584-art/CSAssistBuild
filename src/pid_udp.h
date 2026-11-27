@@ -198,9 +198,11 @@ public:
         // spans the gap and can be accepted against the larger elapsed interval.
         if(innovation>hardGate) {
             lastRobustWeight_=0.0;
-            if(!settings.predictionEnabled)return {x,y};
-            return {predictedX+velocityX_*horizonMs/1000.0,
-                    predictedY+velocityY_*horizonMs/1000.0};
+            // A rejected observation must not produce an unbounded forecast.
+            // Keep the observer anchor for diagnosis; the caller must not use
+            // this rejected observation for device output.
+            lastHorizonMs_=0.0;
+            return {x,y};
         }
 
         const double robustWeight=innovation>gate?gate/innovation:1.0;

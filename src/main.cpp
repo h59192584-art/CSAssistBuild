@@ -1075,6 +1075,7 @@ class Engine {
                 }
 
                 std::optional<std::pair<double,double>> predictedAim;
+                bool observationRejected=false;
                 if(isLatest && aim && previewAim) {
                     std::pair<double,double> predicted;
                     {
@@ -1087,14 +1088,16 @@ class Engine {
                         assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
                         assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
                         assistPredictionInnovationPx.store(motionPredictor.innovationPx(),std::memory_order_relaxed);
+                        observationRejected=motionPredictor.robustWeight()==0.0;
                         assistPredictionRobustWeight.store(motionPredictor.robustWeight(),std::memory_order_relaxed);
                         assistOutputDispatchLatencyMs.store(motionPredictor.outputLatencyMs(),std::memory_order_relaxed);
                     }
                     predictedAim=predicted;
                     assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
                     assistPredictedLeadY.store(predicted.second-previewAim->second,std::memory_order_relaxed);
-                    aim=std::make_pair(predicted.first/416.0*frameW,
-                                       predicted.second/416.0*frameH);
+                    // V1.43.1 conservative isolation: forecasts are diagnostic
+                    // only. The PID receives the original measured point; no
+                    // speculative coordinate is integrated or differentiated.
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint=predictedAim;
                 } else if(isLatest) {
@@ -1139,7 +1142,9 @@ class Engine {
                     if(!keyHeld) {
                         controlSender->reset();
                         hasLastPidTarget=false;
-                    } else if(!aim) {
+                    } else if(!aim || observationRejected) {
+                        // Fail closed on a rejected observation. Do not dispatch
+                        // either the outlier or a speculative replacement.
                         assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
                         controlSender->reset();
                         hasLastPidTarget=false;
