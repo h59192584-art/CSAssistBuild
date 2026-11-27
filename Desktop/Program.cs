@@ -131,7 +131,7 @@ namespace CSAssist.Desktop {
    trajectoryStatus.Text="状态：JSON 已加载；"+(trajectoryTriggerCheck.IsChecked==true?"组合键触发已启用":"等待启用组合键触发");
   }
   void UpdateTrajectorySummary(){
-   if(trajectorySpeedSlider==null)return;
+   if(trajectoryRateSlider==null)return;
    double rate=trajectoryRateSlider.Value;
    trajectorySpeedLabel.Text=rate.ToString("0.00",C)+"x（耗时约 "+(1.0/rate).ToString("0.00",C)+" 倍）";
    if(trajectoryDocument==null){trajectoryFileStatus.Text="尚未加载轨迹文件。";return;}
