@@ -130,14 +130,22 @@ class TargetMotionPredictor {
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
+    double accelerationX_=0.0,accelerationY_=0.0;
+    double accelerationConfidence_=0.0;
     double lastHorizonMs_=0.0;
+    double lastInnovation_=0.0;
+    double lastRobustWeight_=1.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
+    static double clampFinite(double v,double lo,double hi,double fallback=0.0) {
+        return std::isfinite(v)?std::clamp(v,lo,hi):fallback;
+    }
 public:
     void reset() {
         valid_=false;classId_=-1;lastX_=lastY_=0.0;
-        velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;lastFrameAt_={};
+        velocityX_=velocityY_=accelerationX_=accelerationY_=0.0;
+        accelerationConfidence_=0.0;lastHorizonMs_=lastInnovation_=0.0;
+        lastRobustWeight_=1.0;lastFrameAt_={};
     }
-
     std::pair<double,double> update(double x,double y,
         std::chrono::steady_clock::time_point frameAt,double frameAgeMs,
         int classId,const PidSettings& settings) {
@@ -150,47 +158,81 @@ public:
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
-            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;lastHorizonMs_=0.0;
+            lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
+            accelerationX_=accelerationY_=0.0;accelerationConfidence_=0.0;
+            lastHorizonMs_=lastInnovation_=0.0;lastRobustWeight_=1.0;
             return {x,y};
         }
 
-        double rawVx=dx/dt,rawVy=dy/dt;
-        const double maxSpeed=std::clamp(settings.maxTargetSpeed,50.0,10000.0);
-        const double rawSpeed=std::hypot(rawVx,rawVy);
-        if(rawSpeed>maxSpeed) {
-            const double scale=maxSpeed/rawSpeed;rawVx*=scale;rawVy*=scale;
+        const double maxSpeed=clampFinite(settings.maxTargetSpeed,50.0,10000.0,2500.0);
+        const double rawVx=clampFinite(dx/dt,-maxSpeed,maxSpeed);
+        const double rawVy=clampFinite(dy/dt,-maxSpeed,maxSpeed);
+        const double predictedX=lastX_+velocityX_*dt+0.5*accelerationX_*dt*dt;
+        const double predictedY=lastY_+velocityY_*dt+0.5*accelerationY_*dt*dt;
+        const double innovationX=x-predictedX,innovationY=y-predictedY;
+        const double innovation=std::hypot(innovationX,innovationY);
+        lastInnovation_=innovation;
+
+        // Robust innovation weighting: suppress isolated detector jitter, but
+        // increase responsiveness when a consistent maneuver departs from the
+        // constant-velocity prediction. The hard 80 px gate above still resets
+        // identity jumps rather than learning them as extreme target velocity.
+        const double noiseScale=std::max(2.0,1.5+std::hypot(velocityX_,velocityY_)*dt*0.18);
+        const double normalized=innovation/noiseScale;
+        const double robustWeight=1.0/(1.0+0.12*normalized*normalized);
+        lastRobustWeight_=robustWeight;
+        const double maneuver=clampFinite(innovation/(noiseScale*3.0),0.0,1.0);
+        const double base=clampFinite(settings.velocityAlpha,0.01,1.0,0.35);
+        const double baseAlpha=base>=1.0?1.0:1.0-std::pow(1.0-base,dt/0.010);
+        const double adaptiveAlpha=std::clamp(baseAlpha+(0.88-baseAlpha)*maneuver,0.01,0.92);
+        const double oldVx=velocityX_,oldVy=velocityY_;
+        velocityX_+=(rawVx-velocityX_)*adaptiveAlpha;
+        velocityY_+=(rawVy-velocityY_)*adaptiveAlpha;
+
+        // Acceleration is estimated from the change in filtered velocity, then
+        // low-pass filtered more strongly in steady motion than during maneuvers.
+        const double maxAcceleration=30000.0;
+        const double rawAx=clampFinite((velocityX_-oldVx)/dt,-maxAcceleration,maxAcceleration);
+        const double rawAy=clampFinite((velocityY_-oldVy)/dt,-maxAcceleration,maxAcceleration);
+        const double accelAlpha=0.08+0.32*maneuver;
+        accelerationX_+=(rawAx-accelerationX_)*accelAlpha;
+        accelerationY_+=(rawAy-accelerationY_)*accelAlpha;
+        const double accelMagnitude=std::hypot(accelerationX_,accelerationY_);
+        if(accelMagnitude>maxAcceleration) {
+            const double scale=maxAcceleration/accelMagnitude;
+            accelerationX_*=scale;accelerationY_*=scale;
         }
-        // velocityAlpha is defined at a 10 ms reference interval (100 Hz).
-        // Convert it to the actual capture-frame dt so the filter time constant
-        // is stable when WGC/inference FPS changes. At 100 Hz this is identical
-        // to the previous V1.39 response.
-        const double referenceAlpha=std::clamp(settings.velocityAlpha,0.01,1.0);
-        const double alpha=referenceAlpha>=1.0?1.0:
-            1.0-std::pow(1.0-referenceAlpha,dt/0.010);
-        velocityX_+=alpha*(rawVx-velocityX_);
-        velocityY_+=alpha*(rawVy-velocityY_);
+        const double consistency=std::exp(-innovation/std::max(8.0,noiseScale*5.0));
+        accelerationConfidence_=std::clamp(0.75*accelerationConfidence_+
+            0.25*(maneuver*0.65+consistency*0.35),0.0,1.0);
 
         lastX_=x;lastY_=y;lastFrameAt_=frameAt;
         if(!settings.predictionEnabled) {
             lastHorizonMs_=0.0;
             return {x,y};
         }
-        const double horizonMs=std::clamp(frameAgeMs+
-            std::clamp(settings.latencyCompMs,0.0,80.0),0.0,
-            std::clamp(settings.maxPredictionMs,0.0,80.0));
-        lastHorizonMs_=horizonMs;
-        double leadX=velocityX_*horizonMs/1000.0;
-        double leadY=velocityY_*horizonMs/1000.0;
-        const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
+        const double horizonMs=clampFinite(frameAgeMs,0.0,80.0)+
+            clampFinite(settings.latencyCompMs,0.0,80.0);
+        lastHorizonMs_=std::clamp(horizonMs,0.0,
+            clampFinite(settings.maxPredictionMs,0.0,80.0,35.0));
+        const double h=lastHorizonMs_/1000.0;
+        const double confidence=std::clamp(accelerationConfidence_,0.0,1.0);
+        double leadX=velocityX_*h+0.5*accelerationX_*h*h*confidence;
+        double leadY=velocityY_*h+0.5*accelerationY_*h*h*confidence;
+        const double leadLimit=clampFinite(settings.maxLeadPx,0.0,64.0,12.0);
         const double leadLength=std::hypot(leadX,leadY);
         if(leadLength>leadLimit&&leadLength>0.0) {
             const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
         }
         return {x+leadX,y+leadY};
     }
-
     double velocityX() const { return velocityX_; }
     double velocityY() const { return velocityY_; }
+    double accelerationX() const { return accelerationX_; }
+    double accelerationY() const { return accelerationY_; }
+    double accelerationConfidence() const { return accelerationConfidence_; }
+    double innovation() const { return lastInnovation_; }
+    double robustWeight() const { return lastRobustWeight_; }
     double lastHorizonMs() const { return lastHorizonMs_; }
 };
 
