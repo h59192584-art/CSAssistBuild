@@ -1,0 +1,65 @@
+name: Standalone GPU Vision Lab
+on:
+  push:
+    branches: [research-gpu-native-input-v0.2]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCL SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install opencl:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL SDK install failed" }
+      - name: Download OpenVINO runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "ov.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "ov"
+          & curl.exe -fL --retry 3 -o $zip "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO download failed" }
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "extract failed" }
+          $cfg = Get-ChildItem $folder -Filter OpenVINOConfig.cmake -Recurse -File | Select-Object -First 1
+          $dll = Get-ChildItem $folder -Filter openvino.dll -Recurse -File | Where-Object {$_.DirectoryName -match 'Release'} | Select-Object -First 1
+          if (-not $cfg -or -not $dll) { throw "OpenVINO config or runtime missing" }
+          "OV_ROOT=$folder" | Out-File $env:GITHUB_ENV -Append
+          "OV_CMAKE=$($cfg.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+          "OV_DLL=$($dll.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S research/gpu-vision-lab -B lab-build -A x64 "-DOpenVINO_DIR=$env:OV_CMAKE" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build lab-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+      - name: Stage and CPU self-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force lab-package | Out-Null
+          Copy-Item lab-build/Release/GpuVisionLab.exe lab-package/
+          Get-ChildItem $env:OV_DLL -Filter *.dll | Copy-Item -Destination lab-package
+          Get-ChildItem $env:OV_DLL -Filter *.xml | Copy-Item -Destination lab-package
+          $tbb = Get-ChildItem $env:OV_ROOT -Filter tbb12.dll -Recurse -File | Where-Object {$_.DirectoryName -notmatch 'debug'} | Select-Object -First 1
+          if ($tbb) { Get-ChildItem $tbb.DirectoryName -Filter *.dll | Copy-Item -Destination lab-package }
+          $cl = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows/bin/OpenCL.dll"
+          if (Test-Path $cl) { Copy-Item $cl lab-package/ }
+          Copy-Item research/gpu-vision-lab/Run.bat,research/gpu-vision-lab/README.md lab-package/
+          & ./lab-package/GpuVisionLab.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPU-Vision-Lab-v0.2-Windows-x64
+          path: lab-package/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GPU-Vision-Lab-v0.2-Source
+          path: research/gpu-vision-lab/
+          if-no-files-found: error
