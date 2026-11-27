@@ -367,7 +367,7 @@ jobs:
               (Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
-          & pwsh -NoProfile -File "Receiver\ReceiverConsole.ps1" -SelfTest
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "Receiver\ReceiverConsole.ps1" -SelfTest
           if ($LASTEXITCODE -ne 0) { throw "Receiver latest-packet self-test failed" }
           # Keep the complete buildable source and GUI scripts in a separate archive.
           $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V1.43.0-Source"
