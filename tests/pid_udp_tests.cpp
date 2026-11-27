@@ -340,6 +340,14 @@ int main() {
               "large innovation below the jump reset bound should be marked as a hard outlier");
         check(std::abs(predictor.velocityDeltaX())<1e-6,
               "rejected hard outlier must not change trusted velocity");
+        const double priorVelocity=predictor.velocityX();
+        predictor.update(30.0,0.0,t0+std::chrono::milliseconds(40),10.0,1,cfg);
+        check(predictor.reinitialized(),
+              "target class change should be marked as observer reinitialization");
+        check(std::abs(predictor.velocityDeltaX()+priorVelocity)<1e-6,
+              "reinitialization delta should expose the discarded prior velocity");
+        check(std::abs(predictor.leadDeltaX()+10.0)<1e-6,
+              "reinitialization delta should expose the discarded prior lead");
     }
 
     std::cout<<"PID/UDP regression tests passed: zero suppression, PID decomposition diagnostics, brake/deadzone events, predictor deltas, robust reversal, split delay budgeting and live config.\n";
