@@ -156,7 +156,7 @@ class MakcuSerialSender {
             const int y=std::clamp((havePid?py:0)+(havePuzzle?ty:0),-32767,32767);
             if(x==0&&y==0)continue;
             char cmd[64]{};
-            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\\r\\n",x,y);
+            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
             // Commands already handed to WriteFile cannot be recalled.
             const auto writeStarted=std::chrono::steady_clock::now();
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
