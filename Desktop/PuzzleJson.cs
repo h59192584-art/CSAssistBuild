@@ -37,16 +37,17 @@ namespace CSAssist.Desktop {
    var f=new FileInfo(path);if(!f.Exists||f.Length>16*1024*1024)throw new InvalidDataException("JSON 文件不存在或超过 16MB");
    return Parse(File.ReadAllText(path,Encoding.UTF8),rate,sx,sy);
   }
-  internal string Snapshot(){
+  internal string Snapshot(long revision){
+   if(revision<=0)throw new InvalidDataException("轨迹快照版本必须大于零");
    var b=new StringBuilder();
-   b.AppendLine("CSASSIST_TRAJECTORY_V1");b.AppendLine(string.Join(" ",new[]{Rate.ToString("R",C),ScaleX.ToString("R",C),ScaleY.ToString("R",C),Points.Count.ToString(C)}));
+   b.AppendLine("CSASSIST_TRAJECTORY_V2");b.AppendLine(string.Join(" ",new[]{revision.ToString(C),Rate.ToString("R",C),ScaleX.ToString("R",C),ScaleY.ToString("R",C),Points.Count.ToString(C)}));
    foreach(var p in Points)b.AppendLine(string.Join(" ",new[]{p.T.ToString("R",C),p.X.ToString("R",C),p.Y.ToString("R",C),p.M.ToString("R",C)}));
    return b.ToString();
   }
   internal double DurationMs{get{return Points[Points.Count-1].T/Rate;}}
   internal static void SelfTest(){
    var p=Parse("{\"trajectory\":[{\"dx\":1.5,\"dy\":2,\"time_ms\":0},{\"dx\":-1,\"dy\":1,\"time_ms\":100,\"speed_multiplier\":0.5}]}",0.5,2,0.5);
-   if(p.Points.Count!=2||p.DurationMs!=200||p.Points[0].M!=1||!p.Snapshot().Contains("0.5 2 0.5 2"))throw new Exception("Puzzle JSON/rate validation");
+   if(p.Points.Count!=2||p.DurationMs!=200||p.Points[0].M!=1||!p.Snapshot(42).Contains("42 0.5 2 0.5 2"))throw new Exception("Puzzle JSON/rate validation");
    bool bad=false;try{Parse("{\"trajectory\":[{\"dx\":1,\"dy\":1,\"time_ms\":20},{\"dx\":1,\"dy\":1,\"time_ms\":10}]}",1,1,1);}catch(InvalidDataException){bad=true;}if(!bad)throw new Exception("Puzzle timestamp order validation");
   }
  }
