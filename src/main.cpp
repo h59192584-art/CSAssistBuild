@@ -1077,6 +1077,7 @@ class Engine {
                 float aimConfidence=-1.0f;
                 int bestPriority=std::numeric_limits<int>::max();
                 double bestMetric=std::numeric_limits<double>::infinity();
+                const uint32_t activeClassMask=runtimeClassEnabledMask.load(std::memory_order_acquire);
                 if(controlSender) {
                     int previousClass=-1;
                     double previousX=208.0,previousY=208.0;
@@ -1094,8 +1095,7 @@ class Engine {
                     for(const auto& det:results) {
                         if(det.classId<0||det.classId>=static_cast<int>(cfg.classes.size()))continue;
                         const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
-                        const uint32_t enabledMask=runtimeClassEnabledMask.load(std::memory_order_acquire);
-                        if((enabledMask&(1u<<det.classId))==0)continue;
+                        if((activeClassMask&(1u<<det.classId))==0)continue;
                         if(!std::isfinite(det.confidence)||
                            det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))continue;
                         const int priority=classCfg.priority;
