@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -10,10 +11,28 @@
 #include <vector>
 #include <utility>
 
-// The desktop validates the JSON and writes a versioned, invariant-culture
-// numeric snapshot. This parser independently validates that snapshot.
+inline constexpr size_t kMaxPuzzleQueuedMoves = 100000;
+
+enum class MotionSource { None, Pid, Puzzle };
+
+class BalancedMotionArbiter {
+    bool preferPuzzle_=true;
+public:
+    MotionSource choose(bool pidPending,bool puzzlePending) {
+        if(pidPending&&puzzlePending) {
+            const auto selected=preferPuzzle_?MotionSource::Puzzle:MotionSource::Pid;
+            preferPuzzle_=!preferPuzzle_;
+            return selected;
+        }
+        if(pidPending)return MotionSource::Pid;
+        if(puzzlePending)return MotionSource::Puzzle;
+        return MotionSource::None;
+    }
+};
+
 struct PuzzlePoint { double timeMs{},dx{},dy{},multiplier{1}; };
 struct PuzzleTrajectory {
+    uint64_t revision=0;
     double rate=1,scaleX=1,scaleY=1;
     std::vector<PuzzlePoint> points;
 };
@@ -22,11 +41,21 @@ inline PuzzleTrajectory loadPuzzleTrajectory(const std::filesystem::path& path) 
     std::string magic;
     PuzzleTrajectory p;
     size_t count=0;
-    if(!(f>>magic>>p.rate>>p.scaleX>>p.scaleY>>count)||magic!="CSASSIST_TRAJECTORY_V1"||
-       !std::isfinite(p.rate)||p.rate<0.1||p.rate>1||
+    if(!(f>>magic))throw std::runtime_error("Invalid trajectory snapshot header");
+    if(magic=="CSASSIST_TRAJECTORY_V2") {
+        if(!(f>>p.revision>>p.rate>>p.scaleX>>p.scaleY>>count))
+            throw std::runtime_error("Invalid trajectory snapshot V2 header");
+    } else if(magic=="CSASSIST_TRAJECTORY_V1") {
+        if(!(f>>p.rate>>p.scaleX>>p.scaleY>>count))
+            throw std::runtime_error("Invalid trajectory snapshot V1 header");
+    } else {
+        throw std::runtime_error("Unsupported trajectory snapshot version");
+    }
+    if(!std::isfinite(p.rate)||p.rate<0.1||p.rate>1||
        !std::isfinite(p.scaleX)||p.scaleX<0.1||p.scaleX>3||
        !std::isfinite(p.scaleY)||p.scaleY<0.1||p.scaleY>3||
-       count==0||count>100000)throw std::runtime_error("Invalid trajectory snapshot header");
+       count==0||count>kMaxPuzzleQueuedMoves)
+        throw std::runtime_error("Invalid trajectory snapshot limits");
     p.points.reserve(count);
     double prev=-1;
     for(size_t i=0;i<count;++i){
@@ -52,8 +81,12 @@ class PuzzlePlayback {
     bool ready_=false,held_=false,active_=false;
 public:
     explicit PuzzlePlayback(PuzzleTrajectory data):data_(std::move(data)){}
-    // Starts only after observing a neutral chord, then a new both-down edge.
-    // Completion does not rearm while both buttons remain held.
+    bool replaceData(PuzzleTrajectory data) {
+        if(active_)return false;
+        data_=std::move(data);next_=0;rx_=ry_=0;startMs_=0;
+        return true;
+    }
+    uint64_t revision()const{return data_.revision;}
     bool updateChord(bool both,bool allowed,double nowMs){
         if(!both){active_=false;held_=false;ready_=true;return false;}
         if(!allowed){active_=false;held_=true;ready_=false;return false;}
