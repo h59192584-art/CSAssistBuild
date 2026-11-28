@@ -11,6 +11,8 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct RuntimeClassHotkey {
     int virtualKey=0;
