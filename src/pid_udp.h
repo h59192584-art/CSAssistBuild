@@ -545,6 +545,11 @@ public:
 
     void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
+    void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
+    bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}
+    uint64_t puzzleAccepted()const{return makcu_?makcu_->puzzleAccepted():0;}
+    uint64_t puzzleWritten()const{return makcu_?makcu_->puzzleWritten():0;}
+    uint64_t puzzleCancelled()const{return makcu_?makcu_->puzzleCancelled():0;}
     bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
     uint32_t makcuBaud()const{return makcu_?makcu_->baud():0;}
     bool outputFailed()const{return makcu_?makcu_->failed():false;}
