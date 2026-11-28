@@ -1,3 +1,7 @@
+# CSAssist V1.47.4 — configurable crosshair sampling hotkey
+
+Based on V1.47.3. Adds a configurable global hotkey for sampled-HSV crosshair calibration (default F8), with runtime INI hot-reload and collision checks against model-class hotkeys and the device-output hotkey. The 1.5-second sampling procedure is unchanged. Trajectory dx>0 continues to move right. See [V1.47.4 Guide](V1.47.4-Guide.md).
+
 # CSAssist V1.47.3 — trajectory dx direction correction\n\nBased on V1.47.2. Reverses only the trajectory puzzle's horizontal JSON convention: dx > 0 moves right and dx < 0 moves left. dy, PID/prediction logic, class hotkeys, runtime snapshot behavior, and balanced MAKCU scheduling remain unchanged. The desktop preview uses the same mapping. See [V1.47.3 Guide](V1.47.3-Guide.md). Existing JSON files keep their structure but their horizontal meaning is reversed.\n\n# CSAssist V1.47.2 — per-class hotkeys, runtime trajectory updates and balanced fusion
 
 V1.47.2 continues the V1.47.1 trajectory work and preserves the V1.43.1 PID / prediction parameter baseline. It adds independently configurable global hotkeys for the seven model classes. Hotkeys switch a class's participation in target selection at runtime; the YOLO model itself remains loaded and inference continues normally. Duplicate bindings, reserved application keys and conflicts with the device-output hotkey are rejected.
