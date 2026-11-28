@@ -20,7 +20,7 @@ using Microsoft.Win32;
 using IOPath=System.IO.Path;
 namespace CSAssist.Desktop {
  internal static class Program {
-  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();PuzzleJson.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V1472",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
+  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();PuzzleJson.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V1473",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
  }
  internal sealed class Telemetry {
   public DateTime At=DateTime.Now;public Dictionary<string,string> Fields=new Dictionary<string,string>();
