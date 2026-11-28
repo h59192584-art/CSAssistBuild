@@ -19,6 +19,7 @@
 #include <utility>
 #include <string>
 #include "makcu_serial.h"
+#include "v3_adapter.h"
 
 struct ClassAimSettings {
     bool enabled=false;
@@ -29,6 +30,7 @@ struct ClassAimSettings {
 };
 
 struct PidSettings {
+    V3Settings v3{};
     double kpX=0.12,kiX=0.0,kdX=0.0;
     double kpY=0.12,kiY=0.0,kdY=0.0;
     double deadzone=1.5;
@@ -424,6 +426,10 @@ class UdpPidSender {
     bool active_=false;
     std::unique_ptr<MakcuSerialSender> makcu_;
     BoundedPidAxis pidX_,pidY_;
+#ifdef CSASSIST_V3_CONTROL
+    V3Adapter v3_;
+    std::chrono::steady_clock::time_point v3FrameAt_{};
+#endif
     PidSettings settings_;
     MotionControlState motionState_{};
     std::chrono::steady_clock::time_point lastUpdate_{};
@@ -481,6 +487,10 @@ public:
     void reset() {
         pidX_.reset();
         pidY_.reset();
+#ifdef CSASSIST_V3_CONTROL
+        v3_.configure(settings_.v3);v3_.reset();v3FrameAt_={};
+        if(makcu_)makcu_->takeWrittenMoves();
+#endif
         lastUpdate_={};
         fractionalX_=fractionalY_=0.0;
         lastDx_=lastDy_=0;
@@ -526,6 +536,15 @@ public:
 
         const double ex=targetX-originX;
         const double ey=targetY-originY;
+#ifdef CSASSIST_V3_CONTROL
+        v3_.configure(settings_.v3);
+        if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
+        const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
+            std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
+        v3FrameAt_=sourceCapturedAt;
+        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
+        lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
+#else
         if(settings_.directionBrake) {
             if((ex>0.0)!=(lastErrorX_>0.0))fractionalX_=0.0;
             if((ey>0.0)!=(lastErrorY_>0.0))fractionalY_=0.0;
@@ -543,6 +562,7 @@ public:
 
         if(std::abs(ex)<=std::max(0.0,settings_.deadzone))fractionalX_=0.0;
         if(std::abs(ey)<=std::max(0.0,settings_.deadzone))fractionalY_=0.0;
+#endif
 
         const int dx=quantize(lastRawX_,fractionalX_);
         const int dy=quantize(lastRawY_,fractionalY_);
@@ -574,6 +594,9 @@ public:
         const int sent=sendto(socket_,packet,n,0,
             reinterpret_cast<const sockaddr*>(&peer_),sizeof(peer_));
         if(sent==n) {
+#ifdef CSASSIST_V3_CONTROL
+            v3_.record(clock::now(),dx,dy);
+#endif
             ++packetsSent_;
             return UdpSendResult::Sent;
         }
@@ -589,7 +612,7 @@ public:
                 classChanged=true;break;
             }
         }
-        const bool pidChanged=settings_.kpX!=settings.kpX||settings_.kiX!=settings.kiX||
+        const bool pidChanged=settings_.v3!=settings.v3||settings_.kpX!=settings.kpX||settings_.kiX!=settings.kiX||
             settings_.kdX!=settings.kdX||settings_.kpY!=settings.kpY||
             settings_.kiY!=settings.kiY||settings_.kdY!=settings.kdY||
             settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
@@ -641,5 +664,9 @@ public:
     bool lastDTermLimitedX()const{return pidX_.lastDTermLimited();}
     bool lastDTermLimitedY()const{return pidY_.lastDTermLimited();}
     uint64_t pidReversalCount()const{return pidX_.reversalCount()+pidY_.reversalCount();}
+    #ifdef CSASSIST_V3_CONTROL
+    const PredictiveController::AxisDiag& v3DiagX()const{return v3_.diagX();}
+    const PredictiveController::AxisDiag& v3DiagY()const{return v3_.diagY();}
+#endif
     const PidSettings& settings()const{return settings_;}
 };

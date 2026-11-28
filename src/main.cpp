@@ -443,6 +443,8 @@ class Engine {
     std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
     std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
     std::atomic<double> assistMotionConfidence{0.0};
+    std::atomic<double> assistV3PendingX{0},assistV3PendingY{0},assistV3FutureX{0},assistV3FutureY{0};
+    std::atomic<bool> assistV3BrakeX{false},assistV3BrakeY{false};
     std::atomic<bool> assistMotionReversalX{false},assistMotionReversalY{false};
     std::atomic<double> assistPidAdaptiveAlphaX{0.0},assistPidAdaptiveAlphaY{0.0};
     std::atomic<double> assistPidEffectiveDX{0.0},assistPidEffectiveDY{0.0};
@@ -1182,65 +1184,16 @@ class Engine {
                     }
                 }
 
-                std::optional<std::pair<double,double>> predictedAim;
-                MotionControlState motionState{};
-                if(isLatest && aim && previewAim) {
-                    std::pair<double,double> predicted;
-                    {
-                        std::lock_guard<std::mutex> motionLock(motionMtx);
-                        const double dispatchLatencyMs=controlSender
-                            ?controlSender->estimatedDispatchLatencyMs():0.0;
-                        predicted=motionPredictor.update(previewAim->first,previewAim->second,
-                            capturedAt,endAge,aimClass,cfg,dispatchLatencyMs);
-                        motionState=motionPredictor.controlState();
-                        assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
-                        assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
-                        assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
-                        assistPredictionInnovationPx.store(motionPredictor.innovationPx(),std::memory_order_relaxed);
-                        assistPredictionRobustWeight.store(motionPredictor.robustWeight(),std::memory_order_relaxed);
-                        assistOutputDispatchLatencyMs.store(motionPredictor.outputLatencyMs(),std::memory_order_relaxed);
-                        assistPredictionFrameAgeHorizonMs.store(motionPredictor.lastFrameAgeHorizonMs(),std::memory_order_relaxed);
-                        assistPredictionOutputDelayHorizonMs.store(motionPredictor.lastOutputDelayHorizonMs(),std::memory_order_relaxed);
-                        assistPredictionConfiguredLatencyMs.store(motionPredictor.lastConfiguredLatencyMs(),std::memory_order_relaxed);
-                        assistMotionAccelerationX.store(motionState.accelerationX,std::memory_order_relaxed);
-                        assistMotionAccelerationY.store(motionState.accelerationY,std::memory_order_relaxed);
-                        assistMotionConfidence.store(motionState.confidence,std::memory_order_relaxed);
-                        assistMotionReversalX.store(motionState.reversingX,std::memory_order_relaxed);
-                        assistMotionReversalY.store(motionState.reversingY,std::memory_order_relaxed);
-                    }
-                    predictedAim=predicted;
-                    assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
-                    assistPredictedLeadY.store(predicted.second-previewAim->second,std::memory_order_relaxed);
-                    aim=std::make_pair(predicted.first/416.0*frameW,
-                                       predicted.second/416.0*frameH);
-                    std::lock_guard<std::mutex> lock(mtx);
-                    latestPredictedAimPoint=predictedAim;
-                } else if(isLatest) {
-                    {
-                        std::lock_guard<std::mutex> motionLock(motionMtx);
-                        // Preserve velocity through a brief detector dropout; the
-                        // predictor expires it after 50 ms or immediately on a
-                        // class/track discontinuity when the next observation arrives.
-                        motionPredictor.expireIfStale(capturedAt,50.0);
-                    }
-                    assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
-                    assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
-                    assistTargetVelocityX.store(0.0,std::memory_order_relaxed);
-                    assistTargetVelocityY.store(0.0,std::memory_order_relaxed);
-                    assistPredictionHorizonMs.store(0.0,std::memory_order_relaxed);
-                    assistPredictionInnovationPx.store(0.0,std::memory_order_relaxed);
-                    assistPredictionRobustWeight.store(1.0,std::memory_order_relaxed);
-                    assistOutputDispatchLatencyMs.store(0.0,std::memory_order_relaxed);
-                    assistPredictionFrameAgeHorizonMs.store(0.0,std::memory_order_relaxed);
-                    assistPredictionOutputDelayHorizonMs.store(0.0,std::memory_order_relaxed);
-                    assistPredictionConfiguredLatencyMs.store(0.0,std::memory_order_relaxed);
-                    assistMotionAccelerationX.store(0.0,std::memory_order_relaxed);
-                    assistMotionAccelerationY.store(0.0,std::memory_order_relaxed);
-                    assistMotionConfidence.store(0.0,std::memory_order_relaxed);
-                    assistMotionReversalX.store(false,std::memory_order_relaxed);
-                    assistMotionReversalY.store(false,std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(mtx);
-                    latestPredictedAimPoint.reset();
+                // V2.1.0: the original V3 controller owns prediction and control.
+                // The selected measurement is never pre-predicted by the legacy observer.
+                if(isLatest){
+                    assistPredictedLeadX.store(0.0);assistPredictedLeadY.store(0.0);
+                    assistTargetVelocityX.store(0.0);assistTargetVelocityY.store(0.0);
+                    assistPredictionHorizonMs.store(0.0);assistMotionConfidence.store(0.0);
+                    assistV3PendingX.store(0.0);assistV3PendingY.store(0.0);
+                    assistV3FutureX.store(0.0);assistV3FutureY.store(0.0);
+                    assistV3BrakeX.store(false);assistV3BrakeY.store(false);
+                    std::lock_guard<std::mutex> lock(mtx);latestPredictedAimPoint.reset();
                 }
 
                 if(isLatest && aim && previewAim) {
@@ -1298,16 +1251,20 @@ class Engine {
                         } else {
                             const double originFrameX=aimOriginX/416.0*frameW;
                             const double originFrameY=aimOriginY/416.0*frameH;
-                            MotionControlState scaledMotion=motionState;
                             const double scaleX=static_cast<double>(frameW)/416.0;
                             const double scaleY=static_cast<double>(frameH)/416.0;
-                            scaledMotion.velocityX*=scaleX;
-                            scaledMotion.accelerationX*=scaleX;
-                            scaledMotion.velocityY*=scaleY;
-                            scaledMotion.accelerationY*=scaleY;
-                            controlSender->setMotionContext(scaledMotion);
                             const auto controlStarted=Clock::now();
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
+                            const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
+                            assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
+                            assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
+                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?cfg.v3.latencyMs+cfg.v3.predictMs:0.0);
+                            assistPredictionConfiguredLatencyMs.store(cfg.v3.latencyMs);
+                            assistV3PendingX.store(vx.pending_px);assistV3PendingY.store(vy.pending_px);
+                            assistV3FutureX.store(vx.future_error);assistV3FutureY.store(vy.future_error);
+                            assistV3BrakeX.store(vx.brake_clamped);assistV3BrakeY.store(vy.brake_clamped);
+                            if(vx.valid||vy.valid){std::lock_guard<std::mutex> lock(mtx);
+                                latestPredictedAimPoint=std::make_pair(previewAim->first+vx.predict_px/scaleX,previewAim->second+vy.predict_px/scaleY);}
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
@@ -2234,6 +2191,10 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
+                <<" | ControlMode=V3-original"
+                <<" | V3PendingFramePxXY="<<assistV3PendingX.load()<<","<<assistV3PendingY.load()
+                <<" | V3FutureErrorFramePxXY="<<assistV3FutureX.load()<<","<<assistV3FutureY.load()
+                <<" | V3BrakeClampedXY="<<assistV3BrakeX.load()<<","<<assistV3BrakeY.load()
                 <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
                 <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
@@ -2418,11 +2379,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V1.47.6 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V2.1.0 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3225,7 +3186,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.47.6] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V2.1.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

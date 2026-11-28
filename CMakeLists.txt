@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(WGCMonitorROI LANGUAGES CXX)
+# Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
+file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 
 if(NOT DEFINED ORT_INCLUDE_DIR OR NOT EXISTS "${ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
   message(FATAL_ERROR "ORT_INCLUDE_DIR must point to the ONNX Runtime native include folder")
@@ -47,7 +50,8 @@ add_executable(WGCMonitorROI
   src/preprocess_avx2.cpp
 )
 target_compile_features(WGCMonitorROI PRIVATE cxx_std_20)
-target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE)
+target_compile_definitions(WGCMonitorROI PRIVATE UNICODE _UNICODE CSASSIST_V3_CONTROL)
+target_include_directories(WGCMonitorROI PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 target_compile_options(WGCMonitorROI PRIVATE /W4 /EHsc /utf-8)
 # Keep AVX2 instructions isolated in one translation unit. The dispatcher
 # checks Windows CPU/OS support before calling it; older CPUs use scalar code.
@@ -70,6 +74,13 @@ target_compile_options(pid_udp_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(pid_udp_tests PRIVATE ws2_32)
 enable_testing()
 add_test(NAME pid_udp_zero_suppression COMMAND pid_udp_tests)
+add_executable(v3_adapter_tests tests/v3_adapter_tests.cpp)
+target_compile_features(v3_adapter_tests PRIVATE cxx_std_20)
+target_compile_definitions(v3_adapter_tests PRIVATE CSASSIST_V3_CONTROL)
+target_include_directories(v3_adapter_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
+target_compile_options(v3_adapter_tests PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(v3_adapter_tests PRIVATE ws2_32)
+add_test(NAME v3_original_adapter COMMAND v3_adapter_tests)
 
 add_executable(latency_stats_tests tests/latency_stats_tests.cpp src/latency_stats.h)
 target_compile_features(latency_stats_tests PRIVATE cxx_std_20)

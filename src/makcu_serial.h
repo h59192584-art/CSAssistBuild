@@ -19,6 +19,7 @@
 #include "latency_stats.h"
 #include "motion_fusion.h"
 
+struct WrittenMoveRecord { std::chrono::steady_clock::time_point at; int dx,dy; };
 #ifdef _WIN32
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
@@ -27,6 +28,10 @@ class MakcuSerialSender {
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
+#ifdef CSASSIST_V3_CONTROL
+    std::mutex writtenMovesMtx_;
+    std::deque<WrittenMoveRecord> writtenMoves_;
+#endif
     std::condition_variable cv_;
     bool stopping_=false;
     bool pending_=false;
@@ -187,6 +192,12 @@ class MakcuSerialSender {
                 break;
             }
             const auto writeCompleted=std::chrono::steady_clock::now();
+#ifdef CSASSIST_V3_CONTROL
+            // A successful host write is not a physical device acknowledgement.
+            {std::lock_guard<std::mutex> lock(writtenMovesMtx_);
+             if(writtenMoves_.size()>=2048)writtenMoves_.pop_front();
+             writtenMoves_.push_back({writeCompleted,x,y});}
+#endif
             if(havePuzzle) {
                 puzzleWritten_.fetch_add(1,std::memory_order_relaxed);
                 const double waitMs=std::chrono::duration<double,std::milli>(writeStarted-queuedAt).count();
@@ -334,6 +345,9 @@ public:
     uint64_t puzzleBackpressure()const{return puzzleBackpressure_.load();}
     uint64_t puzzleLateWrites()const{return puzzleLateWrites_.load();}
     double puzzleQueueWaitEmaMs()const{return puzzleQueueWaitEmaMs_.load();}
+    #ifdef CSASSIST_V3_CONTROL
+    std::deque<WrittenMoveRecord> takeWrittenMoves(){std::lock_guard<std::mutex> lock(writtenMovesMtx_);std::deque<WrittenMoveRecord> out;out.swap(writtenMoves_);return out;}
+#endif
     uint32_t baud() const { return baud_; }
     std::string firmwareReply() const { return firmware_; }
     bool failed() const { return failed_.load(std::memory_order_acquire); }
@@ -363,7 +377,10 @@ public:
     uint64_t puzzleBackpressure()const{return 0;}
     uint64_t puzzleLateWrites()const{return 0;}
     double puzzleQueueWaitEmaMs()const{return 0.0;}
-    bool sendMove(int,int) { return false; }
+    bool sendMove(int,int,std::chrono::steady_clock::time_point = {}) { return false; }
+#ifdef CSASSIST_V3_CONTROL
+    std::deque<WrittenMoveRecord> takeWrittenMoves(){return {};}
+#endif
     uint32_t baud() const { return 0; }
     std::string firmwareReply() const { return {}; }
     bool failed() const { return true; }

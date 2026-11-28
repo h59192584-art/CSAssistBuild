@@ -191,6 +191,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("min_confidence",candidate.pid.minConfidence,0,1)||
        !pb("direction_brake",candidate.pid.directionBrake)||
        !pb("prediction_enabled",candidate.pid.predictionEnabled)||
+       !d("v3_kp_x",candidate.pid.v3.kpX,0.01,1.5)||!d("v3_kp_y",candidate.pid.v3.kpY,0.01,1.5)||
+       !d("v3_scale_x",candidate.pid.v3.scaleX,0.01,10)||!d("v3_scale_y",candidate.pid.v3.scaleY,0.01,10)||
+       !d("v3_latency_ms",candidate.pid.v3.latencyMs,0,200)||!d("v3_predict_ms",candidate.pid.v3.predictMs,0,60)||
+       !d("v3_gain_rate",candidate.pid.v3.gainRate,0.01,1)||!d("v3_max_step",candidate.pid.v3.maxStep,1,1000)||
+       !pb("v3_ff_x",candidate.pid.v3.ffX)||!pb("v3_ff_y",candidate.pid.v3.ffY)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||
        !d("max_prediction_ms",candidate.pid.maxPredictionMs,0,80)||
        !d("max_lead_px",candidate.pid.maxLeadPx,0,64)||
