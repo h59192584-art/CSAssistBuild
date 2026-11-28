@@ -550,6 +550,11 @@ public:
     uint64_t puzzleAccepted()const{return makcu_?makcu_->puzzleAccepted():0;}
     uint64_t puzzleWritten()const{return makcu_?makcu_->puzzleWritten():0;}
     uint64_t puzzleCancelled()const{return makcu_?makcu_->puzzleCancelled():0;}
+    uint64_t puzzleQueueDepth()const{return makcu_?makcu_->puzzleQueueDepth():0;}
+    uint64_t puzzleMaxQueueDepth()const{return makcu_?makcu_->puzzleMaxQueueDepth():0;}
+    uint64_t puzzleBackpressure()const{return makcu_?makcu_->puzzleBackpressure():0;}
+    uint64_t puzzleLateWrites()const{return makcu_?makcu_->puzzleLateWrites():0;}
+    double puzzleQueueWaitEmaMs()const{return makcu_?makcu_->puzzleQueueWaitEmaMs():0.0;}
     bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
     uint32_t makcuBaud()const{return makcu_?makcu_->baud():0;}
     bool outputFailed()const{return makcu_?makcu_->failed():false;}
