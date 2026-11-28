@@ -501,6 +501,7 @@ class Engine {
     std::thread runtimeConfigThread;
     std::filesystem::path runtimeConfigPath;
     CrosshairSettings runtimeCrosshairSettings{};
+    RuntimeClassHotkey runtimeDeviceOutputHotkey{};
     std::atomic<int> modelInputSize{416};
     int lastPidTargetClass=-1;
     double lastPidTargetX=0.0,lastPidTargetY=0.0;
@@ -587,6 +588,7 @@ class Engine {
                         base.roi=roi();
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
                         base.crosshairSampleHotkey={crosshairSampleHotkeyVk.load(std::memory_order_acquire),crosshairSampleHotkeyModifiers.load(std::memory_order_acquire)};
+                        base.deviceOutputHotkey=runtimeDeviceOutputHotkey;
                         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
@@ -1787,6 +1789,7 @@ public:
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
+        runtimeDeviceOutputHotkey=settings.deviceOutputHotkey;
         resourceGovernor.configure(settings.resource);
     }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
@@ -2401,7 +2404,7 @@ public:
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
             if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.4 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.4 | Crosshair not calibrated - press F8 for 1.5s sample | output suppressed");
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.4 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
             else swprintf_s(statusLabel,L"CSAssist V1.47.4 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
             swprintf_s(statusLabel,L"CSAssist V1.47.4 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
@@ -2454,6 +2457,7 @@ std::condition_variable globalHookInitCv;
 bool globalHookInitComplete=false;
 std::atomic<bool> globalPhysicalHotkeyDown{false};
 std::atomic<bool> mouseHotkeyPollerStop{false};
+std::atomic<bool> mouseHotkeyPollerAssistEnabled{false};
 std::thread mouseHotkeyPollerThread;
 HANDLE mouseHotkeyPollerStopEvent=nullptr;
 std::array<bool,256> globalKeyboardDown{};
@@ -2604,6 +2608,7 @@ void globalMouseHookThreadMain() {
 
 void stopMouseHotkeyPoller() {
     mouseHotkeyPollerStop.store(true,std::memory_order_release);
+    mouseHotkeyPollerAssistEnabled.store(false,std::memory_order_release);
     if(mouseHotkeyPollerStopEvent)SetEvent(mouseHotkeyPollerStopEvent);
     if(mouseHotkeyPollerThread.joinable())mouseHotkeyPollerThread.join();
     if(mouseHotkeyPollerStopEvent) {
@@ -2671,8 +2676,9 @@ void mouseHotkeyPollerMain() {
     bool lastDown=false;
     std::array<bool,7> lastClassDown{};
     bool lastCrosshairSampleDown=false;
+    int lastCrosshairSampleVk=-1,lastCrosshairSampleModifiers=-1;
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
-        if(isMouseHotkey()) {
+        if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)&&isMouseHotkey()) {
             const SHORT state=vk?GetAsyncKeyState(vk):0;
             const bool down=(state&0x8000)!=0; // high bit only: current physical down state
             if(engine)engine->noteAsyncPollSample(down);
@@ -2689,10 +2695,16 @@ void mouseHotkeyPollerMain() {
             const int currentModifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
             const int sampleVk=engine->crosshairSampleHotkeyVirtualKey();
             const int sampleModifiers=engine->crosshairSampleHotkeyModifierMask();
+            if(sampleVk!=lastCrosshairSampleVk||sampleModifiers!=lastCrosshairSampleModifiers) {
+                lastCrosshairSampleDown=false;
+                lastCrosshairSampleVk=sampleVk;
+                lastCrosshairSampleModifiers=sampleModifiers;
+            }
             const bool sampleComboDown=sampleVk>0&&currentModifiers==sampleModifiers&&
                 (GetAsyncKeyState(sampleVk)&0x8000)!=0;
             if(sampleComboDown&&!lastCrosshairSampleDown)engine->requestCrosshairSample();
             lastCrosshairSampleDown=sampleComboDown;
+            if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire))
             for(size_t i=0;i<lastClassDown.size();++i) {
                 const int classVk=engine->classHotkeyVirtualKey(i);
                 const int required=engine->classHotkeyModifierMask(i);
@@ -2717,9 +2729,10 @@ void mouseHotkeyPollerMain() {
         CloseHandle(timer);
     }
 }
-bool startMouseHotkeyPoller() {
+bool startMouseHotkeyPoller(bool assistControlsEnabled) {
     if(mouseHotkeyPollerThread.joinable())return false;
     mouseHotkeyPollerStop.store(false,std::memory_order_release);
+    mouseHotkeyPollerAssistEnabled.store(assistControlsEnabled,std::memory_order_release);
     mouseHotkeyPollerStopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!mouseHotkeyPollerStopEvent) {
         std::cerr<<"[INPUT] Could not create mouse hotkey poller stop event; Win32 error="<<GetLastError()<<std::endl;
@@ -2733,9 +2746,10 @@ bool startMouseHotkeyPoller() {
         throw;
     }
     std::cout<<"[INPUT] 1 ms GetAsyncKeyState poller active"
-             <<" | assist-source="<<(isMouseHotkey()?"mouse":"low-level keyboard hook")
-             <<" | class-toggle-hotkeys=ON"
-             <<" | assist-VK=0x"<<std::hex<<mouseHotkeyVirtualKey()<<std::dec<<std::endl;
+             <<" | crosshair-sample=ON"
+             <<" | assist-controls="<<(assistControlsEnabled?"ON":"OFF")
+             <<(assistControlsEnabled?(std::string(" | assist-source=")+(isMouseHotkey()?"mouse":"low-level keyboard hook")):std::string{})
+             <<std::endl;
     return true;
 }
 
@@ -3076,7 +3090,11 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
+        startupSettings.deviceOutputHotkey={};
         if(gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
+            startupSettings.deviceOutputHotkey={gAssistHotkey.vk,gAssistHotkey.requiredModifiers};
+            if(startupSettings.crosshairSampleHotkey.virtualKey==gAssistHotkey.vk)
+                throw std::runtime_error("Crosshair sample hotkey uses the same main key as the device-output hotkey");
             for(size_t i=0;i<startupSettings.classHotkeys.size();++i) {
                 const auto& key=startupSettings.classHotkeys[i];
                 if(key.virtualKey==gAssistHotkey.vk)
@@ -3175,8 +3193,6 @@ int wmain(int argc,wchar_t** argv) {
                 if(!rawReady)
                     std::cerr<<"[INPUT] Raw Input registration unavailable; continuing with async-state poller and LLHOOK diagnostics."<<std::endl;
             }
-            if(!startMouseHotkeyPoller())
-                throw std::runtime_error("Could not start the asynchronous hotkey poller.");
             if(isMouseHotkey()) {
                 if(hookReady)std::cout<<"[INPUT] Mouse assist control=ASYNC_POLL; class toggles use the same 1 ms poller."<<std::endl;
                 else std::cout<<"[INPUT] Mouse assist control=ASYNC_POLL; LLHOOK diagnostics unavailable; class toggles remain polled."<<std::endl;
@@ -3184,6 +3200,10 @@ int wmain(int argc,wchar_t** argv) {
                 std::cout<<"[INPUT] Keyboard assist control=LLHOOK; class toggles use the 1 ms poller."<<std::endl;
             }
         }
+        // Keep the configurable crosshair sampler available even when device output is disarmed.
+        // The poller also follows live crosshair-hotkey changes from runtime_params.ini.
+        if(!fixedReadOnly&&!startMouseHotkeyPoller(assistArm))
+            throw std::runtime_error("Could not start the global hotkey poller.");
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
