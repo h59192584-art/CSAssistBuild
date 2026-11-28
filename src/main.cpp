@@ -1080,8 +1080,9 @@ class Engine {
         if(stopping.load(std::memory_order_acquire))return;
         if(frameW<=0||frameH<=0||capturedAt<roiChangedAt||frameW>size.load()||frameH>size.load())return;
         // Reject an older asynchronous result before it can reset the new geometry.
-        {std::lock_guard<std::mutex> lock(mtx);if(capturedAt<lastDetectionFrameTime)return;}
-        if(controlFrameW!=frameW||controlFrameH!=frameH){
+        bool currentGeometry=false;
+        {std::lock_guard<std::mutex> lock(mtx);currentGeometry=capturedAt>=lastDetectionFrameTime;}
+        if(currentGeometry&&(controlFrameW!=frameW||controlFrameH!=frameH)){
             {std::lock_guard<std::mutex> lock(motionMtx);motionPredictor.reset();}
             {std::lock_guard<std::mutex> lock(targetSelectionMtx);lockedTargetClass=-1;lockedTargetAt={};}
             {std::lock_guard<std::mutex> lock(controlMtx);if(controlSender)controlSender->reset();hasLastPidTarget=false;}
@@ -1800,6 +1801,8 @@ public:
         if(next==size.load())return;
         roiChangedAt=Clock::now();size.store(next);
         controlFrameW=controlFrameH=0;
+        coordinateFrameW.store(0);coordinateFrameH.store(0);
+        assistActiveLeadX.store(0);assistActiveLeadY.store(0);assistPredictedLeadX.store(0);assistPredictedLeadY.store(0);
         {std::lock_guard<std::mutex> lock(motionMtx);motionPredictor.reset();}
         {std::lock_guard<std::mutex> lock(targetSelectionMtx);lockedTargetClass=-1;lockedTargetAt={};}
         {std::lock_guard<std::mutex> lock(controlMtx);if(controlSender)controlSender->reset();hasLastPidTarget=false;}
