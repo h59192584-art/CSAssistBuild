@@ -15,6 +15,7 @@
 struct PuzzlePoint { double timeMs{},dx{},dy{},multiplier{1}; };
 struct PuzzleTrajectory {
     double rate=1,scaleX=1,scaleY=1;
+    uint64_t revision=0;
     std::vector<PuzzlePoint> points;
 };
 inline PuzzleTrajectory loadPuzzleTrajectory(const std::filesystem::path& path) {
@@ -22,8 +23,15 @@ inline PuzzleTrajectory loadPuzzleTrajectory(const std::filesystem::path& path) 
     std::string magic;
     PuzzleTrajectory p;
     size_t count=0;
-    if(!(f>>magic>>p.rate>>p.scaleX>>p.scaleY>>count)||magic!="CSASSIST_TRAJECTORY_V1"||
-       !std::isfinite(p.rate)||p.rate<0.1||p.rate>1||
+    if(!(f>>magic))throw std::runtime_error("Invalid trajectory snapshot magic");
+    if(magic=="CSASSIST_TRAJECTORY_V2") {
+        if(!(f>>p.revision>>p.rate>>p.scaleX>>p.scaleY>>count)||p.revision==0)
+            throw std::runtime_error("Invalid trajectory snapshot V2 header");
+    } else if(magic=="CSASSIST_TRAJECTORY_V1") {
+        if(!(f>>p.rate>>p.scaleX>>p.scaleY>>count))
+            throw std::runtime_error("Invalid trajectory snapshot V1 header");
+    } else throw std::runtime_error("Unsupported trajectory snapshot version");
+    if(!std::isfinite(p.rate)||p.rate<0.1||p.rate>1||
        !std::isfinite(p.scaleX)||p.scaleX<0.1||p.scaleX>3||
        !std::isfinite(p.scaleY)||p.scaleY<0.1||p.scaleY>3||
        count==0||count>100000)throw std::runtime_error("Invalid trajectory snapshot header");
@@ -52,6 +60,13 @@ class PuzzlePlayback {
     bool ready_=false,held_=false,active_=false;
 public:
     explicit PuzzlePlayback(PuzzleTrajectory data):data_(std::move(data)){}
+    // Replace the immutable snapshot only while idle. Chord latch state is
+    // preserved, so saving while held never retriggers or changes a live path.
+    bool replaceData(PuzzleTrajectory data) {
+        if(active_||data.points.empty())return false;
+        data_=std::move(data);next_=0;rx_=ry_=startMs_=0.0;return true;
+    }
+    uint64_t revision()const{return data_.revision;}
     // Starts only after observing a neutral chord, then a new both-down edge.
     // Completion does not rearm while both buttons remain held.
     bool updateChord(bool both,bool allowed,double nowMs){
