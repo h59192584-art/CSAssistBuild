@@ -301,6 +301,7 @@ int main() {
     }
     // Runtime snapshot replacement is idle-only and preserves the chord latch.
     {
+        PuzzleStep step;
         PuzzleTrajectory original;original.revision=7;original.points={{0,1,0,1}};
         PuzzlePlayback play(original);
         check(!play.updateChord(true,true,0),"held-at-start chord remains unarmed");
