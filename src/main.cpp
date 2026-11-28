@@ -1837,6 +1837,12 @@ public:
             if(key.load(std::memory_order_acquire)!=0)return true;
         return false;
     }
+    int classHotkeyVirtualKey(size_t index) const {
+        return index<classHotkeyVirtualKeys.size()?classHotkeyVirtualKeys[index].load(std::memory_order_acquire):0;
+    }
+    int classHotkeyModifierMask(size_t index) const {
+        return index<classHotkeyModifiers.size()?classHotkeyModifiers[index].load(std::memory_order_acquire):0;
+    }
     bool toggleClassForHotkey(int vk,int modifiers) {
         if(vk<=0)return false;
         for(size_t i=0;i<classHotkeyVirtualKeys.size();++i) {
@@ -2525,10 +2531,6 @@ LRESULT CALLBACK GlobalLowLevelKeyboardProc(int code,WPARAM message,LPARAM data)
         const bool alt=modifierDown(VK_LMENU,VK_RMENU,VK_MENU);
         const int modifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
 
-        // Category toggles are edge-triggered and lock-free. They remain
-        // independent of the selected mouse/keyboard assist hotkey.
-        if(down&&!wasDown&&engine)engine->toggleClassForHotkey(vk,modifiers);
-
         if(gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
             const bool modifiersOk=((gAssistHotkey.requiredModifiers&1)==0||ctrl)&&
                 ((gAssistHotkey.requiredModifiers&2)==0||shift)&&
@@ -2559,8 +2561,7 @@ void globalMouseHookThreadMain() {
     globalHookThreadId.store(GetCurrentThreadId(),std::memory_order_release);
     HHOOK mouseHook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
     HHOOK keyboardHook=SetWindowsHookExW(WH_KEYBOARD_LL,GlobalLowLevelKeyboardProc,GetModuleHandleW(nullptr),0);
-    const bool selectedReady=(isMouseHotkey()?(mouseHook!=nullptr):(keyboardHook!=nullptr))&&
-        (!engine||!engine->hasClassHotkeys()||keyboardHook!=nullptr);
+    const bool selectedReady=isMouseHotkey()?(mouseHook!=nullptr):(keyboardHook!=nullptr);
     globalHookReady.store(selectedReady,std::memory_order_release);
     globalHookThreadRunning.store(selectedReady,std::memory_order_release);
     {
@@ -2657,14 +2658,32 @@ void mouseHotkeyPollerMain() {
     }
     const int vk=mouseHotkeyVirtualKey();
     bool lastDown=false;
+    std::array<bool,7> lastClassDown{};
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
-        const SHORT state=vk?GetAsyncKeyState(vk):0;
-        const bool down=(state&0x8000)!=0; // high bit only: current physical down state
-        if(engine)engine->noteAsyncPollSample(down);
-        if(down!=lastDown) {
-            if(engine)engine->noteAsyncPollEdge(down);
-            publishPhysicalHotkey(down,RmbInputSource::AsyncPoll);
-            lastDown=down;
+        if(isMouseHotkey()) {
+            const SHORT state=vk?GetAsyncKeyState(vk):0;
+            const bool down=(state&0x8000)!=0; // high bit only: current physical down state
+            if(engine)engine->noteAsyncPollSample(down);
+            if(down!=lastDown) {
+                if(engine)engine->noteAsyncPollEdge(down);
+                publishPhysicalHotkey(down,RmbInputSource::AsyncPoll);
+                lastDown=down;
+            }
+        }
+        if(engine) {
+            const bool ctrl=(GetAsyncKeyState(VK_LCONTROL)&0x8000)||(GetAsyncKeyState(VK_RCONTROL)&0x8000);
+            const bool shift=(GetAsyncKeyState(VK_LSHIFT)&0x8000)||(GetAsyncKeyState(VK_RSHIFT)&0x8000);
+            const bool alt=(GetAsyncKeyState(VK_LMENU)&0x8000)||(GetAsyncKeyState(VK_RMENU)&0x8000);
+            const int currentModifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
+            for(size_t i=0;i<lastClassDown.size();++i) {
+                const int classVk=engine->classHotkeyVirtualKey(i);
+                const int required=engine->classHotkeyModifierMask(i);
+                const bool comboDown=classVk>0&&currentModifiers==required&&
+                    (GetAsyncKeyState(classVk)&0x8000)!=0;
+                if(comboDown&&!lastClassDown[i])
+                    engine->toggleClassForHotkey(classVk,required);
+                lastClassDown[i]=comboDown;
+            }
         }
         if(timer&&mouseHotkeyPollerStopEvent) {
             HANDLE waits[2]={mouseHotkeyPollerStopEvent,timer};
@@ -2681,7 +2700,6 @@ void mouseHotkeyPollerMain() {
     }
 }
 bool startMouseHotkeyPoller() {
-    if(!isMouseHotkey())return true;
     if(mouseHotkeyPollerThread.joinable())return false;
     mouseHotkeyPollerStop.store(false,std::memory_order_release);
     mouseHotkeyPollerStopEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
@@ -2696,9 +2714,10 @@ bool startMouseHotkeyPoller() {
         mouseHotkeyPollerStopEvent=nullptr;
         throw;
     }
-    std::cout<<"[INPUT] Mouse hotkey control source: GetAsyncKeyState high-bit polling"
-             <<" (1 ms high-resolution timer when supported); Raw Input + LLHOOK are diagnostics only."
-             <<" | VK=0x"<<std::hex<<mouseHotkeyVirtualKey()<<std::dec<<std::endl;
+    std::cout<<"[INPUT] 1 ms GetAsyncKeyState poller active"
+             <<" | assist-source="<<(isMouseHotkey()?"mouse":"low-level keyboard hook")
+             <<" | class-toggle-hotkeys=ON"
+             <<" | assist-VK=0x"<<std::hex<<mouseHotkeyVirtualKey()<<std::dec<<std::endl;
     return true;
 }
 
@@ -3137,12 +3156,14 @@ int wmain(int argc,wchar_t** argv) {
                 const bool rawReady=registerGlobalRawMouse(window);
                 if(!rawReady)
                     std::cerr<<"[INPUT] Raw Input registration unavailable; continuing with async-state poller and LLHOOK diagnostics."<<std::endl;
-                if(!startMouseHotkeyPoller())
-                    throw std::runtime_error("Could not start the asynchronous mouse hotkey poller.");
-                if(hookReady)
-                    std::cout<<"[INPUT] Mouse hotkey control=ASYNC_POLL; Raw Input + LLHOOK are diagnostics."<<std::endl;
-                else
-                    std::cout<<"[INPUT] Mouse hotkey control=ASYNC_POLL; LLHOOK diagnostic unavailable."<<std::endl;
+            }
+            if(!startMouseHotkeyPoller())
+                throw std::runtime_error("Could not start the asynchronous hotkey poller.");
+            if(isMouseHotkey()) {
+                if(hookReady)std::cout<<"[INPUT] Mouse assist control=ASYNC_POLL; class toggles use the same 1 ms poller."<<std::endl;
+                else std::cout<<"[INPUT] Mouse assist control=ASYNC_POLL; LLHOOK diagnostics unavailable; class toggles remain polled."<<std::endl;
+            } else {
+                std::cout<<"[INPUT] Keyboard assist control=LLHOOK; class toggles use the 1 ms poller."<<std::endl;
             }
         }
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
