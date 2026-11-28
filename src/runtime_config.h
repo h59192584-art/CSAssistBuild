@@ -192,6 +192,9 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !pb("direction_brake",candidate.pid.directionBrake)||
        !pb("prediction_enabled",candidate.pid.predictionEnabled)||
        !pb("robust_observer_enabled",candidate.pid.robustObserverEnabled)||
+       !pb("active_lead_enabled",candidate.pid.activeLeadEnabled)||
+       !d("active_lead_ms",candidate.pid.activeLeadMs,0,20)||
+       !d("active_lead_max_px",candidate.pid.activeLeadMaxPx,0,12)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||
        !d("max_prediction_ms",candidate.pid.maxPredictionMs,0,80)||
        !d("max_lead_px",candidate.pid.maxLeadPx,0,64)||

@@ -303,6 +303,53 @@ int main() {
         check(std::abs(p.velocityX()-speed)<1e-9,"late frame cannot reset trusted velocity");
     }
 
+    // V1.47.8: independent intentional offset, direction confirmation, and bounded bonus.
+    {
+        PidSettings cfg;cfg.velocityAlpha=1;cfg.maxLeadPx=64;cfg.latencyCompMs=8;
+        cfg.activeLeadEnabled=true;cfg.activeLeadMs=8;cfg.activeLeadMaxPx=6;
+        PidSettings baseline=cfg;baseline.activeLeadEnabled=false;
+        TargetMotionPredictor a,b;auto t=std::chrono::steady_clock::time_point{};
+        for(int i=0;i<=20;++i){
+            auto at=t+std::chrono::milliseconds(10*i);
+            const auto x=a.update(5.0*i,0,at,10,0,cfg);
+            const auto y=b.update(5.0*i,0,at,10,0,baseline);
+            check(std::abs((x.first-y.first)-a.activeLeadX())<1e-9,"extra reference is separate from compensation");
+            check(std::abs(a.activeLeadY())<1e-9,"stationary axis has no extra reference");
+            if(i<3)check(a.activeLeadX()==0,"no active lead before confirmation");
+            if(i>=3)check(std::abs(a.activeLeadX()-4)<1e-9,"500 px/s with 8 ms yields 4 px bonus");
+        }
+        a.update(100,0,t+std::chrono::milliseconds(210),10,0,cfg);
+        check(a.activeLeadX()==0,"stop clears bonus immediately");
+        for(int i=22;i<=26;++i)a.update(100-5*(i-21),0,t+std::chrono::milliseconds(10*i),10,0,cfg);
+        check(a.activeLeadX()<0,"confirmed opposite motion gets opposite bonus");
+        a.expireIfStale(t+std::chrono::milliseconds(270),50);
+        check(a.activeLeadX()==0,"missing sample clears intentional reference");
+        a.update(70,0,t+std::chrono::milliseconds(280),10,0,cfg);
+        check(a.activeLeadX()==0,"reacquisition requires confirmation");
+    }
+    {
+        PidSettings cfg;cfg.velocityAlpha=1;cfg.maxLeadPx=64;cfg.activeLeadEnabled=true;
+        cfg.activeLeadMs=20;cfg.activeLeadMaxPx=3;
+        TargetMotionPredictor a;auto t=std::chrono::steady_clock::time_point{};
+        for(int i=0;i<=10;++i)a.update(10*i,0,t+std::chrono::milliseconds(10*i),10,0,cfg);
+        check(std::abs(a.activeLeadX()-3)<1e-9,"extra offset obeys independent cap");
+        a.update(90,0,t+std::chrono::milliseconds(110),10,0,cfg);
+        check(a.activeLeadX()==0,"reversal clears bonus immediately");
+        cfg.predictionEnabled=false;
+        a.update(80,0,t+std::chrono::milliseconds(120),10,0,cfg);
+        check(a.activeLeadX()==0,"disabled prediction clears bonus");
+    }
+    {
+        PidSettings cfg;cfg.deadzone=0;cfg.smooth=1;
+        BoundedPidAxis a;
+        for(int i=0;i<100;++i){
+            const double out=a.update(1,.01,0,1,.01,cfg,0,0,1,false,-4,true,.01,4);
+            check(std::abs(out)<1e-9,"integral does not oppose intentional reference at setpoint");
+        }
+        a.update(2,.01,0,0,.01,cfg,0,0,1,false,-4,true,.01,5);
+        check(std::abs(a.lastEffectiveDTerm())<1e-9,"changing bonus does not kick D");
+    }
+
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {

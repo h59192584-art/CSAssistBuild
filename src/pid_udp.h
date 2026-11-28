@@ -51,6 +51,9 @@ struct PidSettings {
     // motion over the observed frame age plus a small downstream-latency budget.
     bool predictionEnabled=true;
     bool robustObserverEnabled=true;
+    bool activeLeadEnabled=true;
+    double activeLeadMs=8.0; // extra horizon, not a measured delay
+    double activeLeadMaxPx=6.0; // independent bonus cap in normalized 416 coordinates
     double latencyCompMs=8.0; // unmeasured downstream delay reserve; capture age and measured dispatch are separate.
     double maxPredictionMs=35.0; // shared cap for capture-age plus output-delay horizon.
     double maxLeadPx=32.0; // default lead budget; runtime configuration can choose 0..64 px.
@@ -69,6 +72,7 @@ class BoundedPidAxis {
     double integral_=0.0;
     double previousError_=0.0;
     double previousFeedbackError_=0.0;
+    double previousActiveLead_=0.0;
     bool hasPreviousFeedback_=false;
     double previousOutput_=0.0;
     double filteredDerivative_=0.0;
@@ -83,6 +87,7 @@ public:
         integral_=0.0;
         previousError_=0.0;
         previousFeedbackError_=0.0;hasPreviousFeedback_=false;
+        previousActiveLead_=0.0;
         previousOutput_=0.0;
         filteredDerivative_=0.0;
         lastAdaptiveAlpha_=0.0;
@@ -98,7 +103,7 @@ public:
                   double motionAcceleration=0.0,double motionConfidence=0.0,
                   bool motionReversal=false,
                   double feedbackError=std::numeric_limits<double>::quiet_NaN(),
-                  bool feedbackValid=true,double feedbackDt=0.0) {
+                  bool feedbackValid=true,double feedbackDt=0.0,double activeLead=0.0) {
         if(!std::isfinite(error) || !std::isfinite(dt)) {
             reset();
             return 0.0;
@@ -155,7 +160,13 @@ public:
         };
 
         // Do not retain integral accumulated against the current error direction.
-        const double integralError=separateFeedback?feedbackError:error;
+        // Intentional reference offset is part of the I setpoint, not D.
+        // Drop accumulated bias when this mode enters/exits or changes sign.
+        if(!separateFeedback||!feedbackValid||!std::isfinite(activeLead))activeLead=0.0;
+        if((activeLead>0)!=(previousActiveLead_>0)||
+           (activeLead<0)!=(previousActiveLead_<0))integral_=0.0;
+        previousActiveLead_=activeLead;
+        const double integralError=separateFeedback?feedbackError+activeLead:error;
         if(feedbackValid&&integral_*integralError<0.0)integral_=0.0;
         const double candidateIntegral=feedbackValid?std::clamp(integral_+integralError*feedbackDt,-500.0,500.0):integral_;
         double base=kp*error+ki*candidateIntegral;
@@ -239,6 +250,9 @@ class TargetMotionPredictor {
     double lastOutputDelayHorizonMs_=0.0;
     double lastConfiguredLatencyMs_=0.0;
     double lastHorizonMs_=0.0;
+    double activeLeadX_=0.0,activeLeadY_=0.0;
+    double consistentMotionSec_=0.0,previousDirX_=0.0,previousDirY_=0.0;
+    void clearActiveLead(){activeLeadX_=activeLeadY_=0.0;consistentMotionSec_=0.0;previousDirX_=previousDirY_=0.0;}
     bool reversingX_=false,reversingY_=false;
     double motionConfidence_=0.0;
     std::chrono::steady_clock::time_point lastFrameAt_{};
@@ -256,6 +270,7 @@ public:
         lastOutputDelayHorizonMs_=0.0;
         lastConfiguredLatencyMs_=0.0;
         lastHorizonMs_=0.0;
+        clearActiveLead();
         reversingX_=reversingY_=false;
         motionConfidence_=0.0;
         lastFrameAt_={};
@@ -266,6 +281,7 @@ public:
     // so a later target cannot inherit stale velocity.
     bool expireIfStale(std::chrono::steady_clock::time_point frameAt,
                        double maxGapMs=50.0) {
+        clearActiveLead(); // no observation: require fresh direction confirmation
         if(!valid_ || frameAt<=lastFrameAt_) return false;
         const double gapMs=std::chrono::duration<double,std::milli>(
             frameAt-lastFrameAt_).count();
@@ -310,6 +326,7 @@ public:
         }
 
         if(valid_&&classId==classId_&&frameAt<=lastFrameAt_) {
+            clearActiveLead();
             lastRobustWeight_=0.0;motionConfidence_=0.0;
             reversingX_=reversingY_=false;
             return {lastX_,lastY_};
@@ -319,6 +336,7 @@ public:
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.050||jump>80.0) {
+            clearActiveLead();
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
             cvX_.reset(x);cvY_.reset(y);
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
@@ -346,6 +364,7 @@ public:
         // Ignore one implausible observation without advancing the anchor.
         // The extrapolation uses only the last trusted velocity estimate.
         if(innovation>hardGate) {
+            clearActiveLead();
             lastRobustWeight_=0.0;
             motionConfidence_=0.0;
             reversingX_=reversingY_=false;
@@ -409,7 +428,7 @@ public:
             0.10*boundedResidual,4.0,400.0);
         lastX_=x;lastY_=y;lastFrameAt_=frameAt;
 
-        if(!settings.predictionEnabled)return {x,y};
+        if(!settings.predictionEnabled){clearActiveLead();return {x,y};}
         double leadX=velocityX_*lastHorizonMs_/1000.0;
         double leadY=velocityY_*lastHorizonMs_/1000.0;
         // A confirmed one-sample reversal updates velocity immediately, but
@@ -424,7 +443,33 @@ public:
         if(leadLength>leadLimit&&leadLength>0.0) {
             const double scale=leadLimit/leadLength;leadX*=scale;leadY*=scale;
         }
-        return {x+leadX,y+leadY};
+        // Extra reference offset after baseline latency compensation.
+        // Requires fresh, consistent observed motion; never reuse a bonus on stop,
+        // reversal, rejected measurement, missing frame, or explicit zero cap.
+        activeLeadX_=activeLeadY_=0.0;
+        const double observedSpeed=std::hypot(measuredVelocityX,measuredVelocityY);
+        const double estimatedSpeed=std::hypot(velocityX_,velocityY_);
+        const bool enabled=settings.activeLeadEnabled&&settings.activeLeadMs>0.0&&
+            settings.activeLeadMaxPx>0.0&&leadLimit>0.0;
+        if(enabled&&dt<=0.030&&robustWeight>=0.85&&!reversingX_&&!reversingY_&&
+           observedSpeed>=120.0&&observedSpeed<=maxSpeed*1.25&&estimatedSpeed>=120.0&&
+           observedSpeed>=0.35*estimatedSpeed&&observedSpeed<=2.5*estimatedSpeed) {
+            const double dirX=measuredVelocityX/observedSpeed,dirY=measuredVelocityY/observedSpeed;
+            const double alignment=(dirX*velocityX_+dirY*velocityY_)/estimatedSpeed;
+            if(alignment>=0.85) {
+                if(consistentMotionSec_==0.0||dirX*previousDirX_+dirY*previousDirY_>=0.85)
+                    consistentMotionSec_=std::min(0.12,consistentMotionSec_+dt);
+                else consistentMotionSec_=dt;
+                previousDirX_=dirX;previousDirY_=dirY;
+                if(consistentMotionSec_>=0.025) {
+                    const double magnitude=std::min(std::clamp(settings.activeLeadMaxPx,0.0,12.0),
+                        std::min(estimatedSpeed,observedSpeed)*std::clamp(settings.activeLeadMs,0.0,20.0)/1000.0);
+                    activeLeadX_=magnitude*velocityX_/estimatedSpeed;
+                    activeLeadY_=magnitude*velocityY_/estimatedSpeed;
+                }
+            } else clearActiveLead();
+        } else clearActiveLead();
+        return {x+leadX+activeLeadX_,y+leadY+activeLeadY_};
     }
 
     double velocityX() const { return velocityX_; }
@@ -432,6 +477,8 @@ public:
     double accelerationX() const { return accelerationX_; }
     double accelerationY() const { return accelerationY_; }
     double lastHorizonMs() const { return lastHorizonMs_; }
+    double activeLeadX() const { return activeLeadX_; }
+    double activeLeadY() const { return activeLeadY_; }
     double lastFrameAgeHorizonMs() const { return lastFrameAgeHorizonMs_; }
     double lastOutputDelayHorizonMs() const { return lastOutputDelayHorizonMs_; }
     double lastConfiguredLatencyMs() const { return lastConfiguredLatencyMs_; }
@@ -550,7 +597,7 @@ public:
                        std::chrono::steady_clock::time_point sourceCapturedAt,
                        double feedbackX=std::numeric_limits<double>::quiet_NaN(),
                        double feedbackY=std::numeric_limits<double>::quiet_NaN(),
-                       bool feedbackValid=true) {
+                       bool feedbackValid=true,double activeLeadX=0.0,double activeLeadY=0.0) {
         using clock=std::chrono::steady_clock;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
            !std::isfinite(originX)||!std::isfinite(originY)) {
@@ -577,9 +624,9 @@ public:
 
         const double previousRawX=lastRawX_,previousRawY=lastRawY_;
         lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_,
-            motionState_.velocityX,motionState_.accelerationX,motionState_.confidence,motionState_.reversingX,feedbackX,feedbackValid,feedbackDt);
+            motionState_.velocityX,motionState_.accelerationX,motionState_.confidence,motionState_.reversingX,feedbackX,feedbackValid,feedbackDt,activeLeadX);
         lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_,
-            motionState_.velocityY,motionState_.accelerationY,motionState_.confidence,motionState_.reversingY,feedbackY,feedbackValid,feedbackDt);
+            motionState_.velocityY,motionState_.accelerationY,motionState_.confidence,motionState_.reversingY,feedbackY,feedbackValid,feedbackDt,activeLeadY);
         if(previousRawX*lastRawX_<-0.05)fractionalX_=0.0;
         if(previousRawY*lastRawY_<-0.05)fractionalY_=0.0;
 
@@ -639,6 +686,8 @@ public:
             settings_.derivativeFilterMs!=settings.derivativeFilterMs||
             settings_.predictionEnabled!=settings.predictionEnabled||
             settings_.robustObserverEnabled!=settings.robustObserverEnabled||
+            settings_.activeLeadEnabled!=settings.activeLeadEnabled||settings_.activeLeadMs!=settings.activeLeadMs||
+            settings_.activeLeadMaxPx!=settings.activeLeadMaxPx||
             settings_.latencyCompMs!=settings.latencyCompMs||settings_.maxPredictionMs!=settings.maxPredictionMs||
             settings_.maxLeadPx!=settings.maxLeadPx||settings_.velocityAlpha!=settings.velocityAlpha||
             settings_.maxTargetSpeed!=settings.maxTargetSpeed;

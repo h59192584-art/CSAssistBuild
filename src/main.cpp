@@ -435,6 +435,7 @@ class Engine {
     std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
     std::atomic<double> assistPidRawX{0.0},assistPidRawY{0.0};
     std::atomic<double> assistPredictedLeadX{0.0},assistPredictedLeadY{0.0};
+    std::atomic<double> assistActiveLeadX{0.0},assistActiveLeadY{0.0};
     std::atomic<double> assistTargetVelocityX{0.0},assistTargetVelocityY{0.0};
     std::atomic<double> assistPredictionHorizonMs{0.0},assistControlEnqueueMs{0.0};
     std::atomic<double> assistPredictionInnovationPx{0.0},assistPredictionRobustWeight{1.0};
@@ -1184,6 +1185,7 @@ class Engine {
 
                 std::optional<std::pair<double,double>> predictedAim;
                 MotionControlState motionState{};
+                double activeLeadX=0.0,activeLeadY=0.0;
                 if(isLatest && aim && previewAim) {
                     std::pair<double,double> predicted;
                     {
@@ -1193,6 +1195,9 @@ class Engine {
                         predicted=motionPredictor.update(previewAim->first,previewAim->second,
                             capturedAt,endAge,aimClass,cfg,dispatchLatencyMs);
                         motionState=motionPredictor.controlState();
+                        activeLeadX=motionPredictor.activeLeadX();activeLeadY=motionPredictor.activeLeadY();
+                        assistActiveLeadX.store(activeLeadX,std::memory_order_relaxed);
+                        assistActiveLeadY.store(activeLeadY,std::memory_order_relaxed);
                         assistTargetVelocityX.store(motionPredictor.velocityX(),std::memory_order_relaxed);
                         assistTargetVelocityY.store(motionPredictor.velocityY(),std::memory_order_relaxed);
                         assistPredictionHorizonMs.store(motionPredictor.lastHorizonMs(),std::memory_order_relaxed);
@@ -1223,6 +1228,8 @@ class Engine {
                         // class/track discontinuity when the next observation arrives.
                         motionPredictor.expireIfStale(capturedAt,50.0);
                     }
+                    assistActiveLeadX.store(0.0,std::memory_order_relaxed);
+                    assistActiveLeadY.store(0.0,std::memory_order_relaxed);
                     assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
                     assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
                     assistTargetVelocityX.store(0.0,std::memory_order_relaxed);
@@ -1311,7 +1318,7 @@ class Engine {
                             const auto controlStarted=Clock::now();
                             const bool feedbackValid=motionState.confidence>0.0;
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt,
-                                aimErrorX*scaleX,aimErrorY*scaleY,feedbackValid);
+                                aimErrorX*scaleX,aimErrorY*scaleY,feedbackValid,activeLeadX*scaleX,activeLeadY*scaleY);
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
@@ -2238,7 +2245,8 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
-                <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
+                <<" | ActiveLeadXY="<<assistActiveLeadX.load()<<","<<assistActiveLeadY.load()
+                 <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
                 <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
                 <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
@@ -2422,11 +2430,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V1.47.7 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V1.47.8 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3229,7 +3237,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.47.7] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.47.8] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
