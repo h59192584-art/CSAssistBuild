@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <thread>
 #include "latency_stats.h"
+#include "motion_fusion.h"
 
 #ifdef _WIN32
 class MakcuSerialSender {
@@ -40,10 +41,14 @@ class MakcuSerialSender {
     std::atomic<uint64_t> outputGeneration_{0};
     uint64_t pendingGeneration_=0; // protected by mtx_
     struct PuzzleMove { int x,y; uint64_t generation; std::chrono::steady_clock::time_point queued; };
+    static constexpr size_t PuzzleQueueCapacity=4096;
     std::deque<PuzzleMove> puzzleQueue_;
     std::atomic<bool> puzzleArmed_{false};
     std::atomic<uint64_t> puzzleGeneration_{0};
     std::atomic<uint64_t> puzzleAccepted_{0},puzzleWritten_{0},puzzleCancelled_{0};
+    std::atomic<uint64_t> puzzleQueueDepth_{0},puzzleMaxQueueDepth_{0};
+    std::atomic<uint64_t> puzzleBackpressure_{0},puzzleLateWrites_{0};
+    std::atomic<double> puzzleQueueWaitEmaMs_{0.0};
     bool puzzleValid(uint64_t gen) const {
         return puzzleArmed_.load(std::memory_order_acquire)&&
             gen==puzzleGeneration_.load(std::memory_order_acquire)&&
@@ -117,8 +122,9 @@ class MakcuSerialSender {
         return false;
     }
     void workerMain() {
+        BalancedMotionScheduler fusion;
         for(;;) {
-            int px=0,py=0,tx=0,ty=0;
+            int px=0,py=0;
             bool havePid=false,havePuzzle=false;
             uint64_t generation=0,puzzleGen=0;
             std::chrono::steady_clock::time_point queuedAt{},oldestFrameAt{},newestFrameAt{};
@@ -127,23 +133,29 @@ class MakcuSerialSender {
                 cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
                 if(stopping_) break;
                 const auto now=std::chrono::steady_clock::now();
-                if(pending_){
+                const bool hasPid=pending_;
+                const bool hasPuzzle=!puzzleQueue_.empty();
+                const auto source=fusion.choose(hasPid,hasPuzzle);
+                if(source==MotionOutputSource::Pid&&hasPid) {
                     px=pendingX_;py=pendingY_;generation=pendingGeneration_;
                     queuedAt=pendingAt_;oldestFrameAt=pendingOldestFrameAt_;newestFrameAt=pendingNewestFrameAt_;
                     pendingX_=pendingY_=0;pending_=false;
                     if(now-queuedAt>std::chrono::milliseconds(40))
                         expired_.fetch_add(1,std::memory_order_relaxed);
                     else havePid=(px!=0||py!=0);
-                }
-                if(!puzzleQueue_.empty()){
-                    auto p=puzzleQueue_.front();puzzleQueue_.pop_front();
-                    if(now-p.queued>std::chrono::milliseconds(40)||!puzzleValid(p.generation))
+                } else if(source==MotionOutputSource::Trajectory&&hasPuzzle) {
+                    auto p=std::move(puzzleQueue_.front());puzzleQueue_.pop_front();
+                    puzzleQueueDepth_.store(puzzleQueue_.size(),std::memory_order_relaxed);
+                    puzzleGen=p.generation;queuedAt=p.queued;px=p.x;py=p.y;
+                    if(!puzzleValid(puzzleGen))
                         puzzleCancelled_.fetch_add(1,std::memory_order_relaxed);
-                    else {tx=p.x;ty=p.y;puzzleGen=p.generation;havePuzzle=true;}
+                    else havePuzzle=true;
+                    cv_.notify_all();
                 }
             }
-            // Recheck each source independently. Releasing LMB does not
-            // invalidate an otherwise valid RMB/PID contribution.
+            // Recheck each source independently immediately before its own write.
+            // The two vectors are never summed, so opposite directions cannot
+            // erase one another into a single zero-length serial command.
             if(havePid&&(!armed_.load(std::memory_order_acquire)||
                 generation!=outputGeneration_.load(std::memory_order_acquire))){
                 havePid=false;cancelled_.fetch_add(1,std::memory_order_relaxed);
@@ -152,21 +164,30 @@ class MakcuSerialSender {
                 havePuzzle=false;puzzleCancelled_.fetch_add(1,std::memory_order_relaxed);
             }
             if(!havePid&&!havePuzzle)continue;
-            const int x=std::clamp((havePid?px:0)+(havePuzzle?tx:0),-32767,32767);
-            const int y=std::clamp((havePid?py:0)+(havePuzzle?ty:0),-32767,32767);
+            const int x=px,y=py;
             if(x==0&&y==0)continue;
             char cmd[64]{};
-            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
-            // Commands already handed to WriteFile cannot be recalled.
+            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\\r\\n",x,y);
             const auto writeStarted=std::chrono::steady_clock::now();
+            // A command already handed to WriteFile cannot be recalled.
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
+                cv_.notify_all();
                 break;
             }
             const auto writeCompleted=std::chrono::steady_clock::now();
-            if(havePuzzle)puzzleWritten_.fetch_add(1,std::memory_order_relaxed);
-            if(havePid){
+            if(havePuzzle) {
+                puzzleWritten_.fetch_add(1,std::memory_order_relaxed);
+                const double waitMs=std::chrono::duration<double,std::milli>(writeStarted-queuedAt).count();
+                double previous=puzzleQueueWaitEmaMs_.load(std::memory_order_relaxed);
+                for(;;) {
+                    const double next=previous<=0.0?waitMs:0.20*waitMs+0.80*previous;
+                    if(puzzleQueueWaitEmaMs_.compare_exchange_weak(previous,next,std::memory_order_relaxed,std::memory_order_relaxed))break;
+                }
+                if(waitMs>40.0)puzzleLateWrites_.fetch_add(1,std::memory_order_relaxed);
+            }
+            if(havePid) {
                 const double queueWaitMs=std::chrono::duration<double,std::milli>(writeStarted-queuedAt).count();
                 const double writeCallMs=std::chrono::duration<double,std::milli>(writeCompleted-writeStarted).count();
                 const double oldestAgeMs=oldestFrameAt.time_since_epoch().count()?std::chrono::duration<double,std::milli>(writeCompleted-oldestFrameAt).count():0.0;
@@ -174,7 +195,7 @@ class MakcuSerialSender {
                 timingStats_.record(queueWaitMs,writeCallMs,oldestAgeMs,newestAgeMs);
                 const double dispatchMs=queueWaitMs+writeCallMs;
                 double previous=dispatchLatencyEmaMs_.load(std::memory_order_relaxed);
-                for(;;){
+                for(;;) {
                     const double next=previous<=0.0?dispatchMs:0.20*dispatchMs+0.80*previous;
                     if(dispatchLatencyEmaMs_.compare_exchange_weak(previous,next,std::memory_order_relaxed,std::memory_order_relaxed))break;
                 }
@@ -264,20 +285,45 @@ public:
         const bool previous=puzzleArmed_.exchange(enabled,std::memory_order_acq_rel);
         if(previous==enabled)return;
         puzzleGeneration_.fetch_add(1,std::memory_order_acq_rel);
-        if(!enabled){std::lock_guard<std::mutex> lock(mtx_);puzzleCancelled_.fetch_add(puzzleQueue_.size(),std::memory_order_relaxed);puzzleQueue_.clear();}
+        if(!enabled) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            puzzleCancelled_.fetch_add(puzzleQueue_.size(),std::memory_order_relaxed);
+            puzzleQueue_.clear();
+            puzzleQueueDepth_.store(0,std::memory_order_relaxed);
+            cv_.notify_all();
+        }
     }
     bool sendPuzzleMove(int dx,int dy) {
         if(dx==0&&dy==0)return true;
         const auto gen=puzzleGeneration_.load(std::memory_order_acquire);
         if(!puzzleValid(gen))return false;
-        std::lock_guard<std::mutex> lock(mtx_);
-        if(stopping_||failed_.load(std::memory_order_relaxed)||!puzzleValid(gen)||puzzleQueue_.size()>=32)return false;
+        std::unique_lock<std::mutex> lock(mtx_);
+        bool backpressured=false;
+        while(!stopping_&&!failed_.load(std::memory_order_relaxed)&&
+              puzzleValid(gen)&&puzzleQueue_.size()>=PuzzleQueueCapacity) {
+            if(!backpressured) {
+                puzzleBackpressure_.fetch_add(1,std::memory_order_relaxed);
+                backpressured=true;
+            }
+            cv_.wait_for(lock,std::chrono::milliseconds(1));
+        }
+        if(stopping_||failed_.load(std::memory_order_relaxed)||!puzzleValid(gen))return false;
         puzzleQueue_.push_back({dx,dy,gen,std::chrono::steady_clock::now()});
-        puzzleAccepted_.fetch_add(1,std::memory_order_relaxed);cv_.notify_one();return true;
+        const uint64_t depth=puzzleQueue_.size();
+        puzzleQueueDepth_.store(depth,std::memory_order_relaxed);
+        uint64_t maximum=puzzleMaxQueueDepth_.load(std::memory_order_relaxed);
+        while(depth>maximum&&!puzzleMaxQueueDepth_.compare_exchange_weak(maximum,depth,std::memory_order_relaxed,std::memory_order_relaxed)){}
+        puzzleAccepted_.fetch_add(1,std::memory_order_relaxed);
+        cv_.notify_one();return true;
     }
     uint64_t puzzleAccepted()const{return puzzleAccepted_.load();}
     uint64_t puzzleWritten()const{return puzzleWritten_.load();}
     uint64_t puzzleCancelled()const{return puzzleCancelled_.load();}
+    uint64_t puzzleQueueDepth()const{return puzzleQueueDepth_.load();}
+    uint64_t puzzleMaxQueueDepth()const{return puzzleMaxQueueDepth_.load();}
+    uint64_t puzzleBackpressure()const{return puzzleBackpressure_.load();}
+    uint64_t puzzleLateWrites()const{return puzzleLateWrites_.load();}
+    double puzzleQueueWaitEmaMs()const{return puzzleQueueWaitEmaMs_.load();}
     uint32_t baud() const { return baud_; }
     std::string firmwareReply() const { return firmware_; }
     bool failed() const { return failed_.load(std::memory_order_acquire); }
@@ -302,6 +348,11 @@ public:
     uint64_t puzzleAccepted()const{return 0;}
     uint64_t puzzleWritten()const{return 0;}
     uint64_t puzzleCancelled()const{return 0;}
+    uint64_t puzzleQueueDepth()const{return 0;}
+    uint64_t puzzleMaxQueueDepth()const{return 0;}
+    uint64_t puzzleBackpressure()const{return 0;}
+    uint64_t puzzleLateWrites()const{return 0;}
+    double puzzleQueueWaitEmaMs()const{return 0.0;}
     bool sendMove(int,int) { return false; }
     uint32_t baud() const { return 0; }
     std::string firmwareReply() const { return {}; }
