@@ -21,6 +21,7 @@ struct RuntimeClassHotkey {
 struct RuntimeSettingsFile {
     PidSettings pid;
     std::array<RuntimeClassHotkey,7> classHotkeys{};
+    RuntimeClassHotkey crosshairSampleHotkey{0x77,0}; // default F8
     int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
@@ -211,6 +212,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        candidate.crosshair.vMin>candidate.crosshair.vMax) {
         error="Crosshair S/V minimum must not exceed maximum";return false;
     }
+    const auto sampleHotkeyIt=values.find("crosshair.sample_hotkey");
+    if(sampleHotkeyIt!=values.end()&&!parseClassHotkey(sampleHotkeyIt->second,candidate.crosshairSampleHotkey)) {
+        error="Invalid crosshair sample hotkey; use Ctrl/Shift/Alt + A-Z, 0-9, F1-F12 or navigation keys";
+        return false;
+    }
     for(size_t classId=0;classId<candidate.pid.classes.size();++classId) {
         auto& c=candidate.pid.classes[classId];
         const std::string prefix="classes.class"+std::to_string(classId)+"_";
@@ -225,6 +231,15 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
            !parseDouble(values,prefix+"y",c.yRatio,0,1)||
            !parseDouble(values,prefix+"confidence",c.minConfidence,0,1)) {
             error="Invalid class"+std::to_string(classId)+" value in runtime_params.ini";return false;
+        }
+    }
+    if(candidate.crosshairSampleHotkey.virtualKey) {
+        for(size_t i=0;i<candidate.classHotkeys.size();++i) {
+            const auto& key=candidate.classHotkeys[i];
+            if(key.virtualKey==candidate.crosshairSampleHotkey.virtualKey&&key.modifiers==candidate.crosshairSampleHotkey.modifiers) {
+                error="Crosshair sample hotkey conflicts with class"+std::to_string(i);
+                return false;
+            }
         }
     }
     for(size_t i=0;i<candidate.classHotkeys.size();++i) {
