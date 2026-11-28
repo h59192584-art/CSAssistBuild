@@ -211,13 +211,13 @@ not auto-fire, inspect game memory, or bypass anti-cheat.
 Example: `WGCMonitorROI.exe --assist-arm --assist-hotkey mouse-right --assist-hotkey-mode hold --udp-ip 192.168.77.2 --udp-port 46792`.
 Supported mouse hotkeys: `mouse-left`, `mouse-right`, `mouse-middle`, `mouse-x1`, `mouse-x2`. Supported keyboard hotkeys include `key-f1` through `key-f12`, `key-space`, `key-tab`, `key-shift`, `key-leftshift`, `key-ctrl`, `key-leftctrl`, `key-alt`, letters and digits. Chords use `+`, for example `key-ctrl+f9`, `key-ctrl+shift+f9`, or `key-alt+q`. The host GUI hotkey field is editable.
 
-Crosshair tracking is opt-in. Use `--crosshair-enable`; press F8 for the reference implementation's 1.5-second color sample. Colored and achromatic reticles are supported, but highly similar scene colors may still cause false matches. Review `crosshair_hsv.dat` and the live preview overlay. When tracking is enabled but no valid reticle is found, UDP control output is suppressed rather than assuming screen center.
+Crosshair tracking is opt-in. Use `--crosshair-enable`; press the configured sampling hotkey (default F8) for the 1.5-second color sample. Colored and achromatic reticles are supported, but highly similar scene colors may still cause false matches. Review `crosshair_hsv.dat` and the live preview overlay. When tracking is enabled but no valid reticle is found, UDP control output is suppressed rather than assuming screen center.
 
 V1.25 is an experimental build. Keep V1.24 as a rollback option and compare the same game scene, ROI, backend and frame cap before judging latency or tracking stability.
 
 ## V1.25 runtime caveats
 
-- F8 samples candidate reticle color from the central 41x41 pixels of the ROI for 1.5 seconds. Calibrate while the reticle is near the ROI center and before recoil moves it away; after calibration the tracker follows off-center movement. If the reticle is already outside that patch during sampling, do not enable crosshair-relative output until a valid sample is acquired.
+- The configured sample hotkey (default F8) samples candidate reticle color from the central 41x41 pixels of the ROI for 1.5 seconds. Calibrate while the reticle is near the ROI center and before recoil moves it away; after calibration the tracker follows off-center movement. If the reticle is already outside that patch during sampling, do not enable crosshair-relative output until a valid sample is acquired.
 - Raw Input is now registered only when the selected mouse low-level hook fails. A working keyboard hook no longer depends on mouse Raw Input registration.
 - Crosshair tracking is experimental and HSV matching can confuse similarly colored scene/UI elements. Verify the cyan observed-reticle overlay before enabling it for control.
 ## V1.26 MAKCU direct serial output
