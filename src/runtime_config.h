@@ -197,6 +197,16 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
     }
     if(candidate.resource.low>=candidate.resource.high) {error="GPU low threshold must be less than high threshold";return false;}
+    const auto sampleHotkeyIt=values.find("crosshair.sample_hotkey");
+    if(sampleHotkeyIt!=values.end()) {
+        RuntimeClassHotkey sampleHotkey;
+        if(!parseClassHotkey(sampleHotkeyIt->second,sampleHotkey)) {
+            error="Invalid crosshair sample hotkey; use Ctrl/Shift/Alt + A-Z, 0, 4-9, F1-F12 or navigation keys";
+            return false;
+        }
+        candidate.crosshair.sampleHotkeyVirtualKey=sampleHotkey.virtualKey;
+        candidate.crosshair.sampleHotkeyModifiers=sampleHotkey.modifiers;
+    }
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||
        candidate.crosshair.vMin>candidate.crosshair.vMax) {
         error="Crosshair S/V minimum must not exceed maximum";return false;
@@ -224,6 +234,16 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
             const auto& b=candidate.classHotkeys[j];
             if(a.virtualKey==b.virtualKey&&a.modifiers==b.modifiers) {
                 error="Duplicate class hotkey assigned to class"+std::to_string(i)+" and class"+std::to_string(j);
+                return false;
+            }
+        }
+    }
+    if(candidate.crosshair.sampleHotkeyVirtualKey) {
+        for(size_t i=0;i<candidate.classHotkeys.size();++i) {
+            const auto& key=candidate.classHotkeys[i];
+            if(key.virtualKey==candidate.crosshair.sampleHotkeyVirtualKey&&
+               key.modifiers==candidate.crosshair.sampleHotkeyModifiers) {
+                error="Crosshair sample hotkey conflicts with class"+std::to_string(i)+" hotkey";
                 return false;
             }
         }
