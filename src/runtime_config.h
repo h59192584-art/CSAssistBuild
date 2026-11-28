@@ -118,7 +118,7 @@ inline bool parseClassHotkey(std::string value,RuntimeClassHotkey& output) {
     else return false;
     if(candidate.virtualKey==0x1B||
        (candidate.virtualKey==0x73&&(candidate.modifiers&4))||
-       (candidate.virtualKey==0x2E&&candidate.modifiers==5))return false;
+       (candidate.virtualKey==0x2E&&(candidate.modifiers&5)==5))return false;
     output=candidate;return true;
 }
 }
