@@ -5,6 +5,7 @@
 #include <fstream>
 #include "../src/pid_udp.h"
 #include "../src/runtime_config.h"
+#include "../src/trajectory_puzzle.h"
 
 static void check(bool ok,const char* message) {
     if(!ok) {
@@ -258,6 +259,33 @@ int main() {
         {std::ofstream f(path,std::ios::binary|std::ios::trunc);f<<"\xef\xbb\xbf[global]\nroi=256\n";}
         check(loadRuntimeSettingsIni(path,base,loaded,error)&&loaded.roi==256,"accept UTF-8 BOM");
         std::error_code ec;std::filesystem::remove(path,ec);
+    }
+
+    // Deterministic clock: held chord, timing scale, signed fractional
+    // displacement, release cancellation, completion and new chord rearm.
+    {
+        PuzzleTrajectory data;
+        data.rate=0.5;data.scaleX=2;data.scaleY=0.5;
+        data.points={{0,0.25,1,1},{100,0.25,1,1},{200,-1,2,1}};
+        PuzzlePlayback play(data);
+        PuzzleStep step;
+        check(!play.updateChord(true,true,0),"already-held chord does not trigger");
+        check(!play.nextDue(0,step),"no move before a neutral chord");
+        play.updateChord(false,true,1);
+        check(play.updateChord(true,true,10),"new both-down edge triggers once");
+        check(play.nextDue(10,step)&&step.x==-1&&step.y==1,"direction/scale/fractional first step");
+        check(!play.nextDue(209,step),"rate scales absolute timestamps");
+        check(play.nextDue(210,step)&&step.x==0&&step.y==0,"fractional residual preserved");
+        play.updateChord(false,true,211);
+        check(!play.nextDue(1000,step)&&!play.active(),"either release cancels remainder");
+        check(play.updateChord(true,true,1200),"fresh chord starts from beginning");
+        check(play.nextDue(1200,step)&&step.x==-1,"restart resets fraction");
+        check(play.nextDue(1400,step)&&step.x==0,"second event at scaled time");
+        check(play.nextDue(1600,step)&&step.x==2&&step.y==1,"third scaled event");
+        check(!play.active()&&!play.updateChord(true,true,1700),"completion does not repeat on hold");
+        play.updateChord(false,true,1701);
+        check(play.updateChord(true,true,1800),"next chord re-arms");
+        play.cancel();check(!play.updateChord(true,true,1801)&&!play.active(),"ESC cancellation remains latched");
     }
 
     std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
