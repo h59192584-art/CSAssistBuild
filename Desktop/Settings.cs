@@ -25,6 +25,13 @@ namespace CSAssist.Desktop {
    foreach(var axis in new[]{"x","y"})foreach(var gain in new[]{"kp","ki","kd"})Num(p,gain+"_"+axis,gain.ToUpperInvariant()+" "+axis.ToUpperInvariant(),gain=="kp"?"0.12":"0",-1000,1000);
    Num(p,"deadzone","死区 (px)","1.5",0,416);Num(p,"max_move","最大步长 (0 不限)","0",0,32767);Num(p,"smooth","平滑","0.45",0,1);Num(p,"confidence","全局置信度","0.35",0,1);Num(p,"derivative_filter_ms","微分滤波 (ms)","8",1,100);Bool(p,"direction_brake","方向反转全状态重置（可选）",false,true,"误差符号改变时清除积分、微分和平滑历史；常规输出反向制动已默认启用，通常保持关闭");Bool(p,"prediction_enabled","速度预测补偿",true,true);Num(p,"latency_comp_ms","未测下游延迟 (ms)","8",0,80,false,true,"仅表示尚未测得的输出侧延迟储备；采集帧龄与 MAKCU 软件派发 EMA 分别计算，最终共同受最大预测时间限制；不是设备 ACK 或端到端延迟");Num(p,"max_prediction_ms","最大预测 (ms)","35",0,80);Num(p,"max_lead_px","最大提前 (px)","12",0,64);Num(p,"velocity_alpha","速度平滑","0.35",0.01,1);Num(p,"max_target_speed","最大目标速度","2500",50,10000);
    var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","启用",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);}
+   const string q="轨迹解谜";
+   Bool(q,"puzzle_enabled","启用轨迹解谜",false,false,"每次启动须主动启用；左右键同时按下，任一松开即取消");
+   Text(q,"puzzle_json","轨迹 JSON 文件","","选择 trajectory 格式的 JSON");
+   Text(q,"puzzle_process","限定前台进程名","hl.exe","填写实际游戏进程名；仅此前台窗口可启动轨迹");
+   Num(q,"puzzle_rate","时间速率","1",0.1,1,false,false,"0.5 表示播放耗时翻倍，不改变轨迹距离");
+   Num(q,"puzzle_scale_x","X 轴位移倍率","1",0.1,3,false,false);
+   Num(q,"puzzle_scale_y","Y 轴位移倍率","1",0.1,3,false,false);
    Bool(d,"assist_enabled","启用设备输出",false,false,"仅限自行控制的离线测试环境；每次启动需明确启用");Text(d,"hotkey","快捷键","mouse-right");Opt(d,"hotkey_mode","触发方式","hold","hold|toggle");Opt(d,"output_mode","输出方式","udp","udp|makcu");Text(d,"receiver_ip","副机 IPv4","192.168.77.2");Num(d,"port","UDP 端口","46792",1,65535,true,false);Text(d,"makcu_port","COM 端口","COM5");Opt(d,"makcu_baud","波特率","auto","auto|4000000|115200");
   }
   public static Dictionary<string,string> Defaults(string host){var d=Specs.ToDictionary(s=>s.Key,s=>s.Default);d["model"]=Path.Combine(host,"cs1.6-26s-416-fp16.onnx");return d;}
