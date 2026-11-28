@@ -1215,7 +1215,10 @@ class Engine {
                 } else if(isLatest) {
                     {
                         std::lock_guard<std::mutex> motionLock(motionMtx);
-                        motionPredictor.reset();
+                        // Preserve velocity through a brief detector dropout; the
+                        // predictor expires it after 50 ms or immediately on a
+                        // class/track discontinuity when the next observation arrives.
+                        motionPredictor.expireIfStale(capturedAt,50.0);
                     }
                     assistPredictedLeadX.store(0.0,std::memory_order_relaxed);
                     assistPredictedLeadY.store(0.0,std::memory_order_relaxed);
