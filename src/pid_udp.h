@@ -69,6 +69,9 @@ class BoundedPidAxis {
     double previousOutput_=0.0;
     double filteredDerivative_=0.0;
     double lastAdaptiveAlpha_=0.0;
+    double lastEffectiveDTerm_=0.0;
+    bool lastStableTracking_=false;
+    bool lastDTermLimited_=false;
     uint64_t reversalCount_=0;
     bool hasPrevious_=false;
 public:
@@ -78,6 +81,9 @@ public:
         previousOutput_=0.0;
         filteredDerivative_=0.0;
         lastAdaptiveAlpha_=0.0;
+        lastEffectiveDTerm_=0.0;
+        lastStableTracking_=false;
+        lastDTermLimited_=false;
         reversalCount_=0;
         hasPrevious_=false;
     }
@@ -105,10 +111,40 @@ public:
         const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
         filteredDerivative_ += derivativeAlpha*(derivativeRaw-filteredDerivative_);
 
+        const double confidence=std::clamp(motionConfidence,0.0,1.0);
+        const double errorScale=std::max(6.0,std::abs(error)*0.35);
+        const double velocityActivity=std::clamp(std::abs(motionVelocity)*dt/errorScale,0.0,1.0);
+        const double accelerationActivity=std::clamp(
+            std::abs(motionAcceleration)*dt*dt/2.0,0.0,1.0);
+        double motionActivity=std::max(velocityActivity,accelerationActivity);
+        if(motionReversal)motionActivity=std::max(motionActivity,0.85);
+
+        // V1.47.6: a confident, high-velocity, non-reversing track is a
+        // sustained pursuit case. Do not wait for a reversal before lifting
+        // the smoothing floor; this specifically removes steady-direction lag.
+        lastStableTracking_=confidence>=0.70&&!motionReversal&&velocityActivity>=0.35;
+        lastDTermLimited_=false;
+
+        // During stable pursuit, derivative damping may oppose P+I, but it
+        // must not cancel more than half of that tracking command or reverse it.
+        const double derivativeTerm=kd*filteredDerivative_;
+        auto boundedDerivative=[&](double base) {
+            if(lastStableTracking_&&base*derivativeTerm<0.0) {
+                const double limit=0.50*std::abs(base);
+                if(std::abs(derivativeTerm)>limit) {
+                    lastDTermLimited_=true;
+                    return std::copysign(limit,derivativeTerm);
+                }
+            }
+            return derivativeTerm;
+        };
+
         // Do not retain integral accumulated against the current error direction.
         if(integral_*error<0.0)integral_=0.0;
         const double candidateIntegral=std::clamp(integral_+error*dt,-500.0,500.0);
-        double raw=kp*error+ki*candidateIntegral+kd*filteredDerivative_;
+        double base=kp*error+ki*candidateIntegral;
+        double effectiveD=boundedDerivative(base);
+        double raw=base+effectiveD;
         if(!std::isfinite(raw)) {
             reset();
             return 0.0;
@@ -117,10 +153,13 @@ public:
         // Conditional integration: do not wind the integral further into saturation.
         if(settings.maxMove>0.0 &&
            ((raw>settings.maxMove && error>0.0) || (raw< -settings.maxMove && error<0.0))) {
-            raw=kp*error+ki*integral_+kd*filteredDerivative_;
+            base=kp*error+ki*integral_;
+            effectiveD=boundedDerivative(base);
+            raw=base+effectiveD;
         } else {
             integral_=candidateIntegral;
         }
+        lastEffectiveDTerm_=effectiveD;
 
         double commanded=raw;
         if(settings.maxMove>0.0)
@@ -133,17 +172,12 @@ public:
         const double userAlpha=std::clamp(settings.smooth,0.0,1.0);
         double alpha=(userAlpha>=1.0)?1.0:
             (userAlpha<=0.0?0.0:1.0-std::pow(1.0-userAlpha,dt/(1.0/60.0)));
-        const double confidence=std::clamp(motionConfidence,0.0,1.0);
         if(userAlpha>0.0&&userAlpha<1.0&&confidence>0.0) {
-            const double errorScale=std::max(6.0,std::abs(error)*0.35);
-            const double velocityActivity=std::clamp(std::abs(motionVelocity)*dt/errorScale,0.0,1.0);
-            const double accelerationActivity=std::clamp(
-                std::abs(motionAcceleration)*dt*dt/2.0,0.0,1.0);
-            double motionActivity=std::max(velocityActivity,accelerationActivity);
-            if(motionReversal)motionActivity=std::max(motionActivity,0.85);
             const double responseBoost=0.70*confidence*motionActivity;
             alpha+= (1.0-alpha)*responseBoost;
         }
+        if(lastStableTracking_&&userAlpha>0.0)
+            alpha=std::max(alpha,0.75);
 
         // Never blend an old-direction output into a new-direction command.
         // The output restarts from zero, while the normal alpha still limits
@@ -166,6 +200,9 @@ public:
     }
 
     double lastAdaptiveAlpha() const { return lastAdaptiveAlpha_; }
+    double lastEffectiveDTerm() const { return lastEffectiveDTerm_; }
+    bool lastStableTracking() const { return lastStableTracking_; }
+    bool lastDTermLimited() const { return lastDTermLimited_; }
     uint64_t reversalCount() const { return reversalCount_; }
 };
 
