@@ -1,3 +1,7 @@
+# CSAssist V1.47 — Trajectory Puzzle
+
+Based on V1.43.1. Adds JSON trajectory import, independent playback rate and axis scaling, preview, hold-to-run two-button trigger, and separately cancellable contributions to the existing MAKCU writer. See [V1.47 guide](V1.47-Guide.md). Original PID and prediction equations are unchanged. Simultaneous contributions may alter the actual path; hardware behavior is not established by CI.
+
 # CSAssist V1.43.1 — Adaptive Motion Control
 
 Based on V1.43.0. Couples the robust target-motion observer to motion-aware PID smoothing, adds prompt confidence-gated reversal response, separates capture age from downstream output-delay compensation, and logs the components needed for controlled A/B validation. See [V1.43.1 guide](V1.43.1-Guide.md). The V1.43.0 baseline remains available on its original branch.
