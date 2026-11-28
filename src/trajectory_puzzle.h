@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 // The desktop validates the JSON and writes a versioned, invariant-culture
 // numeric snapshot. This parser independently validates that snapshot.
