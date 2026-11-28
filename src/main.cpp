@@ -445,6 +445,9 @@ class Engine {
     std::atomic<double> assistMotionConfidence{0.0};
     std::atomic<bool> assistMotionReversalX{false},assistMotionReversalY{false};
     std::atomic<double> assistPidAdaptiveAlphaX{0.0},assistPidAdaptiveAlphaY{0.0};
+    std::atomic<double> assistPidEffectiveDX{0.0},assistPidEffectiveDY{0.0};
+    std::atomic<bool> assistPidStableX{false},assistPidStableY{false};
+    std::atomic<bool> assistPidDLimitedX{false},assistPidDLimitedY{false};
     std::atomic<uint64_t> assistPidReversalCount{0};
     std::atomic<int> assistLastDx{0},assistLastDy{0};
     std::atomic<uint64_t> assistRawMouseMessages{0},assistRawDownEvents{0},assistRawUpEvents{0};
@@ -1311,6 +1314,12 @@ class Engine {
                             assistPidRawY.store(controlSender->lastRawY(),std::memory_order_relaxed);
                             assistPidAdaptiveAlphaX.store(controlSender->lastAdaptiveAlphaX(),std::memory_order_relaxed);
                             assistPidAdaptiveAlphaY.store(controlSender->lastAdaptiveAlphaY(),std::memory_order_relaxed);
+                            assistPidEffectiveDX.store(controlSender->lastEffectiveDTermX(),std::memory_order_relaxed);
+                            assistPidEffectiveDY.store(controlSender->lastEffectiveDTermY(),std::memory_order_relaxed);
+                            assistPidStableX.store(controlSender->lastStableTrackingX(),std::memory_order_relaxed);
+                            assistPidStableY.store(controlSender->lastStableTrackingY(),std::memory_order_relaxed);
+                            assistPidDLimitedX.store(controlSender->lastDTermLimitedX(),std::memory_order_relaxed);
+                            assistPidDLimitedY.store(controlSender->lastDTermLimitedY(),std::memory_order_relaxed);
                             assistPidReversalCount.store(controlSender->pidReversalCount(),std::memory_order_relaxed);
                             assistLastDx.store(controlSender->lastDx(),std::memory_order_relaxed);
                             assistLastDy.store(controlSender->lastDy(),std::memory_order_relaxed);
@@ -2238,6 +2247,9 @@ public:
                 <<" | MotionConfidence="<<assistMotionConfidence.load()
                 <<" | MotionReversalXY="<<(assistMotionReversalX.load()?1:0)<<","<<(assistMotionReversalY.load()?1:0)
                 <<" | PIDAdaptiveAlphaXY="<<assistPidAdaptiveAlphaX.load()<<","<<assistPidAdaptiveAlphaY.load()
+                <<" | PIDStableTrackingXY="<<(assistPidStableX.load()?1:0)<<","<<(assistPidStableY.load()?1:0)
+                <<" | PIDDTermLimitedXY="<<(assistPidDLimitedX.load()?1:0)<<","<<(assistPidDLimitedY.load()?1:0)
+                <<" | PIDDTermEffectiveXY="<<assistPidEffectiveDX.load()<<","<<assistPidEffectiveDY.load()
                 <<" | PIDOutputReversals="<<assistPidReversalCount.load()
                 <<" | ControlEnqueueMs="<<assistControlEnqueueMs.load()
                 <<" | PIDKpXY="<<pidLogSettings.kpX<<","<<pidLogSettings.kpY
