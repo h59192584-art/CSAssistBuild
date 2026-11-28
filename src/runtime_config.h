@@ -206,7 +206,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         const std::string prefix="classes.class"+std::to_string(classId)+"_";
         const auto hotkeyIt=values.find(prefix+"hotkey");
         if(hotkeyIt!=values.end()&&!parseClassHotkey(hotkeyIt->second,candidate.classHotkeys[classId])) {
-            error="Invalid class"+std::to_string(classId)+" hotkey; use Ctrl/Shift/Alt + A-Z, 0-9, F1-F12 or navigation keys";
+            error="Invalid class"+std::to_string(classId)+" hotkey; use Ctrl/Shift/Alt + A-Z, 0, 4-9, F1-F12 or navigation keys";
             return false;
         }
         if(!parseBool(values,prefix+"enabled",c.enabled)||
