@@ -1,3 +1,7 @@
+# CSAssist V1.47.1 — Live trajectory reload and balanced shared output
+
+Based on V1.47 / V1.43.1. Adds revisioned atomic trajectory snapshots, next-chord hot reload, a 100000-point FIFO without the old 32-entry / 40 ms puzzle expiry, and 1:1 round-robin source-separated MAKCU output arbitration. PID and prediction calculations/default parameters are retained. The scheduler avoids software-side vector addition; it cannot guarantee the physical path when game feedback causes PID corrections to oppose the puzzle trajectory. See [V1.47.1 guide](V1.47.1-Guide.md).
+
 # CSAssist V1.47 — Trajectory Puzzle
 
 Based on V1.43.1. Adds JSON trajectory import, independent playback rate and axis scaling, preview, hold-to-run two-button trigger, and separately cancellable contributions to the existing MAKCU writer. See [V1.47 guide](V1.47-Guide.md). Original PID and prediction equations are unchanged. Simultaneous contributions may alter the actual path; hardware behavior is not established by CI.
