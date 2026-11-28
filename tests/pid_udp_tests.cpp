@@ -144,6 +144,52 @@ int main() {
               "trusted target reversal must be exposed to the PID motion context");
         check(predictor.velocityX()<0.0&&reversed.first<0.0,
               "observer velocity and predicted lead must change direction promptly");
+        check(std::abs(reversed.first+2.5)<1e-6,
+              "first prediction after a trusted reversal must be damped on the reversing axis");
+    }
+
+    // V1.47.5: the new default lead budget avoids the old 12 px saturation
+    // during fast, sustained motion while remaining bounded at 32 px.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=35.0;cfg.maxPredictionMs=35.0;
+        cfg.maxTargetSpeed=2500.0;
+        check(std::abs(cfg.maxLeadPx-32.0)<1e-9,
+              "default lead budget should be 32 px");
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(0.0,0.0,t0,0.0,0,cfg);
+        const auto point=predictor.update(25.0,0.0,
+            t0+std::chrono::milliseconds(10),0.0,0,cfg);
+        check(std::abs((point.first-25.0)-32.0)<1e-6,
+              "fast-motion lead should use the 32 px default cap, not 12 px");
+    }
+
+    // V1.47.5: one or two missed observations keep the trusted velocity;
+    // an extended gap expires it before a different target can inherit it.
+    {
+        PidSettings cfg;
+        cfg.velocityAlpha=1.0;cfg.latencyCompMs=0.0;cfg.maxPredictionMs=35.0;
+        cfg.maxLeadPx=0.0;
+        TargetMotionPredictor predictor;
+        const auto t0=std::chrono::steady_clock::time_point{};
+        predictor.update(0.0,0.0,t0,0.0,0,cfg);
+        predictor.update(5.0,0.0,t0+std::chrono::milliseconds(10),0.0,0,cfg);
+        check(std::abs(predictor.velocityX()-500.0)<1e-6,
+              "initial trusted velocity should be 500 px/s");
+        check(!predictor.expireIfStale(t0+std::chrono::milliseconds(30),50.0),
+              "brief no-target interval must retain the track");
+        check(std::abs(predictor.velocityX()-500.0)<1e-6,
+              "brief no-target interval must preserve velocity");
+        const auto reacquired=predictor.update(15.0,0.0,
+            t0+std::chrono::milliseconds(30),0.0,0,cfg);
+        check(std::abs(predictor.velocityX()-500.0)<1e-6&&
+              std::abs(reacquired.first-15.0)<1e-6,
+              "reacquisition after a short gap must preserve the continuous-motion estimate");
+        check(predictor.expireIfStale(t0+std::chrono::milliseconds(90),50.0),
+              "track must expire after the configured short-gap window");
+        check(std::abs(predictor.velocityX())<1e-9,
+              "expired track must not leak stale velocity into a new target");
     }
 
     // V1.43: one isolated detector jump must not inject a false velocity reversal.
