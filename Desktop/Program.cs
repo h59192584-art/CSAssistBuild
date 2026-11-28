@@ -124,7 +124,7 @@ namespace CSAssist.Desktop {
 
   }
   FrameworkElement Field(Spec s){
-   bool adjustable=s.Min.HasValue&&(s.Group=="控制参数"||s.Group.StartsWith("类别 / ")||s.Group=="轨迹解谜");
+   bool adjustable=s.Min.HasValue&&(s.Group=="控制参数"||s.Group.StartsWith("原生坐标 / ")||s.Group.StartsWith("类别 / ")||s.Group=="轨迹解谜");
    var g=new Grid{Margin=new Thickness(0,3,0,3)};
    g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(185)});
    g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
