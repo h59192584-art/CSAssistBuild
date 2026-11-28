@@ -2504,12 +2504,14 @@ LRESULT CALLBACK GlobalLowLevelMouseProc(int code,WPARAM message,LPARAM data) {
     return CallNextHookEx(nullptr,code,message,data);
 }
 LRESULT CALLBACK GlobalLowLevelKeyboardProc(int code,WPARAM message,LPARAM data) {
-    if(code==HC_ACTION && gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
+    if(code==HC_ACTION) {
         const auto* k=reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         const int vk=static_cast<int>(k->vkCode);
         const bool down=(message==WM_KEYDOWN||message==WM_SYSKEYDOWN);
         const bool up=(message==WM_KEYUP||message==WM_SYSKEYUP);
+        bool wasDown=false;
         if(vk>=0&&vk<static_cast<int>(globalKeyboardDown.size())) {
+            wasDown=globalKeyboardDown[static_cast<size_t>(vk)];
             if(down)globalKeyboardDown[static_cast<size_t>(vk)]=true;
             else if(up)globalKeyboardDown[static_cast<size_t>(vk)]=false;
         }
@@ -2521,23 +2523,31 @@ LRESULT CALLBACK GlobalLowLevelKeyboardProc(int code,WPARAM message,LPARAM data)
         const bool ctrl=modifierDown(VK_LCONTROL,VK_RCONTROL,VK_CONTROL);
         const bool shift=modifierDown(VK_LSHIFT,VK_RSHIFT,VK_SHIFT);
         const bool alt=modifierDown(VK_LMENU,VK_RMENU,VK_MENU);
-        const bool modifiersOk=((gAssistHotkey.requiredModifiers&1)==0||ctrl)&&
-            ((gAssistHotkey.requiredModifiers&2)==0||shift)&&
-            ((gAssistHotkey.requiredModifiers&4)==0||alt);
-        if(vk==gAssistHotkey.vk) {
-            if(down&&modifiersOk&&!globalKeyboardComboActive) {
-                globalKeyboardComboActive=true;
-                publishPhysicalHotkey(true,RmbInputSource::LowLevelHook);
-            } else if(up&&globalKeyboardComboActive) {
+        const int modifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
+
+        // Category toggles are edge-triggered and lock-free. They remain
+        // independent of the selected mouse/keyboard assist hotkey.
+        if(down&&!wasDown&&engine)engine->toggleClassForHotkey(vk,modifiers);
+
+        if(gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
+            const bool modifiersOk=((gAssistHotkey.requiredModifiers&1)==0||ctrl)&&
+                ((gAssistHotkey.requiredModifiers&2)==0||shift)&&
+                ((gAssistHotkey.requiredModifiers&4)==0||alt);
+            if(vk==gAssistHotkey.vk) {
+                if(down&&modifiersOk&&!globalKeyboardComboActive) {
+                    globalKeyboardComboActive=true;
+                    publishPhysicalHotkey(true,RmbInputSource::LowLevelHook);
+                } else if(up&&globalKeyboardComboActive) {
+                    globalKeyboardComboActive=false;
+                    publishPhysicalHotkey(false,RmbInputSource::LowLevelHook);
+                }
+            }
+            // Releasing a required modifier while the trigger key is still down
+            // must release the hold-mode hotkey immediately.
+            if(up&&globalKeyboardComboActive&&!modifiersOk&&vk!=gAssistHotkey.vk) {
                 globalKeyboardComboActive=false;
                 publishPhysicalHotkey(false,RmbInputSource::LowLevelHook);
             }
-        }
-        // Releasing a required modifier while the trigger key is still down
-        // must release the hold-mode hotkey immediately.
-        if(up&&globalKeyboardComboActive&&!modifiersOk&&vk!=gAssistHotkey.vk) {
-            globalKeyboardComboActive=false;
-            publishPhysicalHotkey(false,RmbInputSource::LowLevelHook);
         }
     }
     return CallNextHookEx(nullptr,code,message,data);
@@ -2549,7 +2559,8 @@ void globalMouseHookThreadMain() {
     globalHookThreadId.store(GetCurrentThreadId(),std::memory_order_release);
     HHOOK mouseHook=SetWindowsHookExW(WH_MOUSE_LL,GlobalLowLevelMouseProc,GetModuleHandleW(nullptr),0);
     HHOOK keyboardHook=SetWindowsHookExW(WH_KEYBOARD_LL,GlobalLowLevelKeyboardProc,GetModuleHandleW(nullptr),0);
-    const bool selectedReady=isMouseHotkey()?(mouseHook!=nullptr):(keyboardHook!=nullptr);
+    const bool selectedReady=(isMouseHotkey()?(mouseHook!=nullptr):(keyboardHook!=nullptr))&&
+        (!engine||!engine->hasClassHotkeys()||keyboardHook!=nullptr);
     globalHookReady.store(selectedReady,std::memory_order_release);
     globalHookThreadRunning.store(selectedReady,std::memory_order_release);
     {
@@ -2564,7 +2575,8 @@ void globalMouseHookThreadMain() {
         return;
     }
     std::cout<<"[INPUT] Global low-level mouse/keyboard hooks installed; selected="
-             <<(isMouseHotkey()?"mouse":"keyboard")<<std::endl;
+             <<(isMouseHotkey()?"mouse":"keyboard")
+             <<" | class-hotkeys="<<(engine&&engine->hasClassHotkeys()?"ON":"OFF")<<std::endl;
     while(GetMessageW(&msg,nullptr,0,0)>0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
