@@ -3061,8 +3061,8 @@ int wmain(int argc,wchar_t** argv) {
         if(gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
             for(size_t i=0;i<startupSettings.classHotkeys.size();++i) {
                 const auto& key=startupSettings.classHotkeys[i];
-                if(key.virtualKey==gAssistHotkey.vk&&key.modifiers==gAssistHotkey.requiredModifiers)
-                    throw std::runtime_error("Class "+std::to_string(i)+" hotkey conflicts with the device-output hotkey");
+                if(key.virtualKey==gAssistHotkey.vk)
+                    throw std::runtime_error("Class "+std::to_string(i)+" hotkey uses the same main key as the device-output hotkey");
             }
         }
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
