@@ -134,10 +134,10 @@ namespace CSAssist.Desktop {
    if(s.Bool)e=new CheckBox{VerticalAlignment=VerticalAlignment.Center,MinHeight=32,Content="启用 / 关闭",Foreground=Brushes.Black,Background=Brushes.White};
    else if(s.Options!=null)e=new ComboBox{MinHeight=34,ItemsSource=s.Options};
    else if(s.Key.StartsWith("class",StringComparison.Ordinal)&&s.Key.EndsWith("_hotkey",StringComparison.Ordinal)){
-    var box=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2),IsReadOnly=true,Background=Brushes.White,Tag="class-hotkey"};
-    box.ToolTip="点击此框后按下组合键；Esc / Backspace 清除。示例：Ctrl+F1、Shift+4。";
-    box.PreviewKeyDown+=(sender,args)=>CaptureClassHotkey(box,args);
-    e=box;
+    var hotkeyBox=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2),IsReadOnly=true,Background=Brushes.White,Tag="class-hotkey"};
+    hotkeyBox.ToolTip="点击此框后按下组合键；Esc / Backspace 清除。示例：Ctrl+F1、Shift+4。";
+    hotkeyBox.PreviewKeyDown+=(sender,args)=>CaptureClassHotkey(hotkeyBox,args);
+    e=hotkeyBox;
    }else e=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2)};
    e.ToolTip=string.IsNullOrEmpty(s.Tip)?(s.Live?"运行中可应用":"下次启动生效"):s.Tip;e.AutomationPropertiesName(s.Label);Grid.SetColumn(e,1);g.Children.Add(e);
    if(adjustable&&e is TextBox box){
