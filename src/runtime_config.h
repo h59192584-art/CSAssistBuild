@@ -194,13 +194,25 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !pb("robust_observer_enabled",candidate.pid.robustObserverEnabled)||
        !pb("active_lead_enabled",candidate.pid.activeLeadEnabled)||
        !d("active_lead_ms",candidate.pid.activeLeadMs,0,20)||
-       !d("active_lead_max_px",candidate.pid.activeLeadMaxPx,0,12)||
+       !d("active_lead_max_px",candidate.pid.activeLeadMaxPx,0,64)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||
        !d("max_prediction_ms",candidate.pid.maxPredictionMs,0,80)||
        !d("max_lead_px",candidate.pid.maxLeadPx,0,64)||
        !d("velocity_alpha",candidate.pid.velocityAlpha,0.01,1)||
        !d("max_target_speed",candidate.pid.maxTargetSpeed,50,10000)) {
         error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
+    }
+    // Optional profile fields inherit common values when omitted.
+    for(size_t index=0;index<candidate.pid.roiLeadProfiles.size();++index) {
+        const int sizes[]={256,320,416};
+        const std::string prefix="pid.roi"+std::to_string(sizes[index])+"_";
+        auto& p=candidate.pid.roiLeadProfiles[index];p=RoiLeadProfile{};
+        if(!parseDouble(values,prefix+"max_lead_px",p.maxLeadPx,0,64)||
+           !parseDouble(values,prefix+"active_lead_ms",p.activeLeadMs,0,20)||
+           !parseDouble(values,prefix+"active_lead_max_px",p.activeLeadMaxPx,0,64)||
+           !parseDouble(values,prefix+"max_target_speed",p.maxTargetSpeed,50,10000)) {
+            error="Invalid native ROI prediction profile: "+std::to_string(sizes[index]);return false;
+        }
     }
     if(candidate.resource.low>=candidate.resource.high) {error="GPU low threshold must be less than high threshold";return false;}
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||
