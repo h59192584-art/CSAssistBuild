@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include "../src/pid_udp.h"
+#include "../src/roi_coordinates.h"
 #include "../src/runtime_config.h"
 #include "../src/trajectory_puzzle.h"
 #include "../src/motion_fusion.h"
@@ -350,6 +351,38 @@ int main() {
         check(std::abs(a.lastEffectiveDTerm())<1e-9,"changing bonus does not kick D");
     }
 
+    // V1.47.9: direct native coordinate mapping and independent profiles.
+    {
+        for(int roi:{256,320,416})for(int model:{256,320,416}){
+            check(std::abs(modelCoordinateToRoi(model*.5f,1,model,roi)-roi*.5f)<1e-5,
+                "native center from model pixels");
+            check(std::abs(modelCoordinateToRoi(.25f,static_cast<float>(model),model,roi)-roi*.25f)<1e-5,
+                "native coordinate from normalized model output");
+            check(std::abs(modelCoordinateToRoi(static_cast<float>(model),1,model,roi)-roi)<1e-5,
+                "native box extent");
+        }
+        PidSettings cfg;
+        cfg.roiLeadProfiles[0]={10,4,16,1500};
+        cfg.roiLeadProfiles[1]={20,8,32,2000};
+        cfg.roiLeadProfiles[2]={30,12,64,3000};
+        check(nativeRoiSettings(cfg,256,256).activeLeadMaxPx==16&&
+              nativeRoiSettings(cfg,320,320).activeLeadMaxPx==32&&
+              nativeRoiSettings(cfg,416,416).activeLeadMaxPx==64,"separate ROI profiles");
+        check(nativeRoiSettings(cfg,320,320).maxLeadPx==20&&nativeRoiSettings(cfg,416,416).maxTargetSpeed==3000,
+              "native prediction profile selects all four fields");
+        check(nativeRoiSettings(cfg,512,512).activeLeadMaxPx==24&&nativeRoiProfileIndex(256,320)==-1,
+              "other geometry inherits common settings");
+        for(int roi:{256,320,416}){
+            PidSettings s; s.velocityAlpha=1;s.maxTargetSpeed=2500;s.activeLeadMs=20;s.activeLeadMaxPx=64;
+            TargetMotionPredictor a;auto t=std::chrono::steady_clock::time_point{};
+            for(int i=0;i<=5;++i)a.update(roi*.25+20*i,roi*.5,t+std::chrono::milliseconds(10*i),10,0,s);
+            check(std::abs(a.activeLeadX()-40.0)<1e-9,"same native speed has same 40 px offset across ROI sizes");
+            a.reset();
+            a.update(roi*.5,roi*.5,t+std::chrono::milliseconds(100),10,0,s);
+            check(a.activeLeadX()==0&&a.velocityX()==0,"geometry reset clears prediction history");
+        }
+    }
+
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {
@@ -376,12 +409,13 @@ int main() {
             std::ofstream f(path,std::ios::binary|std::ios::trunc);
             f<<"[global]\nrevision=42\nroi=320\ncrosshair_enabled=1\nidle_inference_fps=12\nactive_inference_fps=60\n"
              <<"[crosshair]\nmode=1\nsample_hotkey=CTRL+F8\nsearch_radius=42\nmin_pixels=5\nh_min=170\nh_max=10\ns_min=140\ns_max=255\nv_min=100\nv_max=255\nrgb_r=10\nrgb_g=220\nrgb_b=20\nrgb_tolerance=32\n"
-             <<"[pid]\nkp_x=0.4\nprediction_enabled=1\nlatency_comp_ms=6\n"
+             <<"[pid]\nkp_x=0.4\nprediction_enabled=1\nlatency_comp_ms=6\nroi256_active_lead_max_px=16\nroi320_active_lead_max_px=32\nroi416_active_lead_max_px=64\n"
              <<"[classes]\nclass2_enabled=1\nclass2_priority=3\nclass2_x=0.45\nclass2_y=0.6\nclass2_confidence=0.25\nclass2_hotkey=CTRL+F2\nclass3_hotkey=SHIFT+F3\n";
         }
         RuntimeSettingsFile base,loaded;std::string error;
         check(loadRuntimeSettingsIni(path,base,loaded,error),"valid runtime INI should load");
         check(loaded.revision==42,"Config revision should load");
+        check(nativeRoiSettings(loaded.pid,256,256).activeLeadMaxPx==16&&nativeRoiSettings(loaded.pid,320,320).activeLeadMaxPx==32&&nativeRoiSettings(loaded.pid,416,416).activeLeadMaxPx==64,"ROI caps load independently");
         check(loaded.roi==320&&loaded.crosshairEnabled,"ROI and crosshair live settings should load");
         check(loaded.idleInferenceFps==12&&loaded.activeInferenceFps==60,
               "idle/active inference FPS caps should load");
@@ -406,7 +440,7 @@ int main() {
         check(!loadRuntimeSettingsIni(path,deviceHotkeyBase,deviceHotkeyResult,deviceHotkeyError),
               "crosshair sample hotkey must not reuse the device-output main key, even with different modifiers");
         const auto original=loaded;
-        for(const char* invalid:{"[global]\nroi=256\nroi=320\n","[global]\nroi 256\n","roi=256\n","[resource]\nlow=95\nhigh=85\n","[classes]\nclass0_hotkey=ALT+F4\n","[classes]\nclass0_hotkey=F5\n","[classes]\nclass0_hotkey=CTRL+ALT+DELETE\n","[classes]\nclass0_hotkey=CTRL+F1\nclass1_hotkey=CTRL+F1\n","[crosshair]\nsample_hotkey=CTRL+F1\n[classes]\nclass0_hotkey=CTRL+F1\n"}) {
+        for(const char* invalid:{"[pid]\nroi320_active_lead_max_px=65\n","[global]\nroi=256\nroi=320\n","[global]\nroi 256\n","roi=256\n","[resource]\nlow=95\nhigh=85\n","[classes]\nclass0_hotkey=ALT+F4\n","[classes]\nclass0_hotkey=F5\n","[classes]\nclass0_hotkey=CTRL+ALT+DELETE\n","[classes]\nclass0_hotkey=CTRL+F1\nclass1_hotkey=CTRL+F1\n","[crosshair]\nsample_hotkey=CTRL+F1\n[classes]\nclass0_hotkey=CTRL+F1\n"}) {
             {std::ofstream f(path,std::ios::binary|std::ios::trunc);f<<invalid;}
             check(!loadRuntimeSettingsIni(path,base,loaded,error),"reject malformed/duplicate/inconsistent config");
             check(loaded.revision==original.revision&&loaded.roi==original.roi,"rejection preserves last valid snapshot");
