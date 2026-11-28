@@ -492,6 +492,10 @@ class Engine {
     std::deque<CrosshairSnapshot> crosshairSnapshots;
     std::mutex settingsMtx;
     PidSettings runtimePidSettings;
+    std::atomic<uint32_t> runtimeClassEnabledMask{0x03};
+    std::array<std::atomic<int>,7> classHotkeyVirtualKeys{};
+    std::array<std::atomic<int>,7> classHotkeyModifiers{};
+    std::atomic<uint64_t> classHotkeyToggleCount{0};
     std::thread runtimeConfigThread;
     std::filesystem::path runtimeConfigPath;
     CrosshairSettings runtimeCrosshairSettings{};
@@ -523,6 +527,15 @@ class Engine {
     PidSettings runtimeSettingsSnapshot() {
         std::lock_guard<std::mutex> lock(settingsMtx);
         return runtimePidSettings;
+    }
+    void configureClassHotkeys(const RuntimeSettingsFile& settings) {
+        uint32_t mask=0;
+        for(size_t i=0;i<settings.pid.classes.size();++i) {
+            if(settings.pid.classes[i].enabled)mask|=(1u<<i);
+            classHotkeyVirtualKeys[i].store(settings.classHotkeys[i].virtualKey,std::memory_order_release);
+            classHotkeyModifiers[i].store(settings.classHotkeys[i].modifiers,std::memory_order_release);
+        }
+        runtimeClassEnabledMask.store(mask,std::memory_order_release);
     }
     void setCrosshairEnabled(bool enabled) {
         {
@@ -583,6 +596,7 @@ class Engine {
                                 std::lock_guard<std::mutex> lock(settingsMtx);
                                 runtimePidSettings=next.pid;
                             }
+                            configureClassHotkeys(next);
                             idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
                             activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
                             {std::lock_guard<std::mutex> lock(inferenceRateMtx);resourceGovernor.configure(next.resource); }
@@ -1080,7 +1094,8 @@ class Engine {
                     for(const auto& det:results) {
                         if(det.classId<0||det.classId>=static_cast<int>(cfg.classes.size()))continue;
                         const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
-                        if(!classCfg.enabled)continue;
+                        const uint32_t enabledMask=runtimeClassEnabledMask.load(std::memory_order_acquire);
+                        if((enabledMask&(1u<<det.classId))==0)continue;
                         if(!std::isfinite(det.confidence)||
                            det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))continue;
                         const int priority=classCfg.priority;
@@ -1763,6 +1778,7 @@ public:
                  <<" | serial worker=ON"<<std::endl;
     }
     void configureRuntimeDefaults(const RuntimeSettingsFile& settings) {
+        configureClassHotkeys(settings);
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
@@ -1815,6 +1831,29 @@ public:
     }
     bool assistHotkeyIsHeld() const {
         return assistHotkeyDown.load(std::memory_order_acquire);
+    }
+    bool hasClassHotkeys() const {
+        for(const auto& key:classHotkeyVirtualKeys)
+            if(key.load(std::memory_order_acquire)!=0)return true;
+        return false;
+    }
+    bool toggleClassForHotkey(int vk,int modifiers) {
+        if(vk<=0)return false;
+        for(size_t i=0;i<classHotkeyVirtualKeys.size();++i) {
+            if(classHotkeyVirtualKeys[i].load(std::memory_order_acquire)==vk&&
+               classHotkeyModifiers[i].load(std::memory_order_acquire)==modifiers) {
+                runtimeClassEnabledMask.fetch_xor(1u<<i,std::memory_order_acq_rel);
+                classHotkeyToggleCount.fetch_add(1,std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+    uint32_t classEnabledMask() const {
+        return runtimeClassEnabledMask.load(std::memory_order_acquire);
+    }
+    uint64_t classHotkeyToggleCountValue() const {
+        return classHotkeyToggleCount.load(std::memory_order_relaxed);
     }
     // Lock-free hotkey state publication. Safe to call from WH_MOUSE_LL /
     // WH_KEYBOARD_LL callbacks: no mutex, logging, waits or serial I/O here.
@@ -2125,6 +2164,9 @@ public:
                 <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
                 <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
+                <<" | ClassEnabledMask="<<runtimeClassEnabledMask.load(std::memory_order_relaxed)
+                <<" | ClassHotkeyToggleCount="<<classHotkeyToggleCount.load(std::memory_order_relaxed)
+                <<" | ClassHotkeysConfigured="<<([&](){uint64_t n=0;for(const auto& k:classHotkeyVirtualKeys)if(k.load(std::memory_order_relaxed))++n;return n;})()
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | HotkeyToFirstOutputMs="<<assistHotkeyToFirstOutputMs.load()
                 <<" | CrosshairEnabled="<<(crosshairEnabled.load()?1:0)
