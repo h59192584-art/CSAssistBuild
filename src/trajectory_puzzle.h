@@ -10,8 +10,9 @@
 #include <vector>
 #include <utility>
 
-// The desktop validates the JSON and writes a versioned, invariant-culture
-// numeric snapshot. This parser independently validates that snapshot.
+// JSON convention in V1.47.3: dx > 0 moves RIGHT, dx < 0 moves LEFT.
+// dy > 0 remains DOWN and dy < 0 remains UP. The desktop validates the JSON
+// and writes a versioned, invariant-culture numeric snapshot.
 struct PuzzlePoint { double timeMs{},dx{},dy{},multiplier{1}; };
 struct PuzzleTrajectory {
     double rate=1,scaleX=1,scaleY=1;
@@ -83,7 +84,7 @@ public:
         if(!active_||next_>=data_.points.size())return false;
         const auto& p=data_.points[next_];
         if(nowMs-startMs_+1e-8 < p.timeMs/data_.rate)return false;
-        rx_-=p.dx*p.multiplier*data_.scaleX;
+        rx_+=p.dx*p.multiplier*data_.scaleX;
         ry_+=p.dy*p.multiplier*data_.scaleY;
         out.x=static_cast<int>(std::llround(rx_));out.y=static_cast<int>(std::llround(ry_));
         rx_-=out.x;ry_-=out.y;++next_;
