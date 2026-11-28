@@ -1,6 +1,10 @@
-# CSAssist V1.47.1 — runtime trajectory snapshots and balanced fusion
+# CSAssist V1.47.2 — per-class hotkeys, runtime trajectory updates and balanced fusion
 
-This branch builds on V1.47 and preserves the V1.43.1 PID/prediction parameter baseline. Trajectory JSON and scale changes are saved as atomic versioned snapshots and loaded at the next fresh two-button chord. The MAKCU writer uses a bounded backpressured trajectory queue and a 1:1 round-robin scheduler that sends PID and trajectory moves as separate serial commands rather than adding opposing vectors. See [V1.47.1 Guide](V1.47.1-Guide.md).
+V1.47.2 continues the V1.47.1 trajectory work and preserves the V1.43.1 PID / prediction parameter baseline. It adds independently configurable global hotkeys for the seven model classes. Hotkeys switch a class's participation in target selection at runtime; the YOLO model itself remains loaded and inference continues normally. Duplicate bindings, reserved application keys and conflicts with the device-output hotkey are rejected.
+
+Trajectory JSON and scale changes remain saved as atomic versioned snapshots and load on the next fresh two-button chord. The MAKCU writer uses a bounded backpressured trajectory queue and a 1:1 round-robin scheduler that sends PID and trajectory moves as separate serial commands rather than adding opposing vectors.
+
+See [V1.47.2 Guide](V1.47.2-Guide.md) for hotkey setup, runtime behavior, and build / test notes.
 
 # CSAssist V1.47 — Trajectory Puzzle
 
