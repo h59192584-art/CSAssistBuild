@@ -14,7 +14,7 @@ namespace CSAssist.Desktop {
   public static readonly JavaScriptSerializer Json=new JavaScriptSerializer{MaxJsonLength=4*1024*1024};
   public static readonly List<Spec> Specs=new List<Spec>();
   static void Opt(string g,string k,string l,string d,string choices,string tip="",bool live=false){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Options=choices.Split('|'),Tip=tip,Live=live});}
-  static void Text(string g,string k,string l,string d,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Tip=tip});}
+  static void Text(string g,string k,string l,string d,string tip="",bool live=false){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Tip=tip,Live=live});}
   static void Num(string g,string k,string l,string d,double lo,double hi,bool integer=false,bool live=true,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d,Min=lo,Max=hi,Int=integer,Live=live,Tip=tip});}
   static void Bool(string g,string k,string l,bool d,bool live=false,string tip=""){Specs.Add(new Spec{Group=g,Key=k,Label=l,Default=d?"true":"false",Bool=true,Live=live,Tip=tip});}
   static Settings(){
@@ -27,11 +27,11 @@ namespace CSAssist.Desktop {
    var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","启用",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);}
    const string q="轨迹解谜";
    Bool(q,"puzzle_enabled","启用轨迹解谜",false,false,"每次启动须主动启用；左右键同时按下，任一松开即取消");
-   Text(q,"puzzle_json","轨迹 JSON 文件","","选择 trajectory 格式的 JSON");
+   Text(q,"puzzle_json","轨迹 JSON 文件","","保存 / 应用后热更新；当前播放不打断，下一次双键触发生效",true);
    Text(q,"puzzle_process","限定前台进程名","hl.exe","填写实际游戏进程名；仅此前台窗口可启动轨迹");
-   Num(q,"puzzle_rate","时间速率","1",0.1,1,false,false,"0.5 表示播放耗时翻倍，不改变轨迹距离");
-   Num(q,"puzzle_scale_x","X 轴位移倍率","1",0.1,3,false,false);
-   Num(q,"puzzle_scale_y","Y 轴位移倍率","1",0.1,3,false,false);
+   Num(q,"puzzle_rate","时间速率","1",0.1,1,false,true,"0.5 表示播放耗时翻倍；保存后下一次双键触发生效");
+   Num(q,"puzzle_scale_x","X 轴位移倍率","1",0.1,3,false,true);
+   Num(q,"puzzle_scale_y","Y 轴位移倍率","1",0.1,3,false,true);
    Bool(d,"assist_enabled","启用设备输出",false,false,"仅限自行控制的离线测试环境；每次启动需明确启用");Text(d,"hotkey","快捷键","mouse-right");Opt(d,"hotkey_mode","触发方式","hold","hold|toggle");Opt(d,"output_mode","输出方式","udp","udp|makcu");Text(d,"receiver_ip","副机 IPv4","192.168.77.2");Num(d,"port","UDP 端口","46792",1,65535,true,false);Text(d,"makcu_port","COM 端口","COM5");Opt(d,"makcu_baud","波特率","auto","auto|4000000|115200");
   }
   public static Dictionary<string,string> Defaults(string host){var d=Specs.ToDictionary(s=>s.Key,s=>s.Default);d["model"]=Path.Combine(host,"cs1.6-26s-416-fp16.onnx");return d;}
