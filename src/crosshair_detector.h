@@ -15,13 +15,15 @@
 #include <vector>
 
 struct CrosshairSettings {
-    // 0 = sampled HSV (F8), 1 = manual HSV range, 2 = manual RGB distance.
+    // 0 = sampled HSV (configurable hotkey), 1 = manual HSV range, 2 = manual RGB distance.
     int colorMode=0;
     int searchRadius=36;
     int minPixels=3;
     int hMin=0,hMax=179,sMin=100,sMax=255,vMin=100,vMax=255;
     int rgbR=0,rgbG=255,rgbB=0;
     int rgbTolerance=45;
+    int sampleHotkeyVirtualKey=VK_F8;
+    int sampleHotkeyModifiers=0; // bit 0=Ctrl, bit 1=Shift, bit 2=Alt
 };
 
 class CrosshairTracker {
@@ -96,7 +98,7 @@ class CrosshairTracker {
     void beginSample() {
         sampling_=true;sampleStart_=std::chrono::steady_clock::now();
         sampleB_=sampleG_=sampleR_=sampleCount_=0;
-        std::cout<<"[CROSSHAIR] F8 sampling started; keep the reticle in the center patch for 1.5s."<<std::endl;
+        std::cout<<"[CROSSHAIR] Configured sampling hotkey pressed; keep the reticle in the center patch for 1.5s."<<std::endl;
     }
     void updateSample(const uint8_t* pixels,int w,int h,int channels) {
         int bestScore=-100000,bestB=0,bestG=0,bestR=0;
@@ -114,7 +116,7 @@ class CrosshairTracker {
         if(bestScore>=0){sampleB_+=bestB;sampleG_+=bestG;sampleR_+=bestR;++sampleCount_;}
         if(std::chrono::steady_clock::now()-sampleStart_<std::chrono::milliseconds(1500))return;
         sampling_=false;
-        if(sampleCount_==0){std::cerr<<"[CROSSHAIR] F8 sample failed: no suitable pixels near ROI center."<<std::endl;return;}
+        if(sampleCount_==0){std::cerr<<"[CROSSHAIR] Color sample failed: no suitable pixels near ROI center."<<std::endl;return;}
         sample_=bgrToHsv(static_cast<int>(sampleB_/sampleCount_),
             static_cast<int>(sampleG_/sampleCount_),static_cast<int>(sampleR_/sampleCount_));
         settings_.colorMode=0;
@@ -134,7 +136,13 @@ class CrosshairTracker {
     void updateCore(const uint8_t* pixels,int w,int h,int channels,double& outX,double& outY) {
         outX=w*0.5;outY=h*0.5;
         if(!enabled_||!pixels||w<=0||h<=0||(channels!=3&&channels!=4))return;
-        const bool keyDown=(GetAsyncKeyState(VK_F8)&0x8000)!=0;
+        const bool ctrl=(GetAsyncKeyState(VK_LCONTROL)&0x8000)||(GetAsyncKeyState(VK_RCONTROL)&0x8000);
+        const bool shift=(GetAsyncKeyState(VK_LSHIFT)&0x8000)||(GetAsyncKeyState(VK_RSHIFT)&0x8000);
+        const bool alt=(GetAsyncKeyState(VK_LMENU)&0x8000)||(GetAsyncKeyState(VK_RMENU)&0x8000);
+        const int modifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
+        const bool keyDown=settings_.sampleHotkeyVirtualKey>0&&
+            modifiers==settings_.sampleHotkeyModifiers&&
+            (GetAsyncKeyState(settings_.sampleHotkeyVirtualKey)&0x8000)!=0;
         if(keyDown&&!sampleKeyWasDown_&&settings_.colorMode==0)beginSample();
         sampleKeyWasDown_=keyDown;
         if(sampling_){updateSample(pixels,w,h,channels);if(sampling_)return;}
@@ -256,8 +264,11 @@ public:
             next.minPixels!=settings_.minPixels||next.hMin!=settings_.hMin||next.hMax!=settings_.hMax||
             next.sMin!=settings_.sMin||next.sMax!=settings_.sMax||next.vMin!=settings_.vMin||
             next.vMax!=settings_.vMax||next.rgbR!=settings_.rgbR||next.rgbG!=settings_.rgbG||
-            next.rgbB!=settings_.rgbB||next.rgbTolerance!=settings_.rgbTolerance;
+            next.rgbB!=settings_.rgbB||next.rgbTolerance!=settings_.rgbTolerance||
+            next.sampleHotkeyVirtualKey!=settings_.sampleHotkeyVirtualKey||
+            next.sampleHotkeyModifiers!=settings_.sampleHotkeyModifiers;
         settings_=next;
+        if(changed){sampleKeyWasDown_=false;sampling_=false;}
         if(settings_.colorMode!=0)configured_=true;
         else if(!sample_.s&&!sample_.v)configured_=false;
         if(changed)resetTracking();
