@@ -29,6 +29,12 @@ struct ClassAimSettings {
     double minConfidence=0.35;
 };
 
+struct RoiLeadProfile {
+    double maxLeadPx=-1.0,activeLeadMs=-1.0,activeLeadMaxPx=-1.0,maxTargetSpeed=-1.0;
+};
+inline int nativeRoiProfileIndex(int w,int h) {
+    return w!=h?-1:w==256?0:w==320?1:w==416?2:-1;
+}
 struct PidSettings {
     double kpX=0.12,kiX=0.0,kdX=0.0;
     double kpY=0.12,kiY=0.0,kdY=0.0;
@@ -53,13 +59,25 @@ struct PidSettings {
     bool robustObserverEnabled=true;
     bool activeLeadEnabled=true;
     double activeLeadMs=8.0; // extra horizon, not a measured delay
-    double activeLeadMaxPx=6.0; // independent bonus cap in normalized 416 coordinates
+    double activeLeadMaxPx=24.0; // independent cap in actual ROI pixels
+    std::array<RoiLeadProfile,3> roiLeadProfiles{};
     double latencyCompMs=8.0; // unmeasured downstream delay reserve; capture age and measured dispatch are separate.
     double maxPredictionMs=35.0; // shared cap for capture-age plus output-delay horizon.
     double maxLeadPx=32.0; // default lead budget; runtime configuration can choose 0..64 px.
     double velocityAlpha=0.35; // EMA alpha at a 10 ms / 100 Hz reference interval.
     double maxTargetSpeed=2500.0;
 };
+inline PidSettings nativeRoiSettings(PidSettings settings,int w,int h) {
+    const int index=nativeRoiProfileIndex(w,h);
+    if(index>=0){
+        const auto& p=settings.roiLeadProfiles[static_cast<size_t>(index)];
+        if(p.maxLeadPx>=0.0)settings.maxLeadPx=p.maxLeadPx;
+        if(p.activeLeadMs>=0.0)settings.activeLeadMs=p.activeLeadMs;
+        if(p.activeLeadMaxPx>=0.0)settings.activeLeadMaxPx=p.activeLeadMaxPx;
+        if(p.maxTargetSpeed>=0.0)settings.maxTargetSpeed=p.maxTargetSpeed;
+    }
+    return settings;
+}
 
 struct MotionControlState {
     double velocityX=0.0,velocityY=0.0;             // screen pixels per second
@@ -462,7 +480,7 @@ public:
                 else consistentMotionSec_=dt;
                 previousDirX_=dirX;previousDirY_=dirY;
                 if(consistentMotionSec_>=0.025) {
-                    const double magnitude=std::min(std::clamp(settings.activeLeadMaxPx,0.0,12.0),
+                    const double magnitude=std::min(std::clamp(settings.activeLeadMaxPx,0.0,64.0),
                         std::min(estimatedSpeed,observedSpeed)*std::clamp(settings.activeLeadMs,0.0,20.0)/1000.0);
                     activeLeadX_=magnitude*velocityX_/estimatedSpeed;
                     activeLeadY_=magnitude*velocityY_/estimatedSpeed;
