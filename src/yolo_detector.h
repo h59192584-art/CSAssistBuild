@@ -1,4 +1,5 @@
 #pragma once
+#include "roi_coordinates.h"
 #define NOMINMAX
 #include <onnxruntime_cxx_api.h>
 #include <onnxruntime_c_api.h>
@@ -254,7 +255,6 @@ public:
         std::copy_n(values,6,stats.rawRow0.begin());
         stats.outputAbsMax=outputAbsMax;
         const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
-        const float toCanonical=416.0f/static_cast<float>(inputSize_);
         float topScore=0.0f;
         detections.reserve(32);
         // YOLO26 end-to-end export: each row is [x1,y1,x2,y2,score,class].
@@ -266,15 +266,15 @@ public:
             topScore=std::max(topScore,score);
             if(score<confidenceThreshold_)continue;
             int cls=static_cast<int>(std::lround(row[5]));
-            float x1=row[0]*coordinateScale*toCanonical;
-            float y1=row[1]*coordinateScale*toCanonical;
-            float x2=row[2]*coordinateScale*toCanonical;
-            float y2=row[3]*coordinateScale*toCanonical;
+            float x1=modelCoordinateToRoi(row[0],coordinateScale,inputSize_,width);
+            float y1=modelCoordinateToRoi(row[1],coordinateScale,inputSize_,height);
+            float x2=modelCoordinateToRoi(row[2],coordinateScale,inputSize_,width);
+            float y2=modelCoordinateToRoi(row[3],coordinateScale,inputSize_,height);
             if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,416.0f);
-            y1=std::clamp(y1,0.0f,416.0f);
-            x2=std::clamp(x2,0.0f,416.0f);
-            y2=std::clamp(y2,0.0f,416.0f);
+            x1=std::clamp(x1,0.0f,static_cast<float>(width));
+            y1=std::clamp(y1,0.0f,static_cast<float>(height));
+            x2=std::clamp(x2,0.0f,static_cast<float>(width));
+            y2=std::clamp(y2,0.0f,static_cast<float>(height));
             if(x2<=x1||y2<=y1)continue;
             detections.push_back({x1,y1,x2,y2,score,cls});
         }
