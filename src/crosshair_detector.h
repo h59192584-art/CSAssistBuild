@@ -32,7 +32,7 @@ class CrosshairTracker {
     std::filesystem::path configPath_;
     CrosshairSettings settings_{};
     bool enabled_=false,configured_=false,tracking_=false,hasAnchor_=false;
-    bool sampleKeyWasDown_=false,sampling_=false;
+    bool sampleRequested_=false,sampling_=false;
     std::chrono::steady_clock::time_point sampleStart_{};
     uint64_t sampleB_=0,sampleG_=0,sampleR_=0,sampleCount_=0;
     HSV sample_{};
@@ -275,9 +275,9 @@ public:
     }
     const CrosshairSettings& settings() const { return settings_; }
     void setEnabled(bool enabled) {
-        enabled_=enabled;sampling_=false;sampleKeyWasDown_=false;resetTracking();
+        enabled_=enabled;sampling_=false;sampleRequested_=false;resetTracking();
     }
-    void reset() { resetTracking(); }
+    void reset() { resetTracking(); }\n    void requestSample() { if(enabled_&&settings_.colorMode==0&&!sampling_)sampleRequested_=true; }
     void update(const uint8_t* bgr,int w,int h,double& outX,double& outY) { updateCore(bgr,w,h,3,outX,outY); }
     void updateBgra(const uint8_t* bgra,int w,int h,double& outX,double& outY) { updateCore(bgra,w,h,4,outX,outY); }
     bool tracking() const { return tracking_; }
