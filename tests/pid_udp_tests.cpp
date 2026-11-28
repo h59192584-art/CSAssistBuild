@@ -252,6 +252,33 @@ int main() {
               "adaptive alpha must increase with confident motion/reversal context");
     }
 
+    // V1.47.6: stable same-direction pursuit gets a response floor even
+    // without a reversal event; this addresses the low alpha seen in the 64 px run.
+    {
+        PidSettings cfg;cfg.deadzone=0.0;cfg.smooth=0.45;
+        cfg.derivativeFilterMs=8.0;cfg.directionBrake=false;
+        BoundedPidAxis stable;
+        stable.update(40.0,0.01,0.52,0.81,0.011,cfg,1800.0,0.0,1.0,false);
+        check(stable.lastStableTracking(),
+              "high-confidence non-reversing high-speed motion should enter stable tracking mode");
+        check(stable.lastAdaptiveAlpha()>=0.75,
+              "stable tracking response alpha must have a 0.75 floor");
+
+        // A large negative derivative may damp a positive P+I command, but
+        // stable tracking must not allow it to reverse that command.
+        BoundedPidAxis damping;
+        damping.update(20.0,0.01,0.52,0.81,0.011,cfg,1800.0,0.0,1.0,false);
+        const double second=damping.update(10.0,0.01,0.52,0.81,0.011,cfg,
+                                           1800.0,0.0,1.0,false);
+        const double base=0.52*10.0+0.81*0.30;
+        check(damping.lastDTermLimited(),
+              "opposing derivative must be limited during stable high-speed pursuit");
+        check(std::abs(damping.lastEffectiveDTerm()+0.50*base)<1e-6,
+              "opposing derivative must be bounded to half of the P+I command");
+        check(second>0.0,
+              "derivative damping must not reverse the stable tracking command");
+    }
+
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {
