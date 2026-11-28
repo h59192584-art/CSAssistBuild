@@ -341,10 +341,12 @@ class Engine {
     std::thread puzzleThread;
     std::atomic<bool> puzzleRunning{false};
     std::atomic<uint64_t> puzzleStarts{0},puzzleStops{0},puzzlePointIndex{0},puzzlePointCount{0};
-    void puzzleLoop(PuzzleTrajectory data,std::wstring requiredProcess) {
+    std::atomic<uint64_t> puzzleSnapshotRevision{0},puzzleReloads{0},puzzleReloadErrors{0};
+    void puzzleLoop(PuzzleTrajectory data,std::filesystem::path snapshotPath,std::wstring requiredProcess) {
         using Clock=std::chrono::steady_clock;
         PuzzlePlayback player(std::move(data));
         puzzlePointCount.store(player.count());
+        puzzleSnapshotRevision.store(player.revision());
         const auto origin=Clock::now();
         HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
         if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
@@ -352,10 +354,27 @@ class Engine {
         bool foregroundAllowed=false,previousBoth=false;
         while(!stopping.load(std::memory_order_acquire)){
             const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000);
+            const bool chordRising=both&&!previousBoth;
             HWND fg=GetForegroundWindow();
-            if(fg!=lastForeground||(both&&!previousBoth)){
+            if(fg!=lastForeground||chordRising){
                 lastForeground=fg;
                 foregroundAllowed=fg&&lowerWide(processNameForWindow(fg))==requiredProcess;
+            }
+            // Read the atomically replaced snapshot at each new chord edge.
+            // A running trajectory remains immutable and is never interrupted.
+            if(chordRising&&foregroundAllowed){
+                try {
+                    auto latest=loadPuzzleTrajectory(snapshotPath);
+                    if(latest.revision!=player.revision()&&player.replaceData(std::move(latest))){
+                        puzzleSnapshotRevision.store(player.revision(),std::memory_order_relaxed);
+                        puzzlePointCount.store(player.count(),std::memory_order_relaxed);
+                        puzzleReloads.fetch_add(1,std::memory_order_relaxed);
+                        std::cout<<"[PUZZLE] Loaded saved snapshot #"<<player.revision()<<" for this chord."<<std::endl;
+                    }
+                } catch(const std::exception& ex) {
+                    puzzleReloadErrors.fetch_add(1,std::memory_order_relaxed);
+                    std::cerr<<"[PUZZLE] Snapshot reload rejected; retaining last valid snapshot: "<<ex.what()<<std::endl;
+                }
             }
             previousBoth=both;
             const bool allowed=foregroundAllowed&&!(GetAsyncKeyState(VK_ESCAPE)&0x8000)&&!controlSender->outputFailed();
@@ -1554,12 +1573,13 @@ class Engine {
     }
 
 public:
-    void startPuzzle(PuzzleTrajectory data,const std::wstring& process) {
-        if(!controlSender||!controlSender->isDirectMakcu()||process.empty())
-            throw std::runtime_error("Trajectory requires MAKCU and a specified foreground process");
+    void startPuzzle(PuzzleTrajectory data,const std::filesystem::path& snapshotPath,const std::wstring& process) {
+        if(!controlSender||!controlSender->isDirectMakcu()||process.empty()||snapshotPath.empty())
+            throw std::runtime_error("Trajectory requires MAKCU, snapshot path and a specified foreground process");
         if(puzzleThread.joinable())throw std::runtime_error("Trajectory worker already started");
-        puzzleThread=std::thread([this,data=std::move(data),process]() mutable {
-            try { puzzleLoop(std::move(data),lowerWide(process)); }
+        puzzleSnapshotRevision.store(data.revision,std::memory_order_relaxed);
+        puzzleThread=std::thread([this,data=std::move(data),snapshotPath,process]() mutable {
+            try { puzzleLoop(std::move(data),snapshotPath,lowerWide(process)); }
             catch(...) {controlSender->setPuzzleArmed(false);puzzleRunning.store(false);std::cerr<<"[PUZZLE] Worker failed; trajectory disabled"<<std::endl;}
         });
     }
@@ -2190,6 +2210,15 @@ public:
                         <<" | PuzzleAccepted="<<controlSender->puzzleAccepted()
                         <<" | PuzzleWritten="<<controlSender->puzzleWritten()
                         <<" | PuzzleCancelled="<<controlSender->puzzleCancelled()
+                        <<" | PuzzleSnapshotRevision="<<puzzleSnapshotRevision.load()
+                        <<" | PuzzleReloads="<<puzzleReloads.load()
+                        <<" | PuzzleReloadErrors="<<puzzleReloadErrors.load()
+                        <<" | PuzzleQueueDepth="<<controlSender->puzzleQueueDepth()
+                        <<" | PuzzleMaxQueueDepth="<<controlSender->puzzleMaxQueueDepth()
+                        <<" | PuzzleBackpressure="<<controlSender->puzzleBackpressure()
+                        <<" | PuzzleLateWrites="<<controlSender->puzzleLateWrites()
+                        <<" | PuzzleQueueWaitEmaMs="<<controlSender->puzzleQueueWaitEmaMs()
+                        <<" | FusionMode=ROUND_ROBIN_1_1"
                         <<" | MakcuTimingSamples="<<timing.samples
                         <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"
                         <<" | MakcuWriteCallP50/P95/Max="<<timing.writeCall.p50<<"/"<<timing.writeCall.p95<<"/"<<timing.writeCall.maximum<<"ms"
@@ -3056,7 +3085,7 @@ int wmain(int argc,wchar_t** argv) {
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
-        if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzleProcess);
+        if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
         std::cout<<"[V1.47] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
