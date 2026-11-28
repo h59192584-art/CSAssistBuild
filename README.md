@@ -175,7 +175,7 @@ Interpretation:
 2. Hold and toggle activation modes are available through `--assist-hotkey-mode hold|toggle`.
 3. PID derivative filtering and output smoothing are time-adaptive; conditional integration reduces windup under a configured max-step clamp.
 4. UDP PID sender accepts an explicit crosshair origin while retaining the legacy center-origin overload.
-5. Optional HSV/connected-component crosshair tracking is disabled by default. Enable with `--crosshair-enable`, then press F8 in the captured game to sample the reticle. The preview shows red screen center and cyan observed reticle. The tracker is fail-closed: no valid track means no control datagram.
+5. Optional HSV/connected-component crosshair tracking is disabled by default. Enable with `--crosshair-enable`, then press the configured sampling hotkey (default F8) in the captured game to sample the reticle. The preview shows red screen center and cyan observed reticle. The tracker is fail-closed: no valid track means no control datagram.
 6. Stale inference results no longer update the target lock state. PID history resets on class changes or large target jumps.
 
 ## V1.24 changes
