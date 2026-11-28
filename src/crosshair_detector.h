@@ -22,8 +22,6 @@ struct CrosshairSettings {
     int hMin=0,hMax=179,sMin=100,sMax=255,vMin=100,vMax=255;
     int rgbR=0,rgbG=255,rgbB=0;
     int rgbTolerance=45;
-    int sampleHotkeyVirtualKey=VK_F8;
-    int sampleHotkeyModifiers=0; // bit 0=Ctrl, bit 1=Shift, bit 2=Alt
 };
 
 class CrosshairTracker {
@@ -136,15 +134,7 @@ class CrosshairTracker {
     void updateCore(const uint8_t* pixels,int w,int h,int channels,double& outX,double& outY) {
         outX=w*0.5;outY=h*0.5;
         if(!enabled_||!pixels||w<=0||h<=0||(channels!=3&&channels!=4))return;
-        const bool ctrl=(GetAsyncKeyState(VK_LCONTROL)&0x8000)||(GetAsyncKeyState(VK_RCONTROL)&0x8000);
-        const bool shift=(GetAsyncKeyState(VK_LSHIFT)&0x8000)||(GetAsyncKeyState(VK_RSHIFT)&0x8000);
-        const bool alt=(GetAsyncKeyState(VK_LMENU)&0x8000)||(GetAsyncKeyState(VK_RMENU)&0x8000);
-        const int modifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
-        const bool keyDown=settings_.sampleHotkeyVirtualKey>0&&
-            modifiers==settings_.sampleHotkeyModifiers&&
-            (GetAsyncKeyState(settings_.sampleHotkeyVirtualKey)&0x8000)!=0;
-        if(keyDown&&!sampleKeyWasDown_&&settings_.colorMode==0)beginSample();
-        sampleKeyWasDown_=keyDown;
+        if(sampleRequested_&&settings_.colorMode==0){sampleRequested_=false;beginSample();}
         if(sampling_){updateSample(pixels,w,h,channels);if(sampling_)return;}
         if(!configured_)return;
 
@@ -277,7 +267,8 @@ public:
     void setEnabled(bool enabled) {
         enabled_=enabled;sampling_=false;sampleRequested_=false;resetTracking();
     }
-    void reset() { resetTracking(); }\n    void requestSample() { if(enabled_&&settings_.colorMode==0&&!sampling_)sampleRequested_=true; }
+    void reset() { resetTracking(); }
+    void requestSample() { if(enabled_&&settings_.colorMode==0&&!sampling_)sampleRequested_=true; }
     void update(const uint8_t* bgr,int w,int h,double& outX,double& outY) { updateCore(bgr,w,h,3,outX,outY); }
     void updateBgra(const uint8_t* bgra,int w,int h,double& outX,double& outY) { updateCore(bgra,w,h,4,outX,outY); }
     bool tracking() const { return tracking_; }
