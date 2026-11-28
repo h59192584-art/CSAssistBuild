@@ -41,7 +41,7 @@ namespace CSAssist.Desktop {
   public MainWindow(){root=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);MessageBox.Show("原配置无法加载，保留原文件。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 1.47.2 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 1.47.3 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
    header.Children.Add(new TextBlock{Text="CSAssist  1.47.2",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
@@ -70,7 +70,7 @@ namespace CSAssist.Desktop {
   void DrawPuzzle(){
    if(puzzleCanvas==null)return;puzzleCanvas.Children.Clear();if(previewPuzzle==null||puzzleCanvas.ActualWidth<30||puzzleCanvas.ActualHeight<30)return;
    var points=new List<Point>{new Point(0,0)};double x=0,y=0;
-   foreach(var p in previewPuzzle.Points){x-=p.X*p.M*previewPuzzle.ScaleX;y+=p.Y*p.M*previewPuzzle.ScaleY;points.Add(new Point(x,y));}
+   foreach(var p in previewPuzzle.Points){x+=p.X*p.M*previewPuzzle.ScaleX;y+=p.Y*p.M*previewPuzzle.ScaleY;points.Add(new Point(x,y));}
    double minX=points.Min(p=>p.X),minY=points.Min(p=>p.Y),maxX=points.Max(p=>p.X),maxY=points.Max(p=>p.Y);
    double w=puzzleCanvas.ActualWidth,h=puzzleCanvas.ActualHeight;
    double factor=Math.Min((w-30)/Math.Max(1,maxX-minX),(h-30)/Math.Max(1,maxY-minY));
@@ -85,7 +85,7 @@ namespace CSAssist.Desktop {
    var x=Page("准星设置","准星设置","可选功能。未检测到准星时自动使用 ROI 中心，不会阻止目标选择。");
    var c=Page("控制 / 类别","控制与类别","每个数值旁的 − / + 按钮按最小实用单位调整；修改后点击保存 / 应用。");
    var d=Page("设备 / 快捷键","设备与快捷键","设备输出默认关闭。只有在你自己的离线测试环境中才需要启用。");
-   var q=Page("轨迹解谜","轨迹解谜","左右键同时按住触发一次，任一键释放立即取消后续轨迹指令；ESC 中止。使用同一 MAKCU 输出通道，不修改 PID 参数。");
+   var q=Page("轨迹解谜","轨迹解谜","左右键同时按住触发一次，任一键释放立即取消后续轨迹指令；ESC 中止。方向约定：dx>0 向右、dx<0 向左；dy>0 向下。");
    foreach(var group in Settings.Specs.GroupBy(s=>s.Group)){
     if(group.Key=="资源与显示"){
      var common=new Expander{Header="常用显示设置",IsExpanded=true,Margin=new Thickness(0,6,0,7)};
