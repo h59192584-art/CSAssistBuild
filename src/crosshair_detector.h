@@ -254,11 +254,9 @@ public:
             next.minPixels!=settings_.minPixels||next.hMin!=settings_.hMin||next.hMax!=settings_.hMax||
             next.sMin!=settings_.sMin||next.sMax!=settings_.sMax||next.vMin!=settings_.vMin||
             next.vMax!=settings_.vMax||next.rgbR!=settings_.rgbR||next.rgbG!=settings_.rgbG||
-            next.rgbB!=settings_.rgbB||next.rgbTolerance!=settings_.rgbTolerance||
-            next.sampleHotkeyVirtualKey!=settings_.sampleHotkeyVirtualKey||
-            next.sampleHotkeyModifiers!=settings_.sampleHotkeyModifiers;
+            next.rgbB!=settings_.rgbB||next.rgbTolerance!=settings_.rgbTolerance;
         settings_=next;
-        if(changed){sampleKeyWasDown_=false;sampling_=false;}
+        if(changed){sampleRequested_=false;sampling_=false;}
         if(settings_.colorMode!=0)configured_=true;
         else if(!sample_.s&&!sample_.v)configured_=false;
         if(changed)resetTracking();
