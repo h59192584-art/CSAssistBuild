@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include "pid_udp.h"
+#include "trajectory_puzzle.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include "gpu_preprocess.h"
@@ -337,6 +338,62 @@ class Engine {
     // game-process gate: RMB works regardless of which application is active.
     std::unique_ptr<UdpPidSender> controlSender;
     std::mutex controlMtx;
+    std::thread puzzleThread;
+    std::atomic<bool> puzzleRunning{false};
+    std::atomic<uint64_t> puzzleStarts{0},puzzleStops{0},puzzlePointIndex{0},puzzlePointCount{0};
+    void puzzleLoop(PuzzleTrajectory data,std::wstring requiredProcess) {
+        using Clock=std::chrono::steady_clock;
+        PuzzlePlayback player(std::move(data));
+        puzzlePointCount.store(player.count());
+        const auto origin=Clock::now();
+        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+        HWND lastForeground=nullptr;
+        bool foregroundAllowed=false,previousBoth=false;
+        while(!stopping.load(std::memory_order_acquire)){
+            const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000);
+            HWND fg=GetForegroundWindow();
+            if(fg!=lastForeground||(both&&!previousBoth)){
+                lastForeground=fg;
+                foregroundAllowed=fg&&lowerWide(processNameForWindow(fg))==requiredProcess;
+            }
+            previousBoth=both;
+            const bool allowed=foregroundAllowed&&!(GetAsyncKeyState(VK_ESCAPE)&0x8000)&&!controlSender->outputFailed();
+            const double nowMs=std::chrono::duration<double,std::milli>(Clock::now()-origin).count();
+            const bool was=player.active();
+            if(player.updateChord(both,allowed,nowMs)){
+                controlSender->setPuzzleArmed(true);
+                puzzleStarts.fetch_add(1);
+                puzzlePointIndex.store(0);
+            }
+            if(!both||!allowed){
+                controlSender->setPuzzleArmed(false);
+                if(was)puzzleStops.fetch_add(1);
+            }
+            PuzzleStep step;
+            // Do not wait on the inference worker. Only the single existing
+            // serial writer owns the device, and the two pending sources are
+            // independently invalidated.
+            while(player.nextDue(nowMs,step)){
+                if(stopping.load()||!(GetAsyncKeyState(VK_LBUTTON)&0x8000)||
+                    !(GetAsyncKeyState(VK_RBUTTON)&0x8000)||
+                    (GetAsyncKeyState(VK_ESCAPE)&0x8000)||GetForegroundWindow()!=lastForeground||
+                    !controlSender->sendPuzzleMove(step.x,step.y)){
+                    player.cancel();controlSender->setPuzzleArmed(false);
+                    puzzleStops.fetch_add(1);break;
+                }
+                puzzlePointIndex.store(player.index());
+            }
+            puzzleRunning.store(player.active());
+            if(timer){LARGE_INTEGER due;due.QuadPart=-10000;
+                if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(timer,5);
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        controlSender->setPuzzleArmed(false);
+        puzzleRunning.store(false);
+        if(timer)CloseHandle(timer);
+    }
     std::optional<std::pair<double,double>> latestAimPoint;
     std::optional<std::pair<double,double>> latestPredictedAimPoint;
     int latestAimClass=-1;
@@ -1497,6 +1554,15 @@ class Engine {
     }
 
 public:
+    void startPuzzle(PuzzleTrajectory data,const std::wstring& process) {
+        if(!controlSender||!controlSender->isDirectMakcu()||process.empty())
+            throw std::runtime_error("Trajectory requires MAKCU and a specified foreground process");
+        if(puzzleThread.joinable())throw std::runtime_error("Trajectory worker already started");
+        puzzleThread=std::thread([this,data=std::move(data),process]() mutable {
+            try { puzzleLoop(std::move(data),lowerWide(process)); }
+            catch(...) {controlSender->setPuzzleArmed(false);puzzleRunning.store(false);std::cerr<<"[PUZZLE] Worker failed; trajectory disabled"<<std::endl;}
+        });
+    }
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
@@ -1627,6 +1693,7 @@ public:
     }
     void stop() {
         requestWorkerStop();
+        if(puzzleThread.joinable())puzzleThread.join();
         if(runtimeConfigThread.joinable())runtimeConfigThread.join();
         inferenceCv.notify_all();
         if(schedulerThread.joinable())schedulerThread.join();
@@ -2115,6 +2182,14 @@ public:
                         <<" | MakcuExpired="<<controlSender->outputExpired()
                         <<" | MakcuCancelled="<<controlSender->outputCancelled()
                         <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors()
+                        <<" | PuzzleRunning="<<(puzzleRunning.load()?1:0)
+                        <<" | PuzzleStarts="<<puzzleStarts.load()
+                        <<" | PuzzleStops="<<puzzleStops.load()
+                        <<" | PuzzlePointIndex="<<puzzlePointIndex.load()
+                        <<" | PuzzlePointCount="<<puzzlePointCount.load()
+                        <<" | PuzzleAccepted="<<controlSender->puzzleAccepted()
+                        <<" | PuzzleWritten="<<controlSender->puzzleWritten()
+                        <<" | PuzzleCancelled="<<controlSender->puzzleCancelled()
                         <<" | MakcuTimingSamples="<<timing.samples
                         <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"
                         <<" | MakcuWriteCallP50/P95/Max="<<timing.writeCall.p50<<"/"<<timing.writeCall.p95<<"/"<<timing.writeCall.maximum<<"ms"
@@ -2708,6 +2783,8 @@ int wmain(int argc,wchar_t** argv) {
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
+        std::filesystem::path puzzlePath;
+        std::wstring puzzleProcess;
         uint32_t makcuBaud=0;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
@@ -2784,6 +2861,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
             else if(a==L"--benchmark-fps"&&i+1<argc){benchmarkFps=std::stoi(argv[++i]);if(benchmarkFps!=60&&benchmarkFps!=120&&benchmarkFps!=180)throw std::runtime_error("Benchmark FPS must be 60, 120 or 180");}
+            else if(a==L"--trajectory-snapshot"&&i+1<argc)puzzlePath=argv[++i];
+            else if(a==L"--trajectory-process"&&i+1<argc)puzzleProcess=argv[++i];
             else if(a==L"--assist-arm")assistArm=true;
             else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
             else if(a==L"--assist-hotkey-mode"&&i+1<argc)assistHotkeyMode=lowerWide(argv[++i]);
@@ -2867,6 +2946,12 @@ int wmain(int argc,wchar_t** argv) {
             std::cerr<<"[CONFIG] Startup config rejected; CLI/default settings kept: "<<runtimeConfigError<<std::endl;
         }
         if(benchmarkFps&&(assistArm||makcuTest))throw std::runtime_error("Benchmark must run without device output");
+        std::optional<PuzzleTrajectory> puzzleData;
+        if(!puzzlePath.empty()){
+            if(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest||puzzleProcess.empty())
+                throw std::runtime_error("Trajectory requires explicitly armed MAKCU, foreground process and normal session");
+            puzzleData=loadPuzzleTrajectory(puzzlePath);
+        }
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
@@ -2971,8 +3056,9 @@ int wmain(int argc,wchar_t** argv) {
         e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
+        if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.42.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.47] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
