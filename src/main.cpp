@@ -541,12 +541,6 @@ class Engine {
         crosshairSampleHotkeyVk.store(settings.crosshairSampleHotkey.virtualKey,std::memory_order_release);
         crosshairSampleHotkeyModifiers.store(settings.crosshairSampleHotkey.modifiers,std::memory_order_release);
     }
-    int crosshairSampleHotkeyVirtualKey() const { return crosshairSampleHotkeyVk.load(std::memory_order_acquire); }
-    int crosshairSampleHotkeyModifierMask() const { return crosshairSampleHotkeyModifiers.load(std::memory_order_acquire); }
-    void requestCrosshairSample() {
-        std::lock_guard<std::mutex> lock(crosshairMtx);
-        if(crosshairTracker)crosshairTracker->requestSample();
-    }
     void setCrosshairEnabled(bool enabled) {
         {
             std::lock_guard<std::mutex> lock(crosshairMtx);
@@ -1839,6 +1833,12 @@ public:
     void noteHookMouseButtonEdge(bool down) {
         if(down)assistHookButtonDownObserved.fetch_add(1,std::memory_order_relaxed);
         else assistHookButtonUpObserved.fetch_add(1,std::memory_order_relaxed);
+    }
+    int crosshairSampleHotkeyVirtualKey() const { return crosshairSampleHotkeyVk.load(std::memory_order_acquire); }
+    int crosshairSampleHotkeyModifierMask() const { return crosshairSampleHotkeyModifiers.load(std::memory_order_acquire); }
+    void requestCrosshairSample() {
+        std::lock_guard<std::mutex> lock(crosshairMtx);
+        if(crosshairTracker)crosshairTracker->requestSample();
     }
     bool assistHotkeyIsHeld() const {
         return assistHotkeyDown.load(std::memory_order_acquire);
