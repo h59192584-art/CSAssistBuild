@@ -3,6 +3,8 @@
 #include "crosshair_detector.h"
 #include "resource_governor.h"
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -10,8 +12,13 @@
 #include <sstream>
 #include <string>
 
+struct RuntimeClassHotkey {
+    int virtualKey=0;
+    int modifiers=0; // bit 0=Ctrl, bit 1=Shift, bit 2=Alt
+};
 struct RuntimeSettingsFile {
     PidSettings pid;
+    std::array<RuntimeClassHotkey,7> classHotkeys{};
     int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
@@ -56,6 +63,61 @@ inline bool parseBool(const std::map<std::string,std::string>& values,
     int value=output?1:0;
     if(!parseInt(values,key,value,0,1))return false;
     output=value!=0;return true;
+}
+inline bool parseClassHotkey(std::string value,RuntimeClassHotkey& output) {
+    value=trim(std::move(value));
+    std::transform(value.begin(),value.end(),value.begin(),
+        [](unsigned char c){return static_cast<char>(std::toupper(c));});
+    if(value.empty()||value=="NONE") {output={};return true;}
+    std::vector<std::string> parts;
+    size_t begin=0;
+    while(begin<=value.size()) {
+        const size_t pos=value.find('+',begin);
+        parts.push_back(trim(value.substr(begin,pos==std::string::npos?std::string::npos:pos-begin)));
+        if(pos==std::string::npos)break;
+        begin=pos+1;
+    }
+    if(parts.empty()||parts.back().empty())return false;
+    RuntimeClassHotkey candidate;
+    for(size_t i=0;i+1<parts.size();++i) {
+        int bit=0;
+        if(parts[i]=="CTRL"||parts[i]=="CONTROL")bit=1;
+        else if(parts[i]=="SHIFT")bit=2;
+        else if(parts[i]=="ALT")bit=4;
+        else return false;
+        if(candidate.modifiers&bit)return false;
+        candidate.modifiers|=bit;
+    }
+    const std::string& key=parts.back();
+    if(key.size()==1&&key[0]>='A'&&key[0]<='Z')candidate.virtualKey=key[0];
+    else if(key.size()==1&&key[0]>='0'&&key[0]<='9')candidate.virtualKey=key[0];
+    else if(key.size()>=2&&key[0]=='F') {
+        int number=0;
+        try {size_t used=0;number=std::stoi(key.substr(1),&used);if(used!=key.size()-1)return false;}
+        catch(...) {return false;}
+        if(number<1||number>12)return false;
+        candidate.virtualKey=0x70+number-1;
+    } else if(key.rfind("NUMPAD",0)==0&&key.size()==7&&key[6]>='0'&&key[6]<='9')
+        candidate.virtualKey=0x60+(key[6]-'0');
+    else if(key=="SPACE")candidate.virtualKey=0x20;
+    else if(key=="TAB")candidate.virtualKey=0x09;
+    else if(key=="ENTER")candidate.virtualKey=0x0D;
+    else if(key=="BACKSPACE")candidate.virtualKey=0x08;
+    else if(key=="HOME")candidate.virtualKey=0x24;
+    else if(key=="END")candidate.virtualKey=0x23;
+    else if(key=="INSERT")candidate.virtualKey=0x2D;
+    else if(key=="DELETE")candidate.virtualKey=0x2E;
+    else if(key=="PAGEUP")candidate.virtualKey=0x21;
+    else if(key=="PAGEDOWN")candidate.virtualKey=0x22;
+    else if(key=="LEFT")candidate.virtualKey=0x25;
+    else if(key=="UP")candidate.virtualKey=0x26;
+    else if(key=="RIGHT")candidate.virtualKey=0x27;
+    else if(key=="DOWN")candidate.virtualKey=0x28;
+    else return false;
+    if(candidate.virtualKey==0x1B||
+       (candidate.virtualKey==0x73&&(candidate.modifiers&4))||
+       (candidate.virtualKey==0x2E&&candidate.modifiers==5))return false;
+    output=candidate;return true;
 }
 }
 
@@ -137,12 +199,28 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     for(size_t classId=0;classId<candidate.pid.classes.size();++classId) {
         auto& c=candidate.pid.classes[classId];
         const std::string prefix="classes.class"+std::to_string(classId)+"_";
+        const auto hotkeyIt=values.find(prefix+"hotkey");
+        if(hotkeyIt!=values.end()&&!parseClassHotkey(hotkeyIt->second,candidate.classHotkeys[classId])) {
+            error="Invalid class"+std::to_string(classId)+" hotkey; use Ctrl/Shift/Alt + A-Z, 0-9, F1-F12 or navigation keys";
+            return false;
+        }
         if(!parseBool(values,prefix+"enabled",c.enabled)||
            !parseInt(values,prefix+"priority",c.priority,1,1000)||
            !parseDouble(values,prefix+"x",c.xRatio,0,1)||
            !parseDouble(values,prefix+"y",c.yRatio,0,1)||
            !parseDouble(values,prefix+"confidence",c.minConfidence,0,1)) {
             error="Invalid class"+std::to_string(classId)+" value in runtime_params.ini";return false;
+        }
+    }
+    for(size_t i=0;i<candidate.classHotkeys.size();++i) {
+        const auto& a=candidate.classHotkeys[i];
+        if(!a.virtualKey)continue;
+        for(size_t j=i+1;j<candidate.classHotkeys.size();++j) {
+            const auto& b=candidate.classHotkeys[j];
+            if(a.virtualKey==b.virtualKey&&a.modifiers==b.modifiers) {
+                error="Duplicate class hotkey assigned to class"+std::to_string(i)+" and class"+std::to_string(j);
+                return false;
+            }
         }
     }
     result=std::move(candidate);
