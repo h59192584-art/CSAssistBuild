@@ -243,16 +243,6 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
             }
         }
     }
-    if(candidate.crosshair.sampleHotkeyVirtualKey) {
-        for(size_t i=0;i<candidate.classHotkeys.size();++i) {
-            const auto& key=candidate.classHotkeys[i];
-            if(key.virtualKey==candidate.crosshair.sampleHotkeyVirtualKey&&
-               key.modifiers==candidate.crosshair.sampleHotkeyModifiers) {
-                error="Crosshair sample hotkey conflicts with class"+std::to_string(i)+" hotkey";
-                return false;
-            }
-        }
-    }
     result=std::move(candidate);
     error.clear();
     return true;
