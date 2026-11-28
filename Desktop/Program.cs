@@ -20,7 +20,7 @@ using Microsoft.Win32;
 using IOPath=System.IO.Path;
 namespace CSAssist.Desktop {
  internal static class Program {
-  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();PuzzleJson.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V1473",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
+  [STAThread] public static int Main(string[] args){try{if(args.Contains("--self-test")){Settings.SelfTest();ModelInfo.SelfTest();Telemetry.SelfTest();Calibration.SelfTest();PerformanceStudy.SelfTest();PuzzleJson.SelfTest();return 0;}bool first;using(var m=new Mutex(true,"Local\\CSAssist.Desktop.V1477",out first)){if(!first){MessageBox.Show("控制台已运行。","CSAssist");return 0;}var app=new Application();return app.Run(new MainWindow());}}catch(Exception e){if(!args.Contains("--self-test"))MessageBox.Show(e.Message,"CSAssist 启动失败");return 1;}}
  }
  internal sealed class Telemetry {
   public DateTime At=DateTime.Now;public Dictionary<string,string> Fields=new Dictionary<string,string>();
@@ -41,7 +41,7 @@ namespace CSAssist.Desktop {
   public MainWindow(){root=AppDomain.CurrentDomain.BaseDirectory.TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);MessageBox.Show("原配置无法加载，保留原文件。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 1.47.4 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 1.47.7 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
    header.Children.Add(new TextBlock{Text="CSAssist  1.47.2",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));

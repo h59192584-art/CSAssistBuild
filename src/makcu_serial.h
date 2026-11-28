@@ -363,7 +363,7 @@ public:
     uint64_t puzzleBackpressure()const{return 0;}
     uint64_t puzzleLateWrites()const{return 0;}
     double puzzleQueueWaitEmaMs()const{return 0.0;}
-    bool sendMove(int,int) { return false; }
+    bool sendMove(int,int,std::chrono::steady_clock::time_point = {}) { return false; }
     uint32_t baud() const { return 0; }
     std::string firmwareReply() const { return {}; }
     bool failed() const { return true; }

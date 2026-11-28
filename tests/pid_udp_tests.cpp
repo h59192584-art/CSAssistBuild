@@ -279,6 +279,30 @@ int main() {
               "derivative damping must not reverse the stable tracking command");
     }
 
+    // V1.47.7: forecast changes must not enter the feedback derivative or integral.
+    {
+        PidSettings cfg;cfg.deadzone=0;cfg.smooth=1;cfg.derivativeFilterMs=8;
+        BoundedPidAxis axis;
+        axis.update(10,0.01,0,0,0.01,cfg,0,0,0,false,10,true);
+        axis.update(30,0.01,0,0,0.01,cfg,0,0,0,false,10,true);
+        check(std::abs(axis.lastEffectiveDTerm())<1e-12,"lead changes must not enter feedback derivative");
+        axis.update(30,0.01,0,0,0.01,cfg,0,0,0,false,8,true);
+        check(axis.lastEffectiveDTerm()<0,"real feedback motion retains derivative braking");
+        axis.update(30,0.01,0,0,0.01,cfg,0,0,0,false,999,false);
+        check(std::abs(axis.lastEffectiveDTerm())<2,"rejected measurement must not create derivative kick");
+    }
+    {
+        PidSettings cfg;cfg.deadzone=0;cfg.smooth=1;
+        BoundedPidAxis axis;
+        axis.update(30,.01,.5,1,.01,cfg,0,0,0,false,10,true,.01);
+        const auto v=axis.update(10,.01,.5,1,.01,cfg,0,0,0,false,10,true,.01);
+        check(std::abs(v-5.2)<1e-9,"integral is based on measured feedback only");
+        TargetMotionPredictor p;auto t=std::chrono::steady_clock::time_point{};
+        p.update(0,0,t,10,0,cfg);p.update(5,0,t+std::chrono::milliseconds(10),10,0,cfg);
+        const auto speed=p.velocityX();p.update(999,0,t,10,0,cfg);
+        check(std::abs(p.velocityX()-speed)<1e-9,"late frame cannot reset trusted velocity");
+    }
+
     // V1.40: the velocity EMA has the same response after 10 ms at 100 Hz and
     // after two 5 ms updates at 200 Hz.
     {

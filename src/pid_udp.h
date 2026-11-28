@@ -19,6 +19,7 @@
 #include <utility>
 #include <string>
 #include "makcu_serial.h"
+#include "robust_cv.h"
 
 struct ClassAimSettings {
     bool enabled=false;
@@ -49,6 +50,7 @@ struct PidSettings {
     // Timestamp-based lead compensation. It predicts only the measured target
     // motion over the observed frame age plus a small downstream-latency budget.
     bool predictionEnabled=true;
+    bool robustObserverEnabled=true;
     double latencyCompMs=8.0; // unmeasured downstream delay reserve; capture age and measured dispatch are separate.
     double maxPredictionMs=35.0; // shared cap for capture-age plus output-delay horizon.
     double maxLeadPx=32.0; // default lead budget; runtime configuration can choose 0..64 px.
@@ -66,6 +68,8 @@ struct MotionControlState {
 class BoundedPidAxis {
     double integral_=0.0;
     double previousError_=0.0;
+    double previousFeedbackError_=0.0;
+    bool hasPreviousFeedback_=false;
     double previousOutput_=0.0;
     double filteredDerivative_=0.0;
     double lastAdaptiveAlpha_=0.0;
@@ -78,6 +82,7 @@ public:
     void reset() {
         integral_=0.0;
         previousError_=0.0;
+        previousFeedbackError_=0.0;hasPreviousFeedback_=false;
         previousOutput_=0.0;
         filteredDerivative_=0.0;
         lastAdaptiveAlpha_=0.0;
@@ -91,7 +96,9 @@ public:
     double update(double error,double dt,double kp,double ki,double kd,
                   const PidSettings& settings,double motionVelocity=0.0,
                   double motionAcceleration=0.0,double motionConfidence=0.0,
-                  bool motionReversal=false) {
+                  bool motionReversal=false,
+                  double feedbackError=std::numeric_limits<double>::quiet_NaN(),
+                  bool feedbackValid=true,double feedbackDt=0.0) {
         if(!std::isfinite(error) || !std::isfinite(dt)) {
             reset();
             return 0.0;
@@ -105,10 +112,18 @@ public:
             return 0.0;
         }
 
-        if(settings.directionBrake&&hasPrevious_&&((error>0.0)!=(previousError_>0.0)))reset();
-        const double derivativeRaw=hasPrevious_?(error-previousError_)/dt:0.0;
+        // Differentiate measured feedback rather than the moving forecast.
+        const bool separateFeedback=std::isfinite(feedbackError);
+        if(!separateFeedback)feedbackError=error;
+        feedbackDt=std::isfinite(feedbackDt)&&feedbackDt>0.0?std::clamp(feedbackDt,0.001,0.05):dt;
+        if(settings.directionBrake&&feedbackValid&&hasPreviousFeedback_&&
+           ((feedbackError>0.0)!=(previousFeedbackError_>0.0)))reset();
+        const double derivativeRaw=feedbackValid&&hasPreviousFeedback_?
+            (feedbackError-previousFeedbackError_)/feedbackDt:0.0;
+        if(feedbackValid){previousFeedbackError_=feedbackError;hasPreviousFeedback_=true;}
+        else hasPreviousFeedback_=false;
         const double derivativeTau=std::clamp(settings.derivativeFilterMs,1.0,100.0)/1000.0;
-        const double derivativeAlpha=1.0-std::exp(-dt/derivativeTau);
+        const double derivativeAlpha=1.0-std::exp(-feedbackDt/derivativeTau);
         filteredDerivative_ += derivativeAlpha*(derivativeRaw-filteredDerivative_);
 
         const double confidence=std::clamp(motionConfidence,0.0,1.0);
@@ -129,7 +144,7 @@ public:
         // must not cancel more than half of that tracking command or reverse it.
         const double derivativeTerm=kd*filteredDerivative_;
         auto boundedDerivative=[&](double base) {
-            if(lastStableTracking_&&base*derivativeTerm<0.0) {
+            if(!separateFeedback&&lastStableTracking_&&base*derivativeTerm<0.0) {
                 const double limit=0.50*std::abs(base);
                 if(std::abs(derivativeTerm)>limit) {
                     lastDTermLimited_=true;
@@ -140,8 +155,9 @@ public:
         };
 
         // Do not retain integral accumulated against the current error direction.
-        if(integral_*error<0.0)integral_=0.0;
-        const double candidateIntegral=std::clamp(integral_+error*dt,-500.0,500.0);
+        const double integralError=separateFeedback?feedbackError:error;
+        if(feedbackValid&&integral_*integralError<0.0)integral_=0.0;
+        const double candidateIntegral=feedbackValid?std::clamp(integral_+integralError*feedbackDt,-500.0,500.0):integral_;
         double base=kp*error+ki*candidateIntegral;
         double effectiveD=boundedDerivative(base);
         double raw=base+effectiveD;
@@ -152,7 +168,7 @@ public:
 
         // Conditional integration: do not wind the integral further into saturation.
         if(settings.maxMove>0.0 &&
-           ((raw>settings.maxMove && error>0.0) || (raw< -settings.maxMove && error<0.0))) {
+           ((raw>settings.maxMove && integralError>0.0) || (raw< -settings.maxMove && integralError<0.0))) {
             base=kp*error+ki*integral_;
             effectiveD=boundedDerivative(base);
             raw=base+effectiveD;
@@ -184,7 +200,7 @@ public:
         // the first step in the new direction.
         if(hasPrevious_&&previousOutput_*commanded < -0.05) {
             previousOutput_=0.0;
-            if(integral_*error<0.0)integral_=0.0;
+            if(feedbackValid&&integral_*integralError<0.0)integral_=0.0;
             ++reversalCount_;
         }
         if(motionReversal&&confidence>=0.25&&userAlpha>0.0)
@@ -210,6 +226,7 @@ public:
 // output delay are budgeted separately, then combined once under one horizon cap.
 class TargetMotionPredictor {
     bool valid_=false;
+    RobustCvAxis cvX_,cvY_;
     int classId_=-1;
     double lastX_=0.0,lastY_=0.0;
     double velocityX_=0.0,velocityY_=0.0;
@@ -228,6 +245,7 @@ class TargetMotionPredictor {
 public:
     void reset() {
         valid_=false;classId_=-1;lastX_=lastY_=0.0;
+        cvX_.reset(0.0);cvY_.reset(0.0);
         velocityX_=velocityY_=0.0;
         accelerationX_=accelerationY_=0.0;
         residualVariance_=4.0;
@@ -291,12 +309,18 @@ public:
             lastHorizonMs_=0.0;
         }
 
+        if(valid_&&classId==classId_&&frameAt<=lastFrameAt_) {
+            lastRobustWeight_=0.0;motionConfidence_=0.0;
+            reversingX_=reversingY_=false;
+            return {lastX_,lastY_};
+        }
         const double dx=x-lastX_,dy=y-lastY_;
         const double dt=valid_&&frameAt>lastFrameAt_
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
         if(!valid_||classId!=classId_||dt<0.001||dt>0.050||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
+            cvX_.reset(x);cvY_.reset(y);
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
             accelerationX_=accelerationY_=0.0;
             residualVariance_=4.0;
@@ -358,6 +382,15 @@ public:
         velocityX_+=alphaX*robustWeight*(innovationX/dt);
         velocityY_+=alphaY*robustWeight*(innovationY/dt);
 
+        cvX_.update(x,dt,referenceAlpha,maxSpeed);
+        cvY_.update(y,dt,referenceAlpha,maxSpeed);
+        const bool robustActive=settings.predictionEnabled&&settings.robustObserverEnabled&&
+            referenceAlpha<0.999&&cvX_.samples>=3;
+        if(robustActive){
+            velocityX_=cvX_.velocity;velocityY_=cvY_.velocity;
+            if(reversingX_&&velocityX_*measuredVelocityX<0)velocityX_=0.0;
+            if(reversingY_&&velocityY_*measuredVelocityY<0)velocityY_=0.0;
+        }
         const double accelerationAlpha=1.0-std::exp(-dt/0.035);
         accelerationX_+=accelerationAlpha*((velocityX_-oldVelocityX)/dt-accelerationX_);
         accelerationY_+=accelerationAlpha*((velocityY_-oldVelocityY)/dt-accelerationY_);
@@ -383,6 +416,9 @@ public:
         // halves only that axis' first extrapolation to reduce reversal overshoot.
         if(reversingX_) leadX*=0.5;
         if(reversingY_) leadY*=0.5;
+        if(robustActive&&lastHorizonMs_>0.0){
+            leadX+=cvX_.position-x;leadY+=cvY_.position-y;
+        }
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
         const double leadLength=std::hypot(leadX,leadY);
         if(leadLength>leadLimit&&leadLength>0.0) {
@@ -426,7 +462,7 @@ class UdpPidSender {
     BoundedPidAxis pidX_,pidY_;
     PidSettings settings_;
     MotionControlState motionState_{};
-    std::chrono::steady_clock::time_point lastUpdate_{};
+    std::chrono::steady_clock::time_point lastUpdate_{},lastFeedbackFrame_{};
     double fractionalX_=0.0,fractionalY_=0.0;
     int lastDx_=0,lastDy_=0;
     double lastErrorX_=0.0,lastErrorY_=0.0;
@@ -481,7 +517,7 @@ public:
     void reset() {
         pidX_.reset();
         pidY_.reset();
-        lastUpdate_={};
+        lastUpdate_=lastFeedbackFrame_={};
         fractionalX_=fractionalY_=0.0;
         lastDx_=lastDy_=0;
         lastRawX_=lastRawY_=0.0;
@@ -511,7 +547,10 @@ public:
     }
 
     UdpSendResult send(double targetX,double targetY,double originX,double originY,
-                       std::chrono::steady_clock::time_point sourceCapturedAt) {
+                       std::chrono::steady_clock::time_point sourceCapturedAt,
+                       double feedbackX=std::numeric_limits<double>::quiet_NaN(),
+                       double feedbackY=std::numeric_limits<double>::quiet_NaN(),
+                       bool feedbackValid=true) {
         using clock=std::chrono::steady_clock;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
            !std::isfinite(originX)||!std::isfinite(originY)) {
@@ -523,6 +562,9 @@ public:
         const double dt=lastUpdate_.time_since_epoch().count()
             ?std::chrono::duration<double>(now-lastUpdate_).count():0.01;
         lastUpdate_=now;
+        const double feedbackDt=lastFeedbackFrame_.time_since_epoch().count()&&sourceCapturedAt>lastFeedbackFrame_?
+            std::chrono::duration<double>(sourceCapturedAt-lastFeedbackFrame_).count():dt;
+        lastFeedbackFrame_=sourceCapturedAt;
 
         const double ex=targetX-originX;
         const double ey=targetY-originY;
@@ -535,9 +577,9 @@ public:
 
         const double previousRawX=lastRawX_,previousRawY=lastRawY_;
         lastRawX_=pidX_.update(ex,dt,settings_.kpX,settings_.kiX,settings_.kdX,settings_,
-            motionState_.velocityX,motionState_.accelerationX,motionState_.confidence,motionState_.reversingX);
+            motionState_.velocityX,motionState_.accelerationX,motionState_.confidence,motionState_.reversingX,feedbackX,feedbackValid,feedbackDt);
         lastRawY_=pidY_.update(ey,dt,settings_.kpY,settings_.kiY,settings_.kdY,settings_,
-            motionState_.velocityY,motionState_.accelerationY,motionState_.confidence,motionState_.reversingY);
+            motionState_.velocityY,motionState_.accelerationY,motionState_.confidence,motionState_.reversingY,feedbackY,feedbackValid,feedbackDt);
         if(previousRawX*lastRawX_<-0.05)fractionalX_=0.0;
         if(previousRawY*lastRawY_<-0.05)fractionalY_=0.0;
 
@@ -594,7 +636,12 @@ public:
             settings_.kiY!=settings.kiY||settings_.kdY!=settings.kdY||
             settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
             settings_.smooth!=settings.smooth||settings_.directionBrake!=settings.directionBrake||
-            settings_.derivativeFilterMs!=settings.derivativeFilterMs;
+            settings_.derivativeFilterMs!=settings.derivativeFilterMs||
+            settings_.predictionEnabled!=settings.predictionEnabled||
+            settings_.robustObserverEnabled!=settings.robustObserverEnabled||
+            settings_.latencyCompMs!=settings.latencyCompMs||settings_.maxPredictionMs!=settings.maxPredictionMs||
+            settings_.maxLeadPx!=settings.maxLeadPx||settings_.velocityAlpha!=settings.velocityAlpha||
+            settings_.maxTargetSpeed!=settings.maxTargetSpeed;
         settings_=settings;
         if(pidChanged||classChanged)reset();
     }

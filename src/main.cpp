@@ -1279,15 +1279,17 @@ class Engine {
                     } else {
                         const double targetX=aim->first;
                         const double targetY=aim->second;
-                        const double jumpX=targetX-lastPidTargetX;
-                        const double jumpY=targetY-lastPidTargetY;
+                        const double measuredX=previewAim->first/416.0*frameW;
+                        const double measuredY=previewAim->second/416.0*frameH;
+                        const double jumpX=measuredX-lastPidTargetX;
+                        const double jumpY=measuredY-lastPidTargetY;
                         if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
                            jumpX*jumpX+jumpY*jumpY>80.0*80.0) {
                             controlSender->reset();
                         }
                         lastPidTargetClass=aimClass;
-                        lastPidTargetX=targetX;
-                        lastPidTargetY=targetY;
+                        lastPidTargetX=measuredX;
+                        lastPidTargetY=measuredY;
                         hasLastPidTarget=true;
                         // A release may arrive while this frame is being prepared.
                         // Recheck the atomic gate immediately before enqueueing output.
@@ -1307,7 +1309,9 @@ class Engine {
                             scaledMotion.accelerationY*=scaleY;
                             controlSender->setMotionContext(scaledMotion);
                             const auto controlStarted=Clock::now();
-                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
+                            const bool feedbackValid=motionState.confidence>0.0;
+                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt,
+                                aimErrorX*scaleX,aimErrorY*scaleY,feedbackValid);
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
@@ -2418,11 +2422,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V1.47.6 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V1.47.7 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V1.47.6 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V1.47.7 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3225,7 +3229,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.47.6] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.47.7] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
