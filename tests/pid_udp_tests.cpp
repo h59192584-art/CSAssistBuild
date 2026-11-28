@@ -277,19 +277,32 @@ int main() {
         check(!play.nextDue(0,step),"no move before a neutral chord");
         play.updateChord(false,true,1);
         check(play.updateChord(true,true,10),"new both-down edge triggers once");
-        check(play.nextDue(10,step)&&step.x==-1&&step.y==1,"direction/scale/fractional first step");
+        check(play.nextDue(10,step)&&step.x==1&&step.y==1,"dx positive moves right; dy positive moves down; fractional scale is preserved");
         check(!play.nextDue(209,step),"rate scales absolute timestamps");
         check(play.nextDue(210,step)&&step.x==0&&step.y==0,"fractional residual preserved");
         play.updateChord(false,true,211);
         check(!play.nextDue(1000,step)&&!play.active(),"either release cancels remainder");
         check(play.updateChord(true,true,1200),"fresh chord starts from beginning");
-        check(play.nextDue(1200,step)&&step.x==-1,"restart resets fraction");
+        check(play.nextDue(1200,step)&&step.x==1,"restart resets fraction and positive dx remains right");
         check(play.nextDue(1400,step)&&step.x==0,"second event at scaled time");
-        check(play.nextDue(1600,step)&&step.x==2&&step.y==1,"third scaled event");
+        check(play.nextDue(1600,step)&&step.x==-2&&step.y==1,"negative dx moves left while positive dy remains down");
         check(!play.active()&&!play.updateChord(true,true,1700),"completion does not repeat on hold");
         play.updateChord(false,true,1701);
         check(play.updateChord(true,true,1800),"next chord re-arms");
         play.cancel();check(!play.updateChord(true,true,1801)&&!play.active(),"ESC cancellation remains latched");
+    }
+
+    // Explicit horizontal sign convention: positive dx is right, negative dx is left.
+    // This is a trajectory-only mapping; PID output sign and Y mapping are untouched.
+    {
+        PuzzleTrajectory data;data.points={{0,5,0,1},{1,-3,0,1},{2,0,4,1},{3,0,-2,1}};
+        PuzzlePlayback play(data);PuzzleStep step;
+        play.updateChord(false,true,0);
+        check(play.updateChord(true,true,1),"direction test chord starts");
+        check(play.nextDue(1,step)&&step.x==5&&step.y==0,"dx > 0 maps to positive/right X");
+        check(play.nextDue(2,step)&&step.x==-3&&step.y==0,"dx < 0 maps to negative/left X");
+        check(play.nextDue(3,step)&&step.x==0&&step.y==4,"dy > 0 remains positive/down Y");
+        check(play.nextDue(4,step)&&step.x==0&&step.y==-2,"dy < 0 remains negative/up Y");
     }
 
     // Balanced fusion preserves separate source dispatch and never
@@ -316,7 +329,7 @@ int main() {
         check(play.replaceData(replacement)&&play.revision()==8&&play.count()==1,"idle playback accepts newest snapshot");
         check(!play.updateChord(false,true,4),"neutral update only rearms");
         check(play.updateChord(true,true,5),"next chord starts updated snapshot");
-        check(play.nextDue(5,step)&&step.x==-3,"next chord uses updated displacement");
+        check(play.nextDue(5,step)&&step.x==3,"next chord uses updated displacement with positive dx to the right");
     }
     std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
     return 0;
