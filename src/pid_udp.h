@@ -51,7 +51,7 @@ struct PidSettings {
     bool predictionEnabled=true;
     double latencyCompMs=8.0; // unmeasured downstream delay reserve; capture age and measured dispatch are separate.
     double maxPredictionMs=35.0; // shared cap for capture-age plus output-delay horizon.
-    double maxLeadPx=12.0;
+    double maxLeadPx=32.0; // default lead budget; runtime configuration can choose 0..64 px.
     double velocityAlpha=0.35; // EMA alpha at a 10 ms / 100 Hz reference interval.
     double maxTargetSpeed=2500.0;
 };
@@ -206,6 +206,21 @@ public:
         lastFrameAt_={};
     }
 
+    // Retain a trusted track through a brief detector dropout. The caller
+    // invokes this on no-target frames; after the bounded gap the state is cleared
+    // so a later target cannot inherit stale velocity.
+    bool expireIfStale(std::chrono::steady_clock::time_point frameAt,
+                       double maxGapMs=50.0) {
+        if(!valid_ || frameAt<=lastFrameAt_) return false;
+        const double gapMs=std::chrono::duration<double,std::milli>(
+            frameAt-lastFrameAt_).count();
+        const double limit=std::clamp(
+            std::isfinite(maxGapMs)?maxGapMs:50.0,1.0,200.0);
+        if(gapMs<=limit) return false;
+        reset();
+        return true;
+    }
+
     // Robust alpha-beta observer in screen coordinates. Huber weighting limits
     // isolated detector jumps. A measured axis reversal gets a faster observer
     // update, but a hard outlier cannot change the trusted velocity state.
@@ -243,7 +258,7 @@ public:
         const double dt=valid_&&frameAt>lastFrameAt_
             ?std::chrono::duration<double>(frameAt-lastFrameAt_).count():0.0;
         const double jump=std::hypot(dx,dy);
-        if(!valid_||classId!=classId_||dt<0.001||dt>0.20||jump>80.0) {
+        if(!valid_||classId!=classId_||dt<0.001||dt>0.050||jump>80.0) {
             valid_=true;classId_=classId;lastX_=x;lastY_=y;
             lastFrameAt_=frameAt;velocityX_=velocityY_=0.0;
             accelerationX_=accelerationY_=0.0;
@@ -327,6 +342,10 @@ public:
         if(!settings.predictionEnabled)return {x,y};
         double leadX=velocityX_*lastHorizonMs_/1000.0;
         double leadY=velocityY_*lastHorizonMs_/1000.0;
+        // A confirmed one-sample reversal updates velocity immediately, but
+        // halves only that axis' first extrapolation to reduce reversal overshoot.
+        if(reversingX_) leadX*=0.5;
+        if(reversingY_) leadY*=0.5;
         const double leadLimit=std::clamp(settings.maxLeadPx,0.0,64.0);
         const double leadLength=std::hypot(leadX,leadY);
         if(leadLength>leadLimit&&leadLength>0.0) {
