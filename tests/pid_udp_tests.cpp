@@ -233,7 +233,7 @@ int main() {
             f<<"[global]\nrevision=42\nroi=320\ncrosshair_enabled=1\nidle_inference_fps=12\nactive_inference_fps=60\n"
              <<"[crosshair]\nmode=1\nsearch_radius=42\nmin_pixels=5\nh_min=170\nh_max=10\ns_min=140\ns_max=255\nv_min=100\nv_max=255\nrgb_r=10\nrgb_g=220\nrgb_b=20\nrgb_tolerance=32\n"
              <<"[pid]\nkp_x=0.4\nprediction_enabled=1\nlatency_comp_ms=6\n"
-             <<"[classes]\nclass2_enabled=1\nclass2_priority=3\nclass2_x=0.45\nclass2_y=0.6\nclass2_confidence=0.25\n";
+             <<"[classes]\nclass2_enabled=1\nclass2_priority=3\nclass2_x=0.45\nclass2_y=0.6\nclass2_confidence=0.25\nclass2_hotkey=CTRL+F2\nclass3_hotkey=SHIFT+F3\n";
         }
         RuntimeSettingsFile base,loaded;std::string error;
         check(loadRuntimeSettingsIni(path,base,loaded,error),"valid runtime INI should load");
@@ -251,8 +251,11 @@ int main() {
               "additional detection classes should be configurable");
         check(std::abs(loaded.pid.classes[2].xRatio-0.45)<1e-9,
               "per-class target point should load");
+        check(loaded.classHotkeys[2].virtualKey==0x71&&loaded.classHotkeys[2].modifiers==1&&
+              loaded.classHotkeys[3].virtualKey==0x72&&loaded.classHotkeys[3].modifiers==2,
+              "per-class Ctrl/Shift hotkey bindings should load");
         const auto original=loaded;
-        for(const char* invalid:{"[global]\nroi=256\nroi=320\n","[global]\nroi 256\n","roi=256\n","[resource]\nlow=95\nhigh=85\n"}) {
+        for(const char* invalid:{"[global]\nroi=256\nroi=320\n","[global]\nroi 256\n","roi=256\n","[resource]\nlow=95\nhigh=85\n","[classes]\nclass0_hotkey=ALT+F4\n","[classes]\nclass0_hotkey=CTRL+F1\nclass1_hotkey=CTRL+F1\n"}) {
             {std::ofstream f(path,std::ios::binary|std::ios::trunc);f<<invalid;}
             check(!loadRuntimeSettingsIni(path,base,loaded,error),"reject malformed/duplicate/inconsistent config");
             check(loaded.revision==original.revision&&loaded.roi==original.roi,"rejection preserves last valid snapshot");
