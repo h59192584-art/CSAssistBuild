@@ -1713,6 +1713,8 @@ public:
     }
     void stop() {
         requestWorkerStop();
+        // Wake a trajectory producer blocked by queue backpressure before joining it.
+        if(controlSender&&controlSender->isDirectMakcu())controlSender->setPuzzleArmed(false);
         if(puzzleThread.joinable())puzzleThread.join();
         if(runtimeConfigThread.joinable())runtimeConfigThread.join();
         inferenceCv.notify_all();
