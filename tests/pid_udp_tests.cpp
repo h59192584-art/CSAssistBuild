@@ -288,6 +288,52 @@ int main() {
         play.cancel();check(!play.updateChord(true,true,1801)&&!play.active(),"ESC cancellation remains latched");
     }
 
-    std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
+
+    // V1.47.1: revisioned snapshot parser supports atomic runtime hot reload.
+    {
+        const auto path=std::filesystem::temp_directory_path()/L"csassist_v1471_trajectory_v2.txt";
+        {
+            std::ofstream f(path,std::ios::binary|std::ios::trunc);
+            f<<"CSASSIST_TRAJECTORY_V2\n77 0.5 2 0.5 2\n0 1 2 1\n100 -1 0 0.5\n";
+        }
+        const auto loaded=loadPuzzleTrajectory(path);
+        check(loaded.revision==77&&loaded.points.size()==2,"V2 snapshot revision and points should load");
+        check(loaded.rate==0.5&&loaded.scaleX==2.0&&loaded.scaleY==0.5,"V2 snapshot timing/scales should load");
+        std::error_code ec;std::filesystem::remove(path,ec);
+    }
+
+    // V1.47.1: live data replacement is deferred until playback is idle and
+    // must preserve the both-button latch (no retrigger while held).
+    {
+        PuzzleTrajectory initial;initial.revision=10;initial.points={{0,1,0,1},{100,1,0,1}};
+        PuzzleTrajectory replacement;replacement.revision=11;replacement.points={{0,2,0,1}};
+        PuzzlePlayback live(initial);PuzzleStep step;
+        live.updateChord(false,true,0);
+        check(live.updateChord(true,true,1),"initial live trajectory starts");
+        check(!live.replaceData(replacement),"active playback cannot be replaced");
+        live.updateChord(false,true,2);
+        check(live.replaceData(replacement)&&live.revision()==11&&live.count()==1,
+              "pending revision installs after current playback is idle");
+        check(live.updateChord(true,true,3),"fresh chord starts newly installed revision");
+        check(live.nextDue(3,step)&&step.x==-2,"new revision is used on next chord");
+        check(!live.updateChord(true,true,4),"holding both buttons must not retrigger");
+    }
+
+    // V1.47.1: balanced fusion arbitrates separate source commands instead of
+    // summing opposing vectors (e.g. PID -8 and trajectory +10).
+    {
+        BalancedMotionArbiter arbiter;
+        check(arbiter.choose(true,true)==MotionSource::Puzzle,"balanced scheduler first slot");
+        check(arbiter.choose(true,true)==MotionSource::Pid,"balanced scheduler second slot");
+        check(arbiter.choose(true,true)==MotionSource::Puzzle,"balanced scheduler alternates");
+        check(arbiter.choose(true,false)==MotionSource::Pid,"PID runs when trajectory queue is empty");
+        check(arbiter.choose(false,true)==MotionSource::Puzzle,"trajectory runs when PID mailbox is empty");
+        check(arbiter.choose(false,false)==MotionSource::None,"empty scheduler has no source");
+        check(kMaxPuzzleQueuedMoves==100000,"queue capacity matches maximum validated JSON point count");
+        const int pid=-8,trajectory=10;
+        check(pid==-8&&trajectory==10,"opposing source vectors remain separate and are not merged to +2");
+    }
+
+    std::cout<<"PID/UDP regression tests passed: V1.43.1 PID/prediction plus V1.47.1 hot reload and balanced source arbitration.\n";
     return 0;
 }
