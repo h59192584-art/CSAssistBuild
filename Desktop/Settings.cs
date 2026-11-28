@@ -46,7 +46,7 @@ namespace CSAssist.Desktop {
       System.Text.RegularExpressions.Regex.IsMatch(key,@"^F([1-9]|1[0-2])$")||
       System.Text.RegularExpressions.Regex.IsMatch(key,@"^NUMPAD[0-9]$")||
       new[]{"SPACE","TAB","ENTER","BACKSPACE","HOME","END","INSERT","DELETE","PAGEUP","PAGEDOWN","LEFT","RIGHT","UP","DOWN"}.Contains(key);
-   if(!valid)throw new InvalidDataException("按键支持 A-Z、0-9、F1-F12、小键盘数字及常用导航键");
+   if(!valid)throw new InvalidDataException("按键支持 A-Z、0、4-9、F1-F12、小键盘数字及常用导航键");
    if((key=="F4"&&alt)||(key=="DELETE"&&ctrl&&alt))throw new InvalidDataException("不允许使用 Alt+F4 或 Ctrl+Alt+Delete");
    if(new[]{"F5","F6","S","D","1","2","3"}.Contains(key))throw new InvalidDataException("该按键保留给程序的启动、停止或窗口控制功能");
    var canonical=new List<string>();if(ctrl)canonical.Add("CTRL");if(shift)canonical.Add("SHIFT");if(alt)canonical.Add("ALT");canonical.Add(key);
