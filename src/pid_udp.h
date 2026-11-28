@@ -634,6 +634,12 @@ public:
     double lastRawY()const{return lastRawY_;}
     double lastAdaptiveAlphaX()const{return pidX_.lastAdaptiveAlpha();}
     double lastAdaptiveAlphaY()const{return pidY_.lastAdaptiveAlpha();}
+    double lastEffectiveDTermX()const{return pidX_.lastEffectiveDTerm();}
+    double lastEffectiveDTermY()const{return pidY_.lastEffectiveDTerm();}
+    bool lastStableTrackingX()const{return pidX_.lastStableTracking();}
+    bool lastStableTrackingY()const{return pidY_.lastStableTracking();}
+    bool lastDTermLimitedX()const{return pidX_.lastDTermLimited();}
+    bool lastDTermLimitedY()const{return pidY_.lastDTermLimited();}
     uint64_t pidReversalCount()const{return pidX_.reversalCount()+pidY_.reversalCount();}
     const PidSettings& settings()const{return settings_;}
 };
