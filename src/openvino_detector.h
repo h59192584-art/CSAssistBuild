@@ -1,4 +1,5 @@
 #pragma once
+#include "roi_coordinates.h"
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
 #include <openvino/core/preprocess/pre_post_process.hpp>
@@ -283,9 +284,9 @@ public:
     }
     void wait(int id){requests_.at(id).wait();}
     std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int id=0) {
-        prepareCpu(bgra,width,height,stats,id);requests_.at(id).infer();return decode(id,stats,std::chrono::steady_clock::now());
+        prepareCpu(bgra,width,height,stats,id);requests_.at(id).infer();return decode(id,stats,std::chrono::steady_clock::now(),width,height);
     }
-    std::vector<YoloDetection> decode(int id,YoloRunStats& stats,std::chrono::steady_clock::time_point completed) {
+    std::vector<YoloDetection> decode(int id,YoloRunStats& stats,std::chrono::steady_clock::time_point completed,int width,int height) {
         using clock=std::chrono::steady_clock;
         auto& worker=workers_.at(id);auto& request=requests_.at(id);
         const auto t0=worker.prepStart,t1=worker.inferStart,t2=completed;
@@ -326,7 +327,6 @@ public:
         std::copy_n(values,6,stats.rawRow0.begin());
         stats.outputAbsMax=outputAbsMax;
         const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
-        const float toCanonical=416.0f/static_cast<float>(inputSize_);
         float topScore=-std::numeric_limits<float>::infinity();
         stats.finiteScoreRows=0;stats.aboveThresholdRows=0;
         stats.validClassRows=0;stats.validBoxRows=0;
@@ -348,13 +348,13 @@ public:
             if(!std::isfinite(row[5])||row[5]<0||row[5]>10000)continue;
             ++stats.validClassRows;
             int cls=static_cast<int>(std::lround(row[5]));
-            float x1=row[0]*coordinateScale*toCanonical;
-            float y1=row[1]*coordinateScale*toCanonical;
-            float x2=row[2]*coordinateScale*toCanonical;
-            float y2=row[3]*coordinateScale*toCanonical;
+            float x1=modelCoordinateToRoi(row[0],coordinateScale,inputSize_,width);
+            float y1=modelCoordinateToRoi(row[1],coordinateScale,inputSize_,height);
+            float x2=modelCoordinateToRoi(row[2],coordinateScale,inputSize_,width);
+            float y2=modelCoordinateToRoi(row[3],coordinateScale,inputSize_,height);
             if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,416.0f);y1=std::clamp(y1,0.0f,416.0f);
-            x2=std::clamp(x2,0.0f,416.0f);y2=std::clamp(y2,0.0f,416.0f);
+            x1=std::clamp(x1,0.0f,static_cast<float>(width));y1=std::clamp(y1,0.0f,static_cast<float>(height));
+            x2=std::clamp(x2,0.0f,static_cast<float>(width));y2=std::clamp(y2,0.0f,static_cast<float>(height));
             if(x2<=x1||y2<=y1)continue;
             ++stats.validBoxRows;
             detections.push_back({x1,y1,x2,y2,score,cls});
