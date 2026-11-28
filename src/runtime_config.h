@@ -10,6 +10,23 @@
 #include <sstream>
 #include <string>
 
+inline bool samePidSettings(const PidSettings& a,const PidSettings& b) {
+    if(a.kpX!=b.kpX||a.kiX!=b.kiX||a.kdX!=b.kdX||
+       a.kpY!=b.kpY||a.kiY!=b.kiY||a.kdY!=b.kdY||
+       a.deadzone!=b.deadzone||a.maxMove!=b.maxMove||
+       a.directionBrake!=b.directionBrake||a.smooth!=b.smooth||
+       a.derivativeFilterMs!=b.derivativeFilterMs||a.minConfidence!=b.minConfidence||
+       a.predictionEnabled!=b.predictionEnabled||a.latencyCompMs!=b.latencyCompMs||
+       a.maxPredictionMs!=b.maxPredictionMs||a.maxLeadPx!=b.maxLeadPx||
+       a.velocityAlpha!=b.velocityAlpha||a.maxTargetSpeed!=b.maxTargetSpeed)return false;
+    for(size_t i=0;i<a.classes.size();++i) {
+        const auto& x=a.classes[i];const auto& y=b.classes[i];
+        if(x.enabled!=y.enabled||x.priority!=y.priority||x.xRatio!=y.xRatio||
+           x.yRatio!=y.yRatio||x.minConfidence!=y.minConfidence)return false;
+    }
+    return true;
+}
+
 struct RuntimeSettingsFile {
     PidSettings pid;
     int revision=0;
