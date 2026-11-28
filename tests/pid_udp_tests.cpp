@@ -6,6 +6,7 @@
 #include "../src/pid_udp.h"
 #include "../src/runtime_config.h"
 #include "../src/trajectory_puzzle.h"
+#include "../src/motion_fusion.h"
 
 static void check(bool ok,const char* message) {
     if(!ok) {
@@ -288,6 +289,31 @@ int main() {
         play.cancel();check(!play.updateChord(true,true,1801)&&!play.active(),"ESC cancellation remains latched");
     }
 
+    // Balanced fusion preserves separate source dispatch and never
+    // collapses opposing PID/trajectory vectors into one zero vector.
+    {
+        BalancedMotionScheduler scheduler;
+        check(scheduler.choose(true,true)==MotionOutputSource::Trajectory,"balanced fusion starts with trajectory");
+        check(scheduler.choose(true,true)==MotionOutputSource::Pid,"balanced fusion alternates to PID");
+        check(scheduler.choose(true,true)==MotionOutputSource::Trajectory,"balanced fusion alternates back to trajectory");
+        check(scheduler.choose(true,false)==MotionOutputSource::Pid,"single pending PID is not delayed");
+        check(scheduler.choose(false,true)==MotionOutputSource::Trajectory,"single pending trajectory is not delayed");
+    }
+    // Runtime snapshot replacement is idle-only and preserves the chord latch.
+    {
+        PuzzleTrajectory original;original.revision=7;original.points={{0,1,0,1}};
+        PuzzlePlayback play(original);
+        check(!play.updateChord(true,true,0),"held-at-start chord remains unarmed");
+        play.updateChord(false,true,1);
+        check(play.updateChord(true,true,2),"initial chord starts");
+        PuzzleTrajectory replacement;replacement.revision=8;replacement.points={{0,3,0,1}};
+        check(!play.replaceData(replacement),"active playback cannot be replaced");
+        play.updateChord(false,true,3);
+        check(play.replaceData(replacement)&&play.revision()==8&&play.count()==1,"idle playback accepts newest snapshot");
+        check(!play.updateChord(false,true,4),"neutral update only rearms");
+        check(play.updateChord(true,true,5),"next chord starts updated snapshot");
+        check(play.nextDue(5,step)&&step.x==-3,"next chord uses updated displacement");
+    }
     std::cout<<"PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.\n";
     return 0;
 }
