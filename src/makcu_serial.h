@@ -168,8 +168,18 @@ class MakcuSerialSender {
             if(x==0&&y==0)continue;
             char cmd[64]{};
             const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
+            // Close the release/disable race once more immediately before WriteFile.
+            // After WriteFile begins, an in-flight serial command cannot be recalled.
+            if(havePid&&(!armed_.load(std::memory_order_acquire)||
+                generation!=outputGeneration_.load(std::memory_order_acquire))) {
+                cancelled_.fetch_add(1,std::memory_order_relaxed);
+                continue;
+            }
+            if(havePuzzle&&!puzzleValid(puzzleGen)) {
+                puzzleCancelled_.fetch_add(1,std::memory_order_relaxed);
+                continue;
+            }
             const auto writeStarted=std::chrono::steady_clock::now();
-            // A command already handed to WriteFile cannot be recalled.
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
