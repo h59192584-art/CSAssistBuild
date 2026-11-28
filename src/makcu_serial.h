@@ -167,7 +167,7 @@ class MakcuSerialSender {
             const int x=px,y=py;
             if(x==0&&y==0)continue;
             char cmd[64]{};
-            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\\r\\n",x,y);
+            const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
             const auto writeStarted=std::chrono::steady_clock::now();
             // A command already handed to WriteFile cannot be recalled.
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
