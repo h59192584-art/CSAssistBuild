@@ -105,7 +105,7 @@ namespace CSAssist.Desktop {
     foreach(var spec in group)list.Children.Add(Field(spec));
     exp.Content=list;page.Children.Add(exp);
    }
-   classHotkeyStatus=Txt("类别状态：等待核心启动。类别快捷键仅切换该类别是否参与目标选择，不会卸载模型。");
+   classHotkeyStatus=Txt("类别状态：等待核心启动。启用设备输出后，类别快捷键仅切换该类别是否参与目标选择，不会卸载模型或停止 YOLO 推理。");
    c.Children.Add(classHotkeyStatus);
    var row=new WrapPanel();
    row.Children.Add(Btn("选择 ONNX / IR",()=>{var o=new OpenFileDialog{Filter="ONNX / IR 模型 (*.onnx;*.xml)|*.onnx;*.xml|ONNX (*.onnx)|*.onnx|OpenVINO IR (*.xml)|*.xml",CheckFileExists=true};if(o.ShowDialog()==true){((TextBox)edits["model"]).Text=o.FileName;_ = InspectModel();}}));
