@@ -2704,8 +2704,8 @@ void mouseHotkeyPollerMain() {
                 (GetAsyncKeyState(sampleVk)&0x8000)!=0;
             if(sampleComboDown&&!lastCrosshairSampleDown)engine->requestCrosshairSample();
             lastCrosshairSampleDown=sampleComboDown;
-            if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire))
-            for(size_t i=0;i<lastClassDown.size();++i) {
+            if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)) {
+                for(size_t i=0;i<lastClassDown.size();++i) {
                 const int classVk=engine->classHotkeyVirtualKey(i);
                 const int required=engine->classHotkeyModifierMask(i);
                 const bool comboDown=classVk>0&&currentModifiers==required&&
@@ -2713,6 +2713,7 @@ void mouseHotkeyPollerMain() {
                 if(comboDown&&!lastClassDown[i])
                     engine->toggleClassForHotkey(classVk,required);
                 lastClassDown[i]=comboDown;
+                }
             }
         }
         if(timer&&mouseHotkeyPollerStopEvent) {
