@@ -547,6 +547,13 @@ public:
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
     void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
     bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}
+    size_t puzzleQueueDepth()const{return makcu_?makcu_->puzzleQueueDepth():0;}
+    uint64_t puzzleQueueHighWater()const{return makcu_?makcu_->puzzleQueueHighWater():0;}
+    uint64_t puzzleQueueRejected()const{return makcu_?makcu_->puzzleQueueRejected():0;}
+    double puzzleQueueMaxAgeMs()const{return makcu_?makcu_->puzzleQueueMaxAgeMs():0.0;}
+    uint64_t fusionPidWrites()const{return makcu_?makcu_->fusionPidWrites():0;}
+    uint64_t fusionTrajectoryWrites()const{return makcu_?makcu_->fusionTrajectoryWrites():0;}
+    uint64_t fusionBothPendingSlots()const{return makcu_?makcu_->fusionBothPendingSlots():0;}
     uint64_t puzzleAccepted()const{return makcu_?makcu_->puzzleAccepted():0;}
     uint64_t puzzleWritten()const{return makcu_?makcu_->puzzleWritten():0;}
     uint64_t puzzleCancelled()const{return makcu_?makcu_->puzzleCancelled():0;}
