@@ -479,11 +479,14 @@ class Engine {
     std::unique_ptr<CrosshairTracker> crosshairTracker;
     std::filesystem::path crosshairConfigPath;
     std::chrono::steady_clock::time_point crosshairLastCapturedAt{};
+    int crosshairTrackedWidth=0,crosshairTrackedHeight=0;
+    std::atomic<int> crosshairFrameW{0},crosshairFrameH{0};
     struct CrosshairSnapshot {
         std::chrono::steady_clock::time_point capturedAt{};
         bool configured=false,found=false;
         double x=0.0,y=0.0,score=0.0;
         int pixels=0,hue=0,saturation=0,value=0;
+        int width=0,height=0;
     };
     std::thread crosshairThread;
     std::mutex crosshairQueueMtx;
@@ -512,6 +515,11 @@ class Engine {
     bool hasLastPidTarget=false;
 
     std::chrono::steady_clock::time_point lastDetectionFrameTime{};
+    int detectionFrameW=0,detectionFrameH=0;
+    int controlFrameW=0,controlFrameH=0; // protected by resultMtx
+    std::chrono::steady_clock::time_point roiChangedAt{};
+    std::atomic<int> coordinateFrameW{0},coordinateFrameH{0};
+    std::atomic<double> effectiveActiveLeadCap{24.0},effectiveActiveLeadMs{8.0},effectiveBaseLeadCap{32.0};
     std::string providerName="not initialized";
     std::string preprocessPathName="not initialized";
     std::string captureModeName="MONITOR";
@@ -773,10 +781,13 @@ class Engine {
             }
             if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty()||width<=0||height<=0)continue;
             CrosshairSnapshot snapshot;
-            snapshot.capturedAt=capturedAt;
+            snapshot.capturedAt=capturedAt;snapshot.width=width;snapshot.height=height;
             {
                 std::lock_guard<std::mutex> lock(crosshairMtx);
                 if(!crosshairTracker||capturedAt<=crosshairLastCapturedAt)continue;
+                if(crosshairTrackedWidth!=width||crosshairTrackedHeight!=height){
+                    crosshairTracker->reset();crosshairTrackedWidth=width;crosshairTrackedHeight=height;
+                }
                 const auto started=std::chrono::steady_clock::now();
                 double x=width*0.5,y=height*0.5;
                 crosshairTracker->updateBgra(frame->data(),width,height,x,y);
@@ -794,6 +805,7 @@ class Engine {
             }
             crosshairConfigured.store(snapshot.configured,std::memory_order_relaxed);
             crosshairFound.store(snapshot.found,std::memory_order_relaxed);
+            crosshairFrameW.store(width);crosshairFrameH.store(height);
             crosshairX.store(snapshot.x,std::memory_order_relaxed);
             crosshairY.store(snapshot.y,std::memory_order_relaxed);
             crosshairScore.store(snapshot.score,std::memory_order_relaxed);
@@ -814,19 +826,19 @@ class Engine {
     // If no reticle is visible/configured/fresh, ROI center remains a valid origin.
     bool crosshairOriginForFrame(std::chrono::steady_clock::time_point capturedAt,
         int frameW,int frameH,double& originX,double& originY) {
-        originX=208.0;originY=208.0;
+        originX=frameW*0.5;originY=frameH*0.5;
         if(!crosshairEnabled.load(std::memory_order_acquire)||frameW<=0||frameH<=0)return false;
         CrosshairSnapshot snapshot;
         bool haveSnapshot=false;
         {
             std::lock_guard<std::mutex> lock(crosshairSnapshotMtx);
             for(auto it=crosshairSnapshots.rbegin();it!=crosshairSnapshots.rend();++it) {
-                if(it->capturedAt<=capturedAt) {snapshot=*it;haveSnapshot=true;break;}
+                if(it->capturedAt<=capturedAt&&it->width==frameW&&it->height==frameH) {snapshot=*it;haveSnapshot=true;break;}
             }
         }
         if(!haveSnapshot||!snapshot.found||capturedAt-snapshot.capturedAt>std::chrono::milliseconds(50))return false;
-        originX=snapshot.x*416.0/static_cast<double>(frameW);
-        originY=snapshot.y*416.0/static_cast<double>(frameH);
+        originX=snapshot.x;
+        originY=snapshot.y;
         return true;
     }
 
@@ -1066,14 +1078,24 @@ class Engine {
         using clock=Clock;
         std::lock_guard<std::mutex> publishLock(resultMtx);
         if(stopping.load(std::memory_order_acquire))return;
+        if(frameW<=0||frameH<=0||capturedAt<roiChangedAt||frameW>size.load()||frameH>size.load())return;
+        // Reject an older asynchronous result before it can reset the new geometry.
+        {std::lock_guard<std::mutex> lock(mtx);if(capturedAt<lastDetectionFrameTime)return;}
+        if(controlFrameW!=frameW||controlFrameH!=frameH){
+            {std::lock_guard<std::mutex> lock(motionMtx);motionPredictor.reset();}
+            {std::lock_guard<std::mutex> lock(targetSelectionMtx);lockedTargetClass=-1;lockedTargetAt={};}
+            {std::lock_guard<std::mutex> lock(controlMtx);if(controlSender)controlSender->reset();hasLastPidTarget=false;}
+            {std::lock_guard<std::mutex> lock(mtx);latestAimPoint.reset();latestPredictedAimPoint.reset();}
+            controlFrameW=frameW;controlFrameH=frameH;
+        }
         done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
-                const PidSettings cfg=runtimeSettingsSnapshot();
+                const PidSettings cfg=nativeRoiSettings(runtimeSettingsSnapshot(),frameW,frameH);
 
                 // Read a recent reticle observation produced by the independent worker.
                 // Missing/stale reticle observations intentionally fall back to ROI center.
-                double aimOriginX=208.0,aimOriginY=208.0;
+                double aimOriginX=frameW*0.5,aimOriginY=frameH*0.5;
                 const bool reticleFound=crosshairOriginForFrame(capturedAt,frameW,frameH,aimOriginX,aimOriginY);
                 crosshairOriginUsingReticle.store(crosshairEnabled.load(std::memory_order_acquire)&&reticleFound,
                     std::memory_order_relaxed);
@@ -1091,7 +1113,7 @@ class Engine {
                 const uint32_t activeClassMask=runtimeClassEnabledMask.load(std::memory_order_acquire);
                 if(controlSender) {
                     int previousClass=-1;
-                    double previousX=208.0,previousY=208.0;
+                    double previousX=frameW*0.5,previousY=frameH*0.5;
                     bool lockValid=false;
                     {
                         std::lock_guard<std::mutex> lock(targetSelectionMtx);
@@ -1130,7 +1152,7 @@ class Engine {
                             aimErrorX=dx;
                             aimErrorY=dy;
                             previewAim=std::make_pair(centerX,targetY);
-                            aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
+                            aim=std::make_pair(centerX,targetY);
                         }
                     }
                 }
@@ -1145,6 +1167,9 @@ class Engine {
                         latestAimPoint=previewAim;
                         latestAimClass=aim?aimClass:-1;
                         lastDetectionFrameTime=capturedAt;
+                        detectionFrameW=frameW;detectionFrameH=frameH;
+                        coordinateFrameW.store(frameW);coordinateFrameH.store(frameH);
+                        effectiveActiveLeadCap.store(cfg.activeLeadMaxPx);effectiveActiveLeadMs.store(cfg.activeLeadMs);effectiveBaseLeadCap.store(cfg.maxLeadPx);
                     } else {
                         ++supersededResults;
                     }
@@ -1216,8 +1241,7 @@ class Engine {
                     predictedAim=predicted;
                     assistPredictedLeadX.store(predicted.first-previewAim->first,std::memory_order_relaxed);
                     assistPredictedLeadY.store(predicted.second-previewAim->second,std::memory_order_relaxed);
-                    aim=std::make_pair(predicted.first/416.0*frameW,
-                                       predicted.second/416.0*frameH);
+                    aim=predicted;
                     std::lock_guard<std::mutex> lock(mtx);
                     latestPredictedAimPoint=predictedAim;
                 } else if(isLatest) {
@@ -1286,8 +1310,8 @@ class Engine {
                     } else {
                         const double targetX=aim->first;
                         const double targetY=aim->second;
-                        const double measuredX=previewAim->first/416.0*frameW;
-                        const double measuredY=previewAim->second/416.0*frameH;
+                        const double measuredX=previewAim->first;
+                        const double measuredY=previewAim->second;
                         const double jumpX=measuredX-lastPidTargetX;
                         const double jumpY=measuredY-lastPidTargetY;
                         if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
@@ -1305,20 +1329,13 @@ class Engine {
                             hasLastPidTarget=false;
                             assistHotkeyResetPending.store(false,std::memory_order_release);
                         } else {
-                            const double originFrameX=aimOriginX/416.0*frameW;
-                            const double originFrameY=aimOriginY/416.0*frameH;
-                            MotionControlState scaledMotion=motionState;
-                            const double scaleX=static_cast<double>(frameW)/416.0;
-                            const double scaleY=static_cast<double>(frameH)/416.0;
-                            scaledMotion.velocityX*=scaleX;
-                            scaledMotion.accelerationX*=scaleX;
-                            scaledMotion.velocityY*=scaleY;
-                            scaledMotion.accelerationY*=scaleY;
-                            controlSender->setMotionContext(scaledMotion);
+                            const double originFrameX=aimOriginX;
+                            const double originFrameY=aimOriginY;
+                            controlSender->setMotionContext(motionState);
                             const auto controlStarted=Clock::now();
                             const bool feedbackValid=motionState.confidence>0.0;
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt,
-                                aimErrorX*scaleX,aimErrorY*scaleY,feedbackValid,activeLeadX*scaleX,activeLeadY*scaleY);
+                                aimErrorX,aimErrorY,feedbackValid,activeLeadX,activeLeadY);
                             assistControlEnqueueMs.store(std::chrono::duration<double,std::milli>(
                                 Clock::now()-controlStarted).count(),std::memory_order_relaxed);
                             assistPidRawX.store(controlSender->lastRawX(),std::memory_order_relaxed);
@@ -1497,7 +1514,7 @@ class Engine {
             try {
                 // The callback already signaled completion; wait here only drains the callback itself.
                 ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
-                auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
+                auto results=ovDetector->decode(id,job.stats,job.completed,job.width,job.height);++callbackCompleted;if(job.gpu)++gpuCompleted;
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
@@ -1777,7 +1794,17 @@ public:
         }catch(...){}
     }
     bool failed() const noexcept {return fatalWorkerFailure.load(std::memory_order_acquire);}
-    void resize(int n){size=std::clamp(n,64,1440);}
+    void resize(int n){
+        const int next=std::clamp(n,64,1440);
+        std::lock_guard<std::mutex> publishLock(resultMtx);
+        if(next==size.load())return;
+        roiChangedAt=Clock::now();size.store(next);
+        controlFrameW=controlFrameH=0;
+        {std::lock_guard<std::mutex> lock(motionMtx);motionPredictor.reset();}
+        {std::lock_guard<std::mutex> lock(targetSelectionMtx);lockedTargetClass=-1;lockedTargetAt={};}
+        {std::lock_guard<std::mutex> lock(controlMtx);if(controlSender)controlSender->reset();hasLastPidTarget=false;}
+        {std::lock_guard<std::mutex> lock(mtx);detections.clear();latestAimPoint.reset();latestPredictedAimPoint.reset();detectionFrameW=detectionFrameH=0;}
+    }
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
     void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
@@ -2245,7 +2272,11 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
-                <<" | ActiveLeadXY="<<assistActiveLeadX.load()<<","<<assistActiveLeadY.load()
+                <<" | ControlCoordinates=NativeROI"
+                 <<" | ControlRoiWH="<<coordinateFrameW.load()<<"x"<<coordinateFrameH.load()
+                 <<" | ActiveLeadMaxPx="<<effectiveActiveLeadCap.load()
+                 <<" | ActiveLeadMs="<<effectiveActiveLeadMs.load()
+                 <<" | ActiveLeadXY="<<assistActiveLeadX.load()<<","<<assistActiveLeadY.load()
                  <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
                 <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
                 <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
@@ -2274,7 +2305,7 @@ public:
                 <<" | PredictionEnabled="<<(pidLogSettings.predictionEnabled?1:0)
                 <<" | PredictionLatencyCompMs="<<pidLogSettings.latencyCompMs
                 <<" | PredictionMaxMs="<<pidLogSettings.maxPredictionMs
-                <<" | PredictionMaxLeadPx="<<pidLogSettings.maxLeadPx
+                <<" | PredictionMaxLeadPx="<<effectiveBaseLeadCap.load()
                 <<" | VelocityAlphaRef100Hz="<<pidLogSettings.velocityAlpha
                 <<" | UDPPacketsSent="<<assistUpdates.load()
                 <<" | UDPZeroPackets="<<assistZeroPackets.load()
@@ -2345,7 +2376,7 @@ public:
             frameAim=latestAimPoint;
             framePredictedAim=latestPredictedAimPoint;
             frameAimClass=latestAimClass;
-            if(lastDetectionFrameTime.time_since_epoch().count()==0 ||
+            if(detectionFrameW!=pw||detectionFrameH!=ph||lastDetectionFrameTime.time_since_epoch().count()==0 ||
                std::chrono::steady_clock::now()-lastDetectionFrameTime>std::chrono::milliseconds(90)) {
                 frameDetections.clear();
                 frameAim.reset();
@@ -2372,10 +2403,10 @@ public:
         HGDIOBJ oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
         SetBkMode(dc,TRANSPARENT);
         for(const auto& det:frameDetections) {
-            int x1=static_cast<int>(det.x1*viewW/416.0f);
-            int y1=static_cast<int>(det.y1*viewH/416.0f);
-            int x2=static_cast<int>(det.x2*viewW/416.0f);
-            int y2=static_cast<int>(det.y2*viewH/416.0f);
+            int x1=static_cast<int>(det.x1*viewW/imageW);
+            int y1=static_cast<int>(det.y1*viewH/imageH);
+            int x2=static_cast<int>(det.x2*viewW/imageW);
+            int y2=static_cast<int>(det.y2*viewH/imageH);
             Rectangle(dc,x1,y1,x2,y2);
             wchar_t label[80]{};
             swprintf_s(label,L"%s  %.0f%%",detectionClassName(det.classId),det.confidence*100.0f);
@@ -2384,8 +2415,8 @@ public:
         }
         SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
         if(frameAim) {
-            const int ax=static_cast<int>(frameAim->first*viewW/416.0);
-            const int ay=static_cast<int>(frameAim->second*viewH/416.0);
+            const int ax=static_cast<int>(frameAim->first*viewW/imageW);
+            const int ay=static_cast<int>(frameAim->second*viewH/imageH);
             HPEN aimPen=CreatePen(PS_SOLID,3,RGB(255,64,64));
             HGDIOBJ oldAimPen=SelectObject(dc,aimPen);
             HGDIOBJ oldAimBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
@@ -2400,8 +2431,8 @@ public:
             SelectObject(dc,oldAimBrush);SelectObject(dc,oldAimPen);DeleteObject(aimPen);
         }
         if(framePredictedAim) {
-            const int px=static_cast<int>(framePredictedAim->first*viewW/416.0);
-            const int py=static_cast<int>(framePredictedAim->second*viewH/416.0);
+            const int px=static_cast<int>(framePredictedAim->first*viewW/imageW);
+            const int py=static_cast<int>(framePredictedAim->second*viewH/imageH);
             HPEN predictedPen=CreatePen(PS_DOT,2,RGB(255,180,0));
             HGDIOBJ oldPredicted=SelectObject(dc,predictedPen);
             MoveToEx(dc,px-9,py,nullptr);LineTo(dc,px+10,py);
@@ -2415,7 +2446,7 @@ public:
             MoveToEx(dc,centerX-10,centerY,nullptr);LineTo(dc,centerX+11,centerY);
             MoveToEx(dc,centerX,centerY-10,nullptr);LineTo(dc,centerX,centerY+11);
             SelectObject(dc,oldCenter);DeleteObject(centerPen);
-            if(haveCrosshair) {
+            if(haveCrosshair&&crosshairFrameW.load()==imageW&&crosshairFrameH.load()==imageH) {
                 const int rx=static_cast<int>(reticleX*viewW/imageW);
                 const int ry=static_cast<int>(reticleY*viewH/imageH);
                 HPEN reticlePen=CreatePen(PS_SOLID,2,RGB(0,255,255));
@@ -2430,11 +2461,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V1.47.8 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.47.9 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.47.9 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V1.47.9 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V1.47.8 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V1.47.9 | Orange=predicted point | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3237,7 +3268,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.47.8] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.47.9] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
