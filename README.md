@@ -1,3 +1,7 @@
+# CSAssist V1.47.1 — runtime trajectory snapshots and balanced fusion
+
+This branch builds on V1.47 and preserves the V1.43.1 PID/prediction parameter baseline. Trajectory JSON and scale changes are saved as atomic versioned snapshots and loaded at the next fresh two-button chord. The MAKCU writer uses a bounded backpressured trajectory queue and a 1:1 round-robin scheduler that sends PID and trajectory moves as separate serial commands rather than adding opposing vectors. See [V1.47.1 Guide](V1.47.1-Guide.md).
+
 # CSAssist V1.47 — Trajectory Puzzle
 
 Based on V1.43.1. Adds JSON trajectory import, independent playback rate and axis scaling, preview, hold-to-run two-button trigger, and separately cancellable contributions to the existing MAKCU writer. See [V1.47 guide](V1.47-Guide.md). Original PID and prediction equations are unchanged. Simultaneous contributions may alter the actual path; hardware behavior is not established by CI.
