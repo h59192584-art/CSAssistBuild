@@ -133,10 +133,10 @@ namespace CSAssist.Desktop {
    Control e;
    if(s.Bool)e=new CheckBox{VerticalAlignment=VerticalAlignment.Center,MinHeight=32,Content="启用 / 关闭",Foreground=Brushes.Black,Background=Brushes.White};
    else if(s.Options!=null)e=new ComboBox{MinHeight=34,ItemsSource=s.Options};
-   else if(s.Key.StartsWith("class",StringComparison.Ordinal)&&s.Key.EndsWith("_hotkey",StringComparison.Ordinal)){
-    var hotkeyBox=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2),IsReadOnly=true,Background=Brushes.White,Tag="class-hotkey"};
-    hotkeyBox.ToolTip="点击此框后按下组合键；Esc / Backspace 清除。示例：Ctrl+F1、Shift+4。";
-    hotkeyBox.PreviewKeyDown+=(sender,args)=>CaptureClassHotkey(hotkeyBox,args);
+   else if((s.Key.StartsWith("class",StringComparison.Ordinal)&&s.Key.EndsWith("_hotkey",StringComparison.Ordinal))||s.Key=="crosshair_sample_hotkey"){
+    var hotkeyBox=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2),IsReadOnly=true,Background=Brushes.White,Tag="hotkey-capture"};
+    hotkeyBox.ToolTip="点击此框后按下自定义按键或组合键；Esc / Backspace 清除。示例：F8、Ctrl+F8、Shift+4。";
+    hotkeyBox.PreviewKeyDown+=(sender,args)=>CaptureHotkey(hotkeyBox,args);
     e=hotkeyBox;
    }else e=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2)};
    e.ToolTip=string.IsNullOrEmpty(s.Tip)?(s.Live?"运行中可应用":"下次启动生效"):s.Tip;e.AutomationPropertiesName(s.Label);Grid.SetColumn(e,1);g.Children.Add(e);
@@ -162,7 +162,7 @@ namespace CSAssist.Desktop {
     default:return null;
    }
   }
-  void CaptureClassHotkey(TextBox box,KeyEventArgs e){
+  void CaptureHotkey(TextBox box,KeyEventArgs e){
    Key key=e.Key==Key.System?e.SystemKey:e.Key;
    if(key==Key.Escape||key==Key.Back){box.Text="";e.Handled=true;return;}
    if(key==Key.LeftCtrl||key==Key.RightCtrl||key==Key.LeftShift||key==Key.RightShift||key==Key.LeftAlt||key==Key.RightAlt){e.Handled=true;return;}
@@ -284,7 +284,7 @@ namespace CSAssist.Desktop {
   void Export(){var data=sample.Count>0?sample.ToArray():history.ToArray();if(data.Length==0)throw new Exception("没有性能采样数据");var sd=new SaveFileDialog{Filter="CSV (*.csv)|*.csv",FileName="performance-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".csv"};if(sd.ShowDialog()!=true)return;var keys=new[]{"CapturePipeline","WGCFrame/s","Readback/s","InferenceRateSkipped","Inference/s","Inference","InferenceP50/P95/P99/Max","InferInputAge","InferEndAge","PerfTickMs","PerfSequence","RunSamples","ResultAgeP50","ResultAgeP95","ResultAgeP99","ResultAgeMax","Preprocess","Postprocess","InferenceCapFPS","GPUObserved","GPUAdaptiveFresh","CallbackCompleted","GpuInputReady","GpuInputFrames","GpuInputCompleted","GpuPoolDrops","Provider"};var lines=new List<string>{"Time,"+string.Join(",",keys)};foreach(var t in data)lines.Add(t.At.ToString("o")+","+string.Join(",",keys.Select(k=>"\""+t.Get(k).Replace("\"","\"\"")+"\"")));File.WriteAllLines(sd.FileName,lines,new UTF8Encoding(true));sampleStatus.Text="已导出 "+data.Length+" 个样本";}
   void OpenFolder(string path){Directory.CreateDirectory(path);Process.Start(new ProcessStartInfo{FileName="explorer.exe",Arguments=Quote(path),UseShellExecute=true});}
   void Error(string s){status.Text=s;MessageBox.Show(s,"CSAssist",MessageBoxButton.OK,MessageBoxImage.Warning);}
-  void KeyHandler(object s,KeyEventArgs e){if(Keyboard.FocusedElement is TextBox focused&&Equals(focused.Tag,"class-hotkey"))return;if(e.Key==Key.F5){e.Handled=true;_ = Start();}else if(e.Key==Key.F6){e.Handled=true;Stop();}else if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){e.Handled=true;try{Apply();}catch(Exception x){Error(x.Message);}}}
+  void KeyHandler(object s,KeyEventArgs e){if(Keyboard.FocusedElement is TextBox focused&&Equals(focused.Tag,"hotkey-capture"))return;if(e.Key==Key.F5){e.Handled=true;_ = Start();}else if(e.Key==Key.F6){e.Handled=true;Stop();}else if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){e.Handled=true;try{Apply();}catch(Exception x){Error(x.Message);}}}
   void OnClosing(object s,System.ComponentModel.CancelEventArgs e){if(starting){e.Cancel=true;status.Text="模型检查中，请先等待检查结束";return;}if(Running()){e.Cancel=true;closing=true;Stop();return;}timer.Stop();}
  }
  internal static class AccessibilityExtensions {public static void AutomationPropertiesName(this Control c,string name){System.Windows.Automation.AutomationProperties.SetName(c,name);}}
