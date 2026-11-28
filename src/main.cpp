@@ -2706,13 +2706,13 @@ void mouseHotkeyPollerMain() {
             lastCrosshairSampleDown=sampleComboDown;
             if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)) {
                 for(size_t i=0;i<lastClassDown.size();++i) {
-                const int classVk=engine->classHotkeyVirtualKey(i);
-                const int required=engine->classHotkeyModifierMask(i);
-                const bool comboDown=classVk>0&&currentModifiers==required&&
-                    (GetAsyncKeyState(classVk)&0x8000)!=0;
-                if(comboDown&&!lastClassDown[i])
-                    engine->toggleClassForHotkey(classVk,required);
-                lastClassDown[i]=comboDown;
+                    const int classVk=engine->classHotkeyVirtualKey(i);
+                    const int required=engine->classHotkeyModifierMask(i);
+                    const bool comboDown=classVk>0&&currentModifiers==required&&
+                        (GetAsyncKeyState(classVk)&0x8000)!=0;
+                    if(comboDown&&!lastClassDown[i])
+                        engine->toggleClassForHotkey(classVk,required);
+                    lastClassDown[i]=comboDown;
                 }
             }
         }
