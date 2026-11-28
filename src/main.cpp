@@ -495,6 +495,8 @@ class Engine {
     std::atomic<uint32_t> runtimeClassEnabledMask{0x03};
     std::array<std::atomic<int>,7> classHotkeyVirtualKeys{};
     std::array<std::atomic<int>,7> classHotkeyModifiers{};
+    std::atomic<int> crosshairSampleHotkeyVk{0x77};
+    std::atomic<int> crosshairSampleHotkeyModifiers{0};
     std::atomic<uint64_t> classHotkeyToggleCount{0};
     std::thread runtimeConfigThread;
     std::filesystem::path runtimeConfigPath;
@@ -536,6 +538,14 @@ class Engine {
             classHotkeyModifiers[i].store(settings.classHotkeys[i].modifiers,std::memory_order_release);
         }
         runtimeClassEnabledMask.store(mask,std::memory_order_release);
+        crosshairSampleHotkeyVk.store(settings.crosshairSampleHotkey.virtualKey,std::memory_order_release);
+        crosshairSampleHotkeyModifiers.store(settings.crosshairSampleHotkey.modifiers,std::memory_order_release);
+    }
+    int crosshairSampleHotkeyVirtualKey() const { return crosshairSampleHotkeyVk.load(std::memory_order_acquire); }
+    int crosshairSampleHotkeyModifierMask() const { return crosshairSampleHotkeyModifiers.load(std::memory_order_acquire); }
+    void requestCrosshairSample() {
+        std::lock_guard<std::mutex> lock(crosshairMtx);
+        if(crosshairTracker)crosshairTracker->requestSample();
     }
     void setCrosshairEnabled(bool enabled) {
         {
@@ -567,7 +577,7 @@ class Engine {
         crosshairScore.store(0.0,std::memory_order_relaxed);
         crosshairPixels.store(0,std::memory_order_relaxed);
         std::cout<<"[CROSSHAIR] Live setting: "<<(enabled?"ON":"OFF")
-                 <<(enabled?"; press F8 for 1.5s calibration":"; ROI center is used")<<std::endl;
+                 <<(enabled?"; use configured hotkey for 1.5s calibration":"; ROI center is used")<<std::endl;
     }
     void runtimeConfigLoop() {
         using namespace std::chrono_literals;
@@ -582,6 +592,7 @@ class Engine {
                         base.pid=runtimeSettingsSnapshot();
                         base.roi=roi();
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
+                        base.crosshairSampleHotkey={crosshairSampleHotkeyVk.load(std::memory_order_acquire),crosshairSampleHotkeyModifiers.load(std::memory_order_acquire)};
                         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
@@ -1794,7 +1805,7 @@ public:
         crosshairConfigured.store(crosshairTracker->configured(),std::memory_order_relaxed);
         std::cout<<"[CROSSHAIR] "<<(enabled?"Enabled":"Disabled")
                  <<" | calibration="<<(crosshairTracker->configured()?"loaded":"not configured")
-                 <<" | F8 samples the reticle color for 1.5s; red=center, cyan=detected reticle."<<std::endl;
+                 <<" | configured hotkey samples the reticle color for 1.5s; red=center, cyan=detected reticle."<<std::endl;
     }
     void noteRawInputDelivery(UINT inputCode) {
         if(inputCode==RIM_INPUT)assistRawInputForegroundMessages.fetch_add(1,std::memory_order_relaxed);
@@ -2389,7 +2400,7 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | F8 calibrate",reticleX,reticleY);
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
             else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair not calibrated - press F8 for 1.5s sample | output suppressed");
             else swprintf_s(statusLabel,L"CSAssist V1.28.0 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
@@ -2659,6 +2670,7 @@ void mouseHotkeyPollerMain() {
     const int vk=mouseHotkeyVirtualKey();
     bool lastDown=false;
     std::array<bool,7> lastClassDown{};
+    bool lastCrosshairSampleDown=false;
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
         if(isMouseHotkey()) {
             const SHORT state=vk?GetAsyncKeyState(vk):0;
@@ -2675,6 +2687,12 @@ void mouseHotkeyPollerMain() {
             const bool shift=(GetAsyncKeyState(VK_LSHIFT)&0x8000)||(GetAsyncKeyState(VK_RSHIFT)&0x8000);
             const bool alt=(GetAsyncKeyState(VK_LMENU)&0x8000)||(GetAsyncKeyState(VK_RMENU)&0x8000);
             const int currentModifiers=(ctrl?1:0)|(shift?2:0)|(alt?4:0);
+            const int sampleVk=engine->crosshairSampleHotkeyVirtualKey();
+            const int sampleModifiers=engine->crosshairSampleHotkeyModifierMask();
+            const bool sampleComboDown=sampleVk>0&&currentModifiers==sampleModifiers&&
+                (GetAsyncKeyState(sampleVk)&0x8000)!=0;
+            if(sampleComboDown&&!lastCrosshairSampleDown)engine->requestCrosshairSample();
+            lastCrosshairSampleDown=sampleComboDown;
             for(size_t i=0;i<lastClassDown.size();++i) {
                 const int classVk=engine->classHotkeyVirtualKey(i);
                 const int required=engine->classHotkeyModifierMask(i);
