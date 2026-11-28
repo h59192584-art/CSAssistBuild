@@ -22,6 +22,7 @@ struct RuntimeSettingsFile {
     PidSettings pid;
     std::array<RuntimeClassHotkey,7> classHotkeys{};
     RuntimeClassHotkey crosshairSampleHotkey{0x77,0}; // default F8
+    RuntimeClassHotkey deviceOutputHotkey{}; // startup-only; populated from --assist-hotkey
     int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
@@ -222,6 +223,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
            !parseDouble(values,prefix+"confidence",c.minConfidence,0,1)) {
             error="Invalid class"+std::to_string(classId)+" value in runtime_params.ini";return false;
         }
+    }
+    if(candidate.crosshairSampleHotkey.virtualKey&&candidate.deviceOutputHotkey.virtualKey&&
+       candidate.crosshairSampleHotkey.virtualKey==candidate.deviceOutputHotkey.virtualKey) {
+        error="Crosshair sample hotkey uses the same main key as the device-output hotkey";
+        return false;
     }
     if(candidate.crosshairSampleHotkey.virtualKey) {
         for(size_t i=0;i<candidate.classHotkeys.size();++i) {
