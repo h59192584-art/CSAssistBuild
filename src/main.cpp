@@ -3039,6 +3039,13 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
+        if(gAssistHotkey.kind==AssistHotkeyKind::Keyboard) {
+            for(size_t i=0;i<startupSettings.classHotkeys.size();++i) {
+                const auto& key=startupSettings.classHotkeys[i];
+                if(key.virtualKey==gAssistHotkey.vk&&key.modifiers==gAssistHotkey.requiredModifiers)
+                    throw std::runtime_error("Class "+std::to_string(i)+" hotkey conflicts with the device-output hotkey");
+            }
+        }
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
         else if(assistHotkeyMode==L"toggle")gAssistHotkey.toggle=true;
         else throw std::runtime_error("--assist-hotkey-mode must be hold or toggle");
@@ -3143,7 +3150,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V1.47.1] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V1.47.2] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
