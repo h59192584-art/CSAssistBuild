@@ -44,6 +44,7 @@ add_executable(WGCMonitorROI
   src/resource_governor.h
   src/makcu_serial.h
   src/latency_stats.h
+  src/auto_latency_estimator.h
   src/yolo_detector.h
   src/preprocess.h
   src/preprocess.cpp
@@ -85,6 +86,10 @@ add_test(NAME v3_original_adapter COMMAND v3_adapter_tests)
 add_executable(latency_stats_tests tests/latency_stats_tests.cpp src/latency_stats.h)
 target_compile_features(latency_stats_tests PRIVATE cxx_std_20)
 add_test(NAME latency_timing_window_statistics COMMAND latency_stats_tests)
+
+add_executable(auto_latency_estimator_tests tests/auto_latency_estimator_tests.cpp src/auto_latency_estimator.h)
+target_compile_features(auto_latency_estimator_tests PRIVATE cxx_std_20)
+add_test(NAME auto_latency_estimator_robustness COMMAND auto_latency_estimator_tests)
 
 # V1.25 synthetic HSV/connected-component reticle regression test.
 add_executable(crosshair_tracker_tests tests/crosshair_tracker_tests.cpp src/crosshair_detector.h)
