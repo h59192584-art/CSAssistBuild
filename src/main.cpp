@@ -440,9 +440,9 @@ class Engine {
     std::atomic<double> assistPredictionInnovationPx{0.0},assistPredictionRobustWeight{1.0};
     std::atomic<double> assistOutputDispatchLatencyMs{0.0};
     std::atomic<double> assistPredictionFrameAgeHorizonMs{0.0},assistPredictionOutputDelayHorizonMs{0.0};
-    std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
-    std::atomic<int> assistV3LatencySamples{0},assistV3MaxStep{0};
-    std::atomic<bool> assistV3LatencyAuto{true};
+    std::atomic<double> assistPredictionConfiguredLatencyMs{-1.0};
+    std::atomic<int> assistV3MaxStep{0};
+    SoftwareLatencyWindow softwareLatency; // guarded by mtx
     std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
     std::atomic<double> assistMotionConfidence{0.0};
     std::atomic<double> assistV3PendingX{0},assistV3PendingY{0},assistV3FutureX{0},assistV3FutureY{0};
@@ -1139,11 +1139,15 @@ class Engine {
                 }
 
                 bool isLatest=false;
+                double resolvedLatencyMs=cfg.v3.latencyMs;
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // Preserve V1.15 latest-frame ordering and statistics.
                     isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
+                        const auto observedAt=Clock::now();
+                        if(capturedAt>lastDetectionFrameTime)softwareLatency.observe(endAge,observedAt);
+                        resolvedLatencyMs=softwareLatency.snapshot(observedAt).resolve(cfg.v3);
                         detections=std::move(results);
                         latestAimPoint=previewAim;
                         latestAimClass=aim?aimClass:-1;
@@ -1257,16 +1261,14 @@ class Engine {
                             const double scaleY=static_cast<double>(frameH)/416.0;
                             const auto controlStarted=Clock::now();
                             controlSender->setModelInputSize(modelInputSize.load(std::memory_order_relaxed));
-                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
+                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt,resolvedLatencyMs);
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
                             assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
                             const double effectiveV3LatencyMs=controlSender->v3EffectiveLatencyMs();
                             assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?effectiveV3LatencyMs+cfg.v3.predictMs:0.0);
                             assistPredictionConfiguredLatencyMs.store(effectiveV3LatencyMs);
-                            assistV3LatencySamples.store(static_cast<int>(controlSender->v3LatencySampleCount()));
                             assistV3MaxStep.store(static_cast<int>(std::lround(controlSender->v3MaxStepLimit())));
-                            assistV3LatencyAuto.store(cfg.v3.autoLatency);
                             assistV3PendingX.store(vx.pending_px);assistV3PendingY.store(vy.pending_px);
                             assistV3FutureX.store(vx.future_error);assistV3FutureY.store(vy.future_error);
                             assistV3BrakeX.store(vx.brake_clamped);assistV3BrakeY.store(vy.brake_clamped);
@@ -1761,6 +1763,7 @@ public:
                  <<" | serial worker=ON"<<std::endl;
     }
     void configureRuntimeDefaults(const RuntimeSettingsFile& settings) {
+        {std::lock_guard<std::mutex> lock(settingsMtx);runtimePidSettings=settings.pid;}
         configureClassHotkeys(settings);
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
@@ -1880,6 +1883,7 @@ public:
         double wgcGapP50=0,wgcGapP95=0,wgcGapMax=0;
         double wgcCallbackLagP50=0,wgcCallbackLagP95=0,wgcCallbackLagMax=0;
         double inputMean,inputMax,outputAbsMax;
+        SoftwareLatencyWindow::Snapshot latencyStatus;
         size_t frameCount=0,callbackCount=0,consumerCount=0,freshCount=0,reuseCount=0,inferCount=0,readbackCount=0;
         int compOver12=0,detCount=0;
         uint64_t skipped=readbackSkipped.load();
@@ -1908,6 +1912,7 @@ public:
             w=fw;h=fh;r=pw;m=ms;prep=preprocessAvgMs;infer=inferenceAvgMs;post=postprocessAvgMs;
             inferAge=inferenceFrameAgeMs;
             inferEndAge=inferenceEndAgeMs;
+            latencyStatus=softwareLatency.snapshot(Clock::now());
             mailboxAge=latestFrameTime.time_since_epoch().count()
                 ?std::chrono::duration<double,std::milli>(now-latestFrameTime).count():-1.0;
             readbackAge=readbackAgeMs;
@@ -2208,10 +2213,14 @@ public:
                 <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
                 <<" | PredictionOutputDelayHorizonMs="<<assistPredictionOutputDelayHorizonMs.load()
                 <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
-                <<" | V3LatencyMode="<<(assistV3LatencyAuto.load()?"AUTO":"MANUAL")
-                <<" | V3LatencySamples="<<assistV3LatencySamples.load()
+                <<" | V3LatencyMode="<<(pidLogSettings.v3.autoLatency?"AUTO":"MANUAL")
+                <<" | V3LatencySamples="<<latencyStatus.count
+                <<" | V3LatencyState="<<(pidLogSettings.v3.autoLatency?(latencyStatus.ready()?"READY":(latencyStatus.count?"WARMUP":"NO_SAMPLE")):"MANUAL")
+                <<" | V3AutoLatencyMs="<<(latencyStatus.ready()?std::to_string(latencyStatus.medianMs):"NA")
+                <<" | V3ManualLatencyMs="<<pidLogSettings.v3.latencyMs
+                <<" | V3LastAppliedLatencyMs="<<(assistPredictionConfiguredLatencyMs.load()>=0?std::to_string(assistPredictionConfiguredLatencyMs.load()):"NA")
                 <<" | V3MaxStepLimit="<<assistV3MaxStep.load()
-                <<" | V3EffectiveLatencyMs="<<assistPredictionConfiguredLatencyMs.load()
+                <<" | V3EffectiveLatencyMs="<<latencyStatus.resolve(pidLogSettings.v3)
                 <<" | PredictorInnovationPx="<<assistPredictionInnovationPx.load()
                 <<" | PredictorRobustWeight="<<assistPredictionRobustWeight.load()
                 <<" | OutputDispatchEmaMs="<<assistOutputDispatchLatencyMs.load()
@@ -2390,11 +2399,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.6 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.6 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V2.1.6 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.7 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.7 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V2.1.7 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V2.1.6 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V2.1.7 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3197,7 +3206,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V2.1.6] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V2.1.7] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

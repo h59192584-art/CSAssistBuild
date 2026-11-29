@@ -32,6 +32,21 @@ int main(){
     stale.configure(automatic,t+std::chrono::seconds(3));check(!stale.autoLatencyReady()&&stale.latencySampleCount()==0&&stale.effectiveLatencyMs()==50,"expired measurements fall back");
     stale.observeSoftwareLatency(40,t+std::chrono::seconds(3));stale.configure(automatic,t+std::chrono::seconds(3));
     check(stale.latencySampleCount()==1&&!stale.autoLatencyReady()&&stale.effectiveLatencyMs()==50,"fresh warmup after pause");
+    SoftwareLatencyWindow monitor;
+    automatic.autoLatency=true;automatic.latencyMs=50;
+    for(int i=0;i<31;++i)monitor.observe(12,t+std::chrono::milliseconds(i*10));
+    auto m=monitor.snapshot(t+std::chrono::milliseconds(310));
+    check(m.count==31&&m.ready()&&m.resolve(automatic)==12,"independent monitor reaches full window");
+    for(int i=31;i<62;++i)monitor.observe(29,t+std::chrono::milliseconds(i*10));
+    m=monitor.snapshot(t+std::chrono::milliseconds(620));
+    check(m.count==31&&m.resolve(automatic)==29,"rolling monitor continues updating");
+    automatic.autoLatency=false;automatic.latencyMs=23;
+    check(m.resolve(automatic)==23,"manual config independent of output");
+    automatic.autoLatency=true;
+    m=monitor.snapshot(t+std::chrono::seconds(4));
+    check(m.count==0&&!m.ready()&&m.resolve(automatic)==23,"periodic snapshot expires without new frames");
+    monitor.observe(-1,t+std::chrono::seconds(4));monitor.observe(201,t+std::chrono::seconds(4));
+    check(monitor.snapshot(t+std::chrono::seconds(4)).count==0,"invalid samples rejected");
     const auto iniPath=std::filesystem::temp_directory_path()/"csassist-v214-runtime-test.ini";
     {std::ofstream f(iniPath,std::ios::binary|std::ios::trunc);f<<"[pid]\nv3_auto_latency=0\nv3_latency_ms=37\n";}
     RuntimeSettingsFile baseConfig,loadedConfig;std::string configError;

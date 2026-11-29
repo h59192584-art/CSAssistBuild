@@ -12,28 +12,52 @@ struct V3Settings {
     bool ffX=true,ffY=false;
     bool operator==(const V3Settings&) const = default;
 };
+// Caller serializes access. Every sample uses a monotonic observation timestamp.
+class SoftwareLatencyWindow {
+public:
+    using Clock=std::chrono::steady_clock;
+    struct Snapshot {
+        size_t count=0;
+        double medianMs=0;
+        bool ready() const {return count>=8;}
+        double resolve(const V3Settings& s) const {return s.autoLatency&&ready()?medianMs:s.latencyMs;}
+    };
+private:
+    std::array<double,31> samples_{};
+    std::array<Clock::time_point,31> times_{};
+    size_t head_=0,count_=0;
+    void expire(Clock::time_point now){
+        const size_t n=samples_.size();
+        if(count_&&now<times_[(head_+n-1)%n]){head_=0;count_=0;}
+        while(count_&&now-times_[(head_+n-count_)%n]>std::chrono::seconds(2))--count_;
+    }
+public:
+    void observe(double ms,Clock::time_point now){
+        expire(now);
+        if(!std::isfinite(ms)||ms<0.0||ms>200.0)return;
+        samples_[head_]=ms;times_[head_]=now;head_=(head_+1)%samples_.size();
+        count_=std::min(count_+1,samples_.size());
+    }
+    Snapshot snapshot(Clock::time_point now){
+        expire(now);
+        Snapshot out;out.count=count_;
+        if(out.ready()){
+            std::array<double,31> sorted{};
+            for(size_t i=0;i<count_;++i)sorted[i]=samples_[(head_+samples_.size()-count_+i)%samples_.size()];
+            std::sort(sorted.begin(),sorted.begin()+static_cast<std::ptrdiff_t>(count_));
+            out.medianMs=sorted[count_/2];
+        }
+        return out;
+    }
+};
 #ifdef CSASSIST_V3_CONTROL
 #include "PredictiveController.h"
 class V3Adapter {
     PredictiveController core_;
     using Clock=std::chrono::steady_clock;
-    std::array<double,31> latencySamples_{};
-    std::array<Clock::time_point,31> latencyTimes_{};
-    size_t latencyHead_=0,latencyCount_=0;
-    double autoLatencyMs_=50.0,effectiveLatencyMs_=50.0,effectiveMaxStep_=100.0;
-    bool autoLatencyReady_=false;
-    // Timestamped rolling window: stale measurements must not survive a pause.
-    void refreshLatency(Clock::time_point now){
-        const size_t n=latencySamples_.size();
-        if(latencyCount_&&now<latencyTimes_[(latencyHead_+n-1)%n]){latencyHead_=0;latencyCount_=0;}
-        while(latencyCount_&&now-latencyTimes_[(latencyHead_+n-latencyCount_)%n]>std::chrono::seconds(2))--latencyCount_;
-        autoLatencyReady_=latencyCount_>=8;
-        if(!autoLatencyReady_)return;
-        std::array<double,31> sorted{};
-        for(size_t i=0;i<latencyCount_;++i)sorted[i]=latencySamples_[(latencyHead_+n-latencyCount_+i)%n];
-        std::sort(sorted.begin(),sorted.begin()+static_cast<std::ptrdiff_t>(latencyCount_));
-        autoLatencyMs_=std::clamp(sorted[latencyCount_/2],0.0,200.0);
-    }
+    SoftwareLatencyWindow latency_;
+    SoftwareLatencyWindow::Snapshot latencyState_;
+    double effectiveLatencyMs_=50.0,effectiveMaxStep_=100.0;
 public:
     static uint64_t timestamp(std::chrono::steady_clock::time_point t) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count());
@@ -45,16 +69,12 @@ public:
     // Software frame age measured from capture timestamp to control calculation start.
     // This is not a physical device acknowledgement or display-feedback measurement.
     void observeSoftwareLatency(double sampleMs,Clock::time_point now=Clock::now()) {
-        refreshLatency(now);
-        if(!std::isfinite(sampleMs)||sampleMs<0.0||sampleMs>200.0)return;
-        latencySamples_[latencyHead_]=sampleMs;latencyTimes_[latencyHead_]=now;
-        latencyHead_=(latencyHead_+1)%latencySamples_.size();
-        latencyCount_=std::min(latencyCount_+1,latencySamples_.size());
-        refreshLatency(now);
+        latency_.observe(sampleMs,now);
+        latencyState_=latency_.snapshot(now);
     }
     void configure(const V3Settings& s,Clock::time_point now=Clock::now()) {
-        refreshLatency(now);
-        const double usedLatency=(s.autoLatency&&autoLatencyReady_)?autoLatencyMs_:s.latencyMs;
+        latencyState_=latency_.snapshot(now);
+        const double usedLatency=latencyState_.resolve(s);
         effectiveLatencyMs_=usedLatency;
         effectiveMaxStep_=s.maxStep;
         core_.SetKpX(s.kpX);core_.SetKpY(s.kpY);core_.SetScaleX(s.scaleX);core_.SetScaleY(s.scaleY);
@@ -68,8 +88,8 @@ public:
         return core_.Update(x,y,timestamp(t),dt);
     }
     double effectiveLatencyMs()const{return effectiveLatencyMs_;}
-    size_t latencySampleCount()const{return latencyCount_;}
-    bool autoLatencyReady()const{return autoLatencyReady_;}
+    size_t latencySampleCount()const{return latencyState_.count;}
+    bool autoLatencyReady()const{return latencyState_.ready();}
     double effectiveMaxStep()const{return effectiveMaxStep_;}
     const PredictiveController::AxisDiag& diagX()const{return core_.DiagX();}
     const PredictiveController::AxisDiag& diagY()const{return core_.DiagY();}
