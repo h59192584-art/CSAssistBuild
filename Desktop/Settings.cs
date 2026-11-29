@@ -25,8 +25,10 @@ namespace CSAssist.Desktop {
    foreach(var axis in new[]{"x","y"})foreach(var gain in new[]{"kp","ki","kd"})Num(p,gain+"_"+axis,gain.ToUpperInvariant()+" "+axis.ToUpperInvariant(),gain=="kp"?"0.12":"0",-1000,1000);
    Num(p,"deadzone","死区 (px)","1.5",0,416);Num(p,"max_move","最大步长 (0 不限)","0",0,32767);Num(p,"smooth","平滑","0.45",0,1);Num(p,"confidence","全局置信度","0.35",0,1);Num(p,"derivative_filter_ms","微分滤波 (ms)","8",1,100);Bool(p,"direction_brake","方向反转全状态重置（可选）",false,true,"误差符号改变时清除积分、微分和平滑历史；常规输出反向制动已默认启用，通常保持关闭");Bool(p,"prediction_enabled","速度预测补偿",true,true);Num(p,"latency_comp_ms","未测下游延迟 (ms)","8",0,80,false,true,"仅表示尚未测得的输出侧延迟储备；采集帧龄与 MAKCU 软件派发 EMA 分别计算，最终共同受最大预测时间限制；不是设备 ACK 或端到端延迟");Num(p,"max_prediction_ms","最大预测 (ms)","35",0,80);Num(p,"max_lead_px","最大提前 (px)","32",0,64,false,true,"默认32px；实际提前量仍受预测时域限制，首次可信方向反转会降低该轴提前量");Num(p,"velocity_alpha","速度平滑","0.35",0.01,1);Num(p,"max_target_speed","最大目标速度","2500",50,10000);
    const string v="控制参数";
-   Num(v,"v3_kp_x","V3 Kp X","0.5",0.01,1.5);Num(v,"v3_kp_y","V3 Kp Y","0.5",0.01,1.5);
-   Num(v,"v3_scale_x","V3 X 轴像素/计数","1",0.01,10);Num(v,"v3_scale_y","V3 Y 轴像素/计数","1",0.01,10);
+   Num(v,"v3_kp_x","V3 Kp X","0.5",0.01,1.5,false,true,"X轴比例增益；增大响应更强但可能过冲或振荡，减小更柔和但可能跟随滞后。");
+   Num(v,"v3_kp_y","V3 Kp Y","0.5",0.01,1.5,false,true,"Y轴比例增益；增大响应更强但可能过冲或振荡，减小更柔和但可能跟随滞后。");
+   Num(v,"v3_scale_x","V3 X 轴像素/计数","1",0.01,10,false,true,"X轴像素与设备输出计数换算比例；增大后同样像素误差产生的输出计数更少。");
+   Num(v,"v3_scale_y","V3 Y 轴像素/计数","1",0.01,10,false,true,"Y轴像素与设备输出计数换算比例；增大后同样像素误差产生的输出计数更少。");
    Opt(v,"v3_latency_mode","V3 预测延迟模式","auto","auto|manual","自动：采集帧龄 + MAKCU 主机队列/写入 EMA；手动：使用下方手动预测延迟。自动值不是设备 ACK 或显示器扫描反馈。",true);
    Num(v,"v3_latency_ms","V3 手动预测延迟 (ms)","20",0,200,false,true,"仅在预测延迟模式=manual 时生效；自动模式把它作为预热阶段和异常回退值。");
    Num(v,"v3_inflight_latency_ms","V3 在途反馈窗口 (ms)","50",0,200,false,true,"用于判断已派发位移何时从在途队列中移除；它不是采集到控制的处理延迟，自动模式下仍手动设置。");
@@ -35,7 +37,8 @@ namespace CSAssist.Desktop {
    Bool(v,"v3_max_step_auto","单步限幅按模型尺寸自动设置",true,true,"开启后上限=模型实际输入尺寸×2：256→512、320→640、416→832；关闭后使用手动单步最大步长。");
    Num(v,"v3_max_step","V3 手动单步最大步长","100",1,1000,true,true,"仅关闭自动限幅时生效；限制每次更新的最大物理输出计数。");
    Num(v,"v3_gain_rate","V3 增益爬升","0.30",0.01,1,false,true,"越大越快达到完整 P 增益；较小更柔和但启动响应更慢。");
-   Bool(v,"v3_ff_x","V3 X 前馈及预测",true,true);Bool(v,"v3_ff_y","V3 Y 前馈及预测",false,true);
+   Bool(v,"v3_ff_x","V3 X 前馈及预测",true,true,"开启后X轴加入速度前馈与未来位置预测；关闭后仍保留比例控制。");
+   Bool(v,"v3_ff_y","V3 Y 前馈及预测",false,true,"开启后Y轴加入速度前馈与未来位置预测；关闭后仍保留比例控制。");
    var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","参与目标选择",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);Text(g,k+"hotkey","类别切换快捷键","","点击输入框后按下组合键；Esc 清除。运行中可热更新。",true);}
    const string q="轨迹解谜";
    Bool(q,"puzzle_enabled","启用轨迹解谜",false,false,"每次启动须主动启用；左右键同时按下，任一松开即取消");
