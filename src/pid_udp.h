@@ -637,12 +637,16 @@ public:
             settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
             settings_.smooth!=settings.smooth||settings_.directionBrake!=settings.directionBrake||
             settings_.derivativeFilterMs!=settings.derivativeFilterMs;
+#ifdef CSASSIST_V3_CONTROL
         const bool autoLatencyConfigChanged=
             settings_.v3.autoLatency!=settings.v3.autoLatency||
             settings_.v3.latencyWindow!=settings.v3.latencyWindow||
             settings_.v3.latencyMs!=settings.v3.latencyMs;
+#endif
         settings_=settings;
+#ifdef CSASSIST_V3_CONTROL
         if(autoLatencyConfigChanged)autoLatencyEstimator_.reset(settings.v3.latencyMs);
+#endif
         if(pidChanged||classChanged)reset();
     }
 
@@ -672,9 +676,11 @@ public:
     double estimatedDispatchLatencyMs() const {
         return makcu_?makcu_->estimatedDispatchLatencyMs():0.0;
     }
+#ifdef CSASSIST_V3_CONTROL
     double effectivePredictionLatencyMs() const { return lastEffectivePredictionLatencyMs_; }
     double effectiveMaxStep() const { return lastEffectiveMaxStep_; }
     AutoLatencyEstimator::Snapshot autoLatencySnapshot() const { return lastAutoLatencySnapshot_; }
+#endif
     uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}
     int lastDy()const{return lastDy_;}
