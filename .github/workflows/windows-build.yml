@@ -1,10 +1,12 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer, v1.43.1-adaptive-motion-control, v1.47-trajectory-puzzle, v1.47.1-balanced-puzzle, v1.47.2-class-hotkeys, v1.47.3-trajectory-dx-right, v1.47.4-custom-crosshair-hotkey, v1.47.5-predictor-lab, v1.47.6-stable-tracking-response, v2.1.0-original-v3, v2.1.1-v3-repairs, v2.1.2-observation-clock]
+    branches: [v2.1.2-release-package]
   workflow_dispatch:
 jobs:
   build:
+    permissions:
+      contents: write
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -390,18 +392,22 @@ jobs:
           $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.2-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
-      - name: Upload Windows application
-        uses: actions/upload-artifact@v4
-        with:
-          name: CSAssist-V2.1.2-Complete-Build
-          path: package/*
-          if-no-files-found: error
-      - name: Upload V2.1.2 source archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: CSAssist-V2.1.2-Source
-          path: CSAssist-V2.1.2-Source.zip
-          if-no-files-found: error
+      - name: Publish private V2.1.2 prerelease packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $buildZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.2-Complete-Build.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.2-Source.zip"
+          $checksums = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.2-SHA256.txt"
+          Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE "package\*") -DestinationPath $buildZip -Force
+          foreach($zip in @($buildZip,$sourceZip)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($zip))" | Add-Content -Path $checksums -Encoding ascii
+          }
+          gh release create "v2.1.2-rc1" "$buildZip" "$sourceZip" "$checksums" --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" --title "CSAssist V2.1.2 RC1 - Windows x64" --notes "Observation-clock and signed-distance fixes. Windows build and regression tests passed; hardware validation pending. Release packages replace Actions artifact upload for this candidate." --prerelease
+          if ($LASTEXITCODE -ne 0) { throw "Private release publication failed ($LASTEXITCODE)" }
 
   quantization-test:
     runs-on: windows-2022
