@@ -60,14 +60,15 @@ uint32_t draw(uint32_t& state) {
     return state >> 8;
 }
 
-void closedLoop(int fps, bool variableTiming, Path path, int writeDelayUs = 43000) {
+void closedLoop(int fps, bool variableTiming, Path path, int writeDelayUs = 43000,
+                uint32_t seed = 20261129) {
     struct Issued { uint64_t visible; int counts; };
     std::deque<Issued> writes;
     PredictiveController c;
     std::vector<double> errors;
     double target = 0.0, cursor = 0.0, residual = 0.0;
     uint64_t prev = 1000000;
-    uint32_t rng = 20261129;
+    uint32_t rng = seed;
     int changeAt = 0;
     double randomSpeed = 0.0;
     for (int i = 0; i < 8 * fps; ++i) {
@@ -119,8 +120,18 @@ void closedLoop(int fps, bool variableTiming, Path path, int writeDelayUs = 4300
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     std::cout << std::fixed << std::setprecision(4);
+    if (argc == 2 && std::string(argv[1]) == "--seed-sweep") {
+        for (uint32_t seed = 1; seed <= 64; ++seed) {
+            for (int delay : {30000, 43000, 60000}) {
+                std::cout << seed << ',';
+                closedLoop(120, true, Path::Random, delay, seed);
+            }
+        }
+        return 0;
+    }
+    if (argc != 1) return 2;
     observer();
     for (int fps : {60, 100, 160})
         for (bool variableTiming : {false, true})

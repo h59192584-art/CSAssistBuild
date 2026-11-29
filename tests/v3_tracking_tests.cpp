@@ -12,7 +12,7 @@ void check(bool ok, const char* message) {
     }
 }
 
-bool near(double lhs, double rhs) { return std::abs(lhs - rhs) < 1e-8; }
+bool nearlyEqual(double lhs, double rhs) { return std::abs(lhs - rhs) < 1e-8; }
 
 void captureIntervals() {
     PredictiveController reference, jitter;
@@ -22,8 +22,8 @@ void captureIntervals() {
         const double x = 40.0 + 5.0 * i;
         auto a = reference.UpdateFrame(x, -x, capture, capture + 7000);
         auto b = jitter.UpdateFrame(x, -x, capture, capture + ages[i % ages.size()]);
-        check(near(reference.DiagX().velocity, jitter.DiagX().velocity) &&
-              near(a.dy, b.dy), "inference jitter distorted frame velocity or the feedback-only axis");
+        check(nearlyEqual(reference.DiagX().velocity, jitter.DiagX().velocity) &&
+              nearlyEqual(a.dy, b.dy), "inference jitter distorted frame velocity or the feedback-only axis");
         if (i == 1) check(jitter.DiagX().velocity > 0.0, "second observation must contribute velocity");
         if (i == 40) {
             check(jitter.UpdateFrame(999, 999, capture, capture + 8000).dx == 0, "duplicate capture");
@@ -33,9 +33,9 @@ void captureIntervals() {
         }
     }
     check(std::abs(jitter.DiagX().velocity - 500.0) < .01, "incorrect 500 px/s estimate");
-    check(near(reference.ForecastHorizonMs(), 70.0) && near(reference.WriteToCaptureMs(), 43.0),
+    check(nearlyEqual(reference.ForecastHorizonMs(), 70.0) && nearlyEqual(reference.WriteToCaptureMs(), 43.0),
           "nominal capture age was counted twice");
-    check(near(jitter.ForecastHorizonMs(), ages[119 % ages.size()] * .001 + jitter.WriteToCaptureMs() + 20.0),
+    check(nearlyEqual(jitter.ForecastHorizonMs(), ages[119 % ages.size()] * .001 + jitter.WriteToCaptureMs() + 20.0),
           "forecast did not use current frame age");
 }
 
@@ -45,15 +45,15 @@ void pendingAtCapture() {
     c.NotifyInjected(150000, 4, -3);
     c.NotifyInjected(90000, 5, 2);
     c.UpdateFrame(5, 8, 140000, 170000);
-    check(near(c.DiagX().pending_px, 4) && near(c.DiagY().pending_px, -3), "post-capture write treated as visible");
+    check(nearlyEqual(c.DiagX().pending_px, 4) && nearlyEqual(c.DiagY().pending_px, -3), "post-capture write treated as visible");
     c.UpdateFrame(1, 11, 160000, 180000);
-    check(near(c.DiagX().pending_px, 0) && near(c.DiagY().pending_px, 0), "visible write still counted");
-    check(near(c.DiagX().velocity, 0) && near(c.DiagY().velocity, 0), "self motion interpreted as object velocity");
+    check(nearlyEqual(c.DiagX().pending_px, 0) && nearlyEqual(c.DiagY().pending_px, 0), "visible write still counted");
+    check(nearlyEqual(c.DiagX().velocity, 0) && nearlyEqual(c.DiagY().velocity, 0), "self motion interpreted as object velocity");
 
     c.NotifyInjected(290000, 7, 0);
     const auto first = c.UpdateFrame(90, -10, 280001, 295000);
     check(first.new_baseline && first.dx == 0 && first.dy == 0, "gap emitted old output");
-    check(!c.DiagX().valid && near(c.DiagX().pending_px, 7), "fresh baseline discarded pending write");
+    check(!c.DiagX().valid && nearlyEqual(c.DiagX().pending_px, 7), "fresh baseline discarded pending write");
 }
 
 void directionalBrake() {
@@ -66,8 +66,8 @@ void directionalBrake() {
         c.Update(4 * sign, 4 * sign, 100000);
         c.NotifyInjected(101000, -6 * sign, 2 * sign);
         auto out = c.Update(4 * sign, 4 * sign, 110000);
-        check(near(c.DiagX().true_remaining, 10) && near(out.dx, 5 * sign), "braking against an opposing write");
-        check(near(c.DiagY().true_remaining, 2) && near(out.dy, 1.7 * sign), "same-direction brake changed");
+        check(nearlyEqual(c.DiagX().true_remaining, 10) && nearlyEqual(out.dx, 5 * sign), "braking against an opposing write");
+        check(nearlyEqual(c.DiagY().true_remaining, 2) && nearlyEqual(out.dy, 1.7 * sign), "same-direction brake changed");
     }
 }
 
