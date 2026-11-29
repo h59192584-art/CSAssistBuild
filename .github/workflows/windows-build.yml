@@ -3,6 +3,8 @@ on:
   push:
     branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer, v1.43.1-adaptive-motion-control, v1.47-trajectory-puzzle, v1.47.1-balanced-puzzle, v1.47.2-class-hotkeys, v1.47.3-trajectory-dx-right, v1.47.4-custom-crosshair-hotkey, v1.47.5-predictor-lab, v1.47.6-stable-tracking-response, v2.1.0-original-v3, v2.1.4-auto-latency-roi-limit]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-2022
@@ -110,7 +112,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run native V2.1.0 regression tests
+      - name: Run native V2.1.4 regression tests
         shell: pwsh
         run: |
           $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
@@ -340,7 +342,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V2.1.0 desktop and source archive
+      - name: Stage V2.1.4 desktop and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -388,13 +390,29 @@ jobs:
           $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.4-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
+      - name: Package V2.1.4 Windows application archive
+        shell: pwsh
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V2.1.4-Complete-Build.zip') -Force
+      - name: Publish V2.1.4 build and source release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1.4
+          target_commitish: v2.1.4-auto-latency-roi-limit
+          name: CSAssist V2.1.4
+          draft: false
+          prerelease: true
+          files: |
+            CSAssist-V2.1.4-Complete-Build.zip
+            CSAssist-V2.1.4-Source.zip
       - name: Upload Windows application
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: CSAssist-V2.1.4-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V2.1.0 source archive
+      - name: Upload V2.1.4 source archive
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: CSAssist-V2.1.4-Source
