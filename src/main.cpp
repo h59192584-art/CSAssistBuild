@@ -1078,7 +1078,7 @@ class Engine {
                 // not the capture ROI. The manual value remains a fallback.
                 if(cfg.v3.autoMaxStep) {
                     const int inputSize=modelInputSize.load(std::memory_order_relaxed);
-                    cfg.v3.maxStep=std::clamp(static_cast<double>(inputSize)*2.0,1.0,1000.0);
+                    if(inputSize>0)cfg.v3.maxStep=std::clamp(static_cast<double>(inputSize)*2.0,1.0,1000.0);
                 }
 
                 // Read a recent reticle observation produced by the independent worker.
