@@ -3,6 +3,7 @@ project(WGCMonitorROI LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_v3_controller.cmake")
 
 if(NOT DEFINED ORT_INCLUDE_DIR OR NOT EXISTS "${ORT_INCLUDE_DIR}/onnxruntime_cxx_api.h")
   message(FATAL_ERROR "ORT_INCLUDE_DIR must point to the ONNX Runtime native include folder")
