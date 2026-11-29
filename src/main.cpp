@@ -440,6 +440,9 @@ class Engine {
     std::atomic<double> assistPredictionInnovationPx{0.0},assistPredictionRobustWeight{1.0};
     std::atomic<double> assistOutputDispatchLatencyMs{0.0};
     std::atomic<double> assistPredictionFrameAgeHorizonMs{0.0},assistPredictionOutputDelayHorizonMs{0.0};
+    std::atomic<double> assistAutoLatencyP50Ms{0.0},assistAutoLatencyP95Ms{0.0},assistEffectiveMaxStep{100.0};
+    std::atomic<uint64_t> assistAutoLatencySamples{0};
+    std::atomic<bool> assistAutoLatencyConfident{false};
     std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
     std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
     std::atomic<double> assistMotionConfidence{0.0};
@@ -1070,7 +1073,13 @@ class Engine {
         done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
-                const PidSettings cfg=runtimeSettingsSnapshot();
+                PidSettings cfg=runtimeSettingsSnapshot();
+                // The automatic physical step ceiling follows the actual model input,
+                // not the capture ROI. The manual value remains a fallback.
+                if(cfg.v3.autoMaxStep) {
+                    const int inputSize=modelInputSize.load(std::memory_order_relaxed);
+                    cfg.v3.maxStep=std::clamp(static_cast<double>(inputSize)*2.0,1.0,1000.0);
+                }
 
                 // Read a recent reticle observation produced by the independent worker.
                 // Missing/stale reticle observations intentionally fall back to ROI center.
@@ -1258,8 +1267,16 @@ class Engine {
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
                             assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
-                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?cfg.v3.latencyMs+cfg.v3.predictMs:0.0);
-                            assistPredictionConfiguredLatencyMs.store(cfg.v3.latencyMs);
+                            const double effectiveLatency=controlSender->effectivePredictionLatencyMs();
+                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?effectiveLatency+cfg.v3.predictMs:0.0);
+                            assistPredictionConfiguredLatencyMs.store(effectiveLatency);
+                            assistOutputDispatchLatencyMs.store(controlSender->estimatedDispatchLatencyMs());
+                            const auto autoLatency=controlSender->autoLatencySnapshot();
+                            assistAutoLatencyP50Ms.store(autoLatency.p50Ms);
+                            assistAutoLatencyP95Ms.store(autoLatency.p95Ms);
+                            assistAutoLatencySamples.store(autoLatency.samples);
+                            assistAutoLatencyConfident.store(cfg.v3.autoLatency&&autoLatency.confident);
+                            assistEffectiveMaxStep.store(controlSender->effectiveMaxStep());
                             assistV3PendingX.store(vx.pending_px);assistV3PendingY.store(vy.pending_px);
                             assistV3FutureX.store(vx.future_error);assistV3FutureY.store(vy.future_error);
                             assistV3BrakeX.store(vx.brake_clamped);assistV3BrakeY.store(vy.brake_clamped);
@@ -2201,6 +2218,13 @@ public:
                 <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
                 <<" | PredictionOutputDelayHorizonMs="<<assistPredictionOutputDelayHorizonMs.load()
                 <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
+                <<" | V3LatencyMode="<<(pidLogSettings.v3.autoLatency?"AUTO":"MANUAL")
+                <<" | V3LatencySamples="<<assistAutoLatencySamples.load()
+                <<" | V3LatencyP50Ms="<<assistAutoLatencyP50Ms.load()
+                <<" | V3LatencyP95Ms="<<assistAutoLatencyP95Ms.load()
+                <<" | V3LatencyConfidence="<<(assistAutoLatencyConfident.load()?1:0)
+                <<" | V3InFlightLatencyMs="<<pidLogSettings.v3.inFlightLatencyMs
+                <<" | V3EffectiveMaxStep="<<assistEffectiveMaxStep.load()
                 <<" | PredictorInnovationPx="<<assistPredictionInnovationPx.load()
                 <<" | PredictorRobustWeight="<<assistPredictionRobustWeight.load()
                 <<" | OutputDispatchEmaMs="<<assistOutputDispatchLatencyMs.load()
