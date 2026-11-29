@@ -162,6 +162,12 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     auto i=[&](const char* key,int& v,int lo,int hi){return parseInt(values,std::string("global.")+key,v,lo,hi);};
     auto b=[&](const char* key,bool& v){return parseBool(values,std::string("global.")+key,v);};
     auto pb=[&](const char* key,bool& v){return parseBool(values,std::string("pid.")+key,v);};
+    const auto latencyMode=values.find("pid.v3_latency_mode");
+    if(latencyMode!=values.end()) {
+        if(latencyMode->second=="auto")candidate.pid.v3.autoLatency=true;
+        else if(latencyMode->second=="manual")candidate.pid.v3.autoLatency=false;
+        else {error="pid.v3_latency_mode must be auto or manual";return false;}
+    }
     if(!i("revision",candidate.revision,0,2147483647)||!i("roi",candidate.roi,64,1440)||!b("crosshair_enabled",candidate.crosshairEnabled)||
        !parseInt(values,"global.idle_inference_fps",candidate.idleInferenceFps,1,180)||
        !parseInt(values,"global.active_inference_fps",candidate.activeInferenceFps,1,180)||
@@ -193,7 +199,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !pb("prediction_enabled",candidate.pid.predictionEnabled)||
        !d("v3_kp_x",candidate.pid.v3.kpX,0.01,1.5)||!d("v3_kp_y",candidate.pid.v3.kpY,0.01,1.5)||
        !d("v3_scale_x",candidate.pid.v3.scaleX,0.01,10)||!d("v3_scale_y",candidate.pid.v3.scaleY,0.01,10)||
-       !d("v3_latency_ms",candidate.pid.v3.latencyMs,0,200)||!d("v3_predict_ms",candidate.pid.v3.predictMs,0,60)||
+       !d("v3_latency_ms",candidate.pid.v3.latencyMs,0,200)||
+       !d("v3_inflight_latency_ms",candidate.pid.v3.inFlightLatencyMs,0,200)||
+       !parseInt(values,"pid.v3_latency_window",candidate.pid.v3.latencyWindow,15,61)||
+       !parseBool(values,"pid.v3_max_step_auto",candidate.pid.v3.autoMaxStep)||
+       !d("v3_predict_ms",candidate.pid.v3.predictMs,0,60)||
        !d("v3_gain_rate",candidate.pid.v3.gainRate,0.01,1)||!d("v3_max_step",candidate.pid.v3.maxStep,1,1000)||
        !pb("v3_ff_x",candidate.pid.v3.ffX)||!pb("v3_ff_y",candidate.pid.v3.ffY)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||
@@ -202,6 +212,9 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("velocity_alpha",candidate.pid.velocityAlpha,0.01,1)||
        !d("max_target_speed",candidate.pid.maxTargetSpeed,50,10000)) {
         error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
+    }
+    if(candidate.pid.v3.latencyWindow!=15&&candidate.pid.v3.latencyWindow!=31&&candidate.pid.v3.latencyWindow!=61) {
+        error="V3 latency window must be 15, 31 or 61 samples";return false;
     }
     if(candidate.resource.low>=candidate.resource.high) {error="GPU low threshold must be less than high threshold";return false;}
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||
