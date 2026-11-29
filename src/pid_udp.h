@@ -429,6 +429,7 @@ class UdpPidSender {
 #ifdef CSASSIST_V3_CONTROL
     V3Adapter v3_;
     std::chrono::steady_clock::time_point v3FrameAt_{};
+    int modelInputSize_=416;
 #endif
     PidSettings settings_;
     MotionControlState motionState_{};
@@ -537,7 +538,11 @@ public:
         const double ex=targetX-originX;
         const double ey=targetY-originY;
 #ifdef CSASSIST_V3_CONTROL
-        v3_.configure(settings_.v3);
+        const double softwareFrameAgeMs=std::chrono::duration<double,std::milli>(now-sourceCapturedAt).count();
+        v3_.observeSoftwareLatency(softwareFrameAgeMs);
+        V3Settings effectiveV3=settings_.v3;
+        effectiveV3.maxStep=V3Adapter::maxStepForModelInput(modelInputSize_);
+        v3_.configure(effectiveV3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
         const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
             std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
@@ -603,6 +608,12 @@ public:
         return UdpSendResult::Failed;
     }
 
+#ifdef CSASSIST_V3_CONTROL
+    void setModelInputSize(int size) { modelInputSize_=(size==256||size==320||size==416)?size:416; }
+    double v3EffectiveLatencyMs()const{return v3_.effectiveLatencyMs();}
+    size_t v3LatencySampleCount()const{return v3_.latencySampleCount();}
+    double v3MaxStepLimit()const{return v3_.effectiveMaxStep();}
+#endif
     void updateSettings(const PidSettings& settings) {
         bool classChanged=false;
         for(size_t i=0;i<settings_.classes.size();++i) {

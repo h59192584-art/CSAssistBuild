@@ -441,6 +441,8 @@ class Engine {
     std::atomic<double> assistOutputDispatchLatencyMs{0.0};
     std::atomic<double> assistPredictionFrameAgeHorizonMs{0.0},assistPredictionOutputDelayHorizonMs{0.0};
     std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
+    std::atomic<int> assistV3LatencySamples{0},assistV3MaxStep{0};
+    std::atomic<bool> assistV3LatencyAuto{true};
     std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
     std::atomic<double> assistMotionConfidence{0.0};
     std::atomic<double> assistV3PendingX{0},assistV3PendingY{0},assistV3FutureX{0},assistV3FutureY{0};
@@ -1254,12 +1256,17 @@ class Engine {
                             const double scaleX=static_cast<double>(frameW)/416.0;
                             const double scaleY=static_cast<double>(frameH)/416.0;
                             const auto controlStarted=Clock::now();
+                            controlSender->setModelInputSize(modelInputSize.load(std::memory_order_relaxed));
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
                             assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
-                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?cfg.v3.latencyMs+cfg.v3.predictMs:0.0);
-                            assistPredictionConfiguredLatencyMs.store(cfg.v3.latencyMs);
+                            const double effectiveV3LatencyMs=controlSender->v3EffectiveLatencyMs();
+                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?effectiveV3LatencyMs+cfg.v3.predictMs:0.0);
+                            assistPredictionConfiguredLatencyMs.store(effectiveV3LatencyMs);
+                            assistV3LatencySamples.store(static_cast<int>(controlSender->v3LatencySampleCount()));
+                            assistV3MaxStep.store(static_cast<int>(std::lround(controlSender->v3MaxStepLimit())));
+                            assistV3LatencyAuto.store(cfg.v3.autoLatency);
                             assistV3PendingX.store(vx.pending_px);assistV3PendingY.store(vy.pending_px);
                             assistV3FutureX.store(vx.future_error);assistV3FutureY.store(vy.future_error);
                             assistV3BrakeX.store(vx.brake_clamped);assistV3BrakeY.store(vy.brake_clamped);
@@ -2201,6 +2208,10 @@ public:
                 <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
                 <<" | PredictionOutputDelayHorizonMs="<<assistPredictionOutputDelayHorizonMs.load()
                 <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
+                <<" | V3LatencyMode="<<(assistV3LatencyAuto.load()?"AUTO":"MANUAL")
+                <<" | V3LatencySamples="<<assistV3LatencySamples.load()
+                <<" | V3MaxStepLimit="<<assistV3MaxStep.load()
+                <<" | V3EffectiveLatencyMs="<<assistPredictionConfiguredLatencyMs.load()
                 <<" | PredictorInnovationPx="<<assistPredictionInnovationPx.load()
                 <<" | PredictorRobustWeight="<<assistPredictionRobustWeight.load()
                 <<" | OutputDispatchEmaMs="<<assistOutputDispatchLatencyMs.load()

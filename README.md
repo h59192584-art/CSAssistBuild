@@ -1,3 +1,7 @@
+# CSAssist V2.1.4 — automatic model-size step limit and selectable V3 software latency
+
+Based on the V2.1.0 original V3 controller branch. Adds a model-input-derived V3 step limit (2 × actual model input size) and automatic/manual software frame-age compensation. Automatic mode uses the rolling median of the latest 31 valid capture-to-control-start samples, requires 8 samples, and falls back to the manual value during warm-up. The original V3 controller equations are unchanged. See [V2.1.4 Guide](V2.1.4-Guide.md).
+
 # CSAssist V1.47.4 — configurable crosshair sampling hotkey
 
 Based on V1.47.3. Adds a configurable global hotkey for sampled-HSV crosshair calibration (default F8), with runtime INI hot-reload and collision checks against model-class hotkeys and the device-output hotkey. The 1.5-second sampling procedure is unchanged. Trajectory dx>0 continues to move right. See [V1.47.4 Guide](V1.47.4-Guide.md).
