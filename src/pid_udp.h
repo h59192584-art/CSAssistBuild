@@ -639,7 +639,8 @@ public:
             settings_.derivativeFilterMs!=settings.derivativeFilterMs;
         const bool autoLatencyConfigChanged=
             settings_.v3.autoLatency!=settings.v3.autoLatency||
-            settings_.v3.latencyWindow!=settings.v3.latencyWindow;
+            settings_.v3.latencyWindow!=settings.v3.latencyWindow||
+            settings_.v3.latencyMs!=settings.v3.latencyMs;
         settings_=settings;
         if(autoLatencyConfigChanged)autoLatencyEstimator_.reset(settings.v3.latencyMs);
         if(pidChanged||classChanged)reset();
