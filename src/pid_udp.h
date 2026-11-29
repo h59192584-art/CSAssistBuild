@@ -488,8 +488,9 @@ public:
         pidX_.reset();
         pidY_.reset();
 #ifdef CSASSIST_V3_CONTROL
-        v3_.configure(settings_.v3);v3_.reset();v3FrameAt_={};
-        if(makcu_)makcu_->takeWrittenMoves();
+        v3_.configure(settings_.v3);
+        if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
+        v3_.resetTracking();v3FrameAt_={};
 #endif
         lastUpdate_={};
         fractionalX_=fractionalY_=0.0;

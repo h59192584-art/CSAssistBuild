@@ -1184,7 +1184,7 @@ class Engine {
                     }
                 }
 
-                // V2.1.0: the original V3 controller owns prediction and control.
+                // V2.1.1: the original V3 controller owns prediction and control.
                 // The selected measurement is never pre-predicted by the legacy observer.
                 if(isLatest){
                     assistPredictedLeadX.store(0.0);assistPredictedLeadY.store(0.0);
@@ -2191,7 +2191,7 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
-                <<" | ControlMode=V3-original"
+                <<" | ControlMode=V3-repaired"
                 <<" | V3PendingFramePxXY="<<assistV3PendingX.load()<<","<<assistV3PendingY.load()
                 <<" | V3FutureErrorFramePxXY="<<assistV3FutureX.load()<<","<<assistV3FutureY.load()
                 <<" | V3BrakeClampedXY="<<assistV3BrakeX.load()<<","<<assistV3BrakeY.load()
@@ -2379,11 +2379,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V2.1.0 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
+            else swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair not found - check sample color/visibility | output suppressed");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V2.1.0 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V2.1.1 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -3186,7 +3186,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V2.1.0] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V2.1.1] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

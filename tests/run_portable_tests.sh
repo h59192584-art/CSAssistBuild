@@ -16,3 +16,12 @@ if [[ "$(uname -m)" == "x86_64" ]]; then
  "$CXX" -std=c++20 -O2 "$ROOT/tests/preprocess_tests.cpp" "$ROOT/src/preprocess.cpp" "$OUT/preprocess_avx2.o" -o "$OUT/preprocess_tests"
  "$OUT/preprocess_tests"
 fi
+
+# Rebuild repaired upstream headers from a fresh extraction.
+mkdir -p "$OUT/v3_upstream"
+(cd "$OUT/v3_upstream" && cmake -E tar xf "$ROOT/src/v3/upstream.zip")
+cmake -DV3_DIR="$OUT/v3_upstream" -P "$ROOT/src/v3/repair.cmake"
+"$CXX" -std=c++20 -O2 -I"$ROOT/test_shims" -I"$OUT/v3_upstream" -DCSASSIST_V3_CONTROL "$ROOT/tests/v3_adapter_tests.cpp" -o "$OUT/v3_adapter_tests"
+"$OUT/v3_adapter_tests"
+"$CXX" -std=c++20 -O2 -I"$OUT/v3_upstream" "$ROOT/tests/v3_repair_tests.cpp" -o "$OUT/v3_repair_tests"
+"$OUT/v3_repair_tests"

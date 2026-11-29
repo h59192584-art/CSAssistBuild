@@ -24,6 +24,7 @@ public:
         core_.SetFeedforwardX(s.ffX);core_.SetFeedforwardY(s.ffY);
     }
     void reset(){core_.Reset();}
+    void resetTracking(){core_.ResetTracking();}
     void record(std::chrono::steady_clock::time_point t,double x,double y){core_.NotifyInjected(timestamp(t),x,y);}
     PredictiveController::Move2D update(double x,double y,std::chrono::steady_clock::time_point t,double dt){
         return core_.Update(x,y,timestamp(t),dt);
