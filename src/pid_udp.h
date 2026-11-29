@@ -19,6 +19,7 @@
 #include <utility>
 #include <string>
 #include "makcu_serial.h"
+#include "auto_latency_estimator.h"
 #include "v3_adapter.h"
 
 struct ClassAimSettings {
@@ -428,6 +429,10 @@ class UdpPidSender {
     BoundedPidAxis pidX_,pidY_;
 #ifdef CSASSIST_V3_CONTROL
     V3Adapter v3_;
+    AutoLatencyEstimator autoLatencyEstimator_{31,20.0};
+    AutoLatencyEstimator::Snapshot lastAutoLatencySnapshot_{};
+    double lastEffectivePredictionLatencyMs_=20.0;
+    double lastEffectiveMaxStep_=100.0;
     std::chrono::steady_clock::time_point v3FrameAt_{};
 #endif
     PidSettings settings_;
@@ -537,12 +542,26 @@ public:
         const double ex=targetX-originX;
         const double ey=targetY-originY;
 #ifdef CSASSIST_V3_CONTROL
-        v3_.configure(settings_.v3);
+        V3Settings effectiveV3=settings_.v3;
+        const double captureAgeMs=sourceCapturedAt.time_since_epoch().count()
+            ?std::chrono::duration<double,std::milli>(now-sourceCapturedAt).count():0.0;
+        const double dispatchDelayMs=makcu_?makcu_->estimatedDispatchLatencyMs():0.0;
+        autoLatencyEstimator_.configure(static_cast<std::size_t>(effectiveV3.latencyWindow),
+                                        effectiveV3.latencyMs);
+        if(effectiveV3.autoLatency) {
+            lastAutoLatencySnapshot_=autoLatencyEstimator_.observe(captureAgeMs,dispatchDelayMs);
+            effectiveV3.latencyMs=lastAutoLatencySnapshot_.estimateMs;
+        } else {
+            lastAutoLatencySnapshot_=autoLatencyEstimator_.snapshot();
+        }
+        lastEffectivePredictionLatencyMs_=effectiveV3.latencyMs;
+        lastEffectiveMaxStep_=effectiveV3.maxStep;
+        v3_.configure(effectiveV3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
         const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
             std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
         v3FrameAt_=sourceCapturedAt;
-        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
+        const auto out=v3_.update(ex,ey,sourceCapturedAt,now,std::clamp(frameDt,0.001,0.05));
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
         if(settings_.directionBrake) {
@@ -618,7 +637,11 @@ public:
             settings_.deadzone!=settings.deadzone||settings_.maxMove!=settings.maxMove||
             settings_.smooth!=settings.smooth||settings_.directionBrake!=settings.directionBrake||
             settings_.derivativeFilterMs!=settings.derivativeFilterMs;
+        const bool autoLatencyConfigChanged=
+            settings_.v3.autoLatency!=settings.v3.autoLatency||
+            settings_.v3.latencyWindow!=settings.v3.latencyWindow;
         settings_=settings;
+        if(autoLatencyConfigChanged)autoLatencyEstimator_.reset(settings.v3.latencyMs);
         if(pidChanged||classChanged)reset();
     }
 
@@ -648,6 +671,9 @@ public:
     double estimatedDispatchLatencyMs() const {
         return makcu_?makcu_->estimatedDispatchLatencyMs():0.0;
     }
+    double effectivePredictionLatencyMs() const { return lastEffectivePredictionLatencyMs_; }
+    double effectiveMaxStep() const { return lastEffectiveMaxStep_; }
+    AutoLatencyEstimator::Snapshot autoLatencySnapshot() const { return lastAutoLatencySnapshot_; }
     uint64_t packetsSent()const{return packetsSent_;}
     int lastDx()const{return lastDx_;}
     int lastDy()const{return lastDy_;}
