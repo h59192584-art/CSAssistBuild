@@ -27,7 +27,7 @@ namespace CSAssist.Desktop {
    const string v="控制参数";
    Num(v,"v3_kp_x","V3 Kp X","0.5",0.01,1.5);Num(v,"v3_kp_y","V3 Kp Y","0.5",0.01,1.5);
    Num(v,"v3_scale_x","V3 X 轴像素/计数","1",0.01,10);Num(v,"v3_scale_y","V3 Y 轴像素/计数","1",0.01,10);
-   Num(v,"v3_latency_ms","V3 全链路观测延迟 (ms)","50",0,200);Num(v,"v3_predict_ms","V3 额外预测 (ms)","20",0,60);
+   Num(v,"v3_latency_ms","V3 全链路观测延迟 (ms)","50",0,200,tip:"填写正常运行时从输出写入到画面识别出变化的总延迟。程序会估计其中的采集后处理时间。");Num(v,"v3_predict_ms","V3 额外预测 (ms)","20",0,60,tip:"在计入当前帧年龄和估计反馈延迟后，再向前预测的时间。");
    Num(v,"v3_max_step","V3 单帧最大步长","100",1,1000);Num(v,"v3_gain_rate","V3 增益爬升","0.30",0.01,1);
    Bool(v,"v3_ff_x","V3 X 前馈及预测",true,true);Bool(v,"v3_ff_y","V3 Y 前馈及预测",false,true);
    var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","参与目标选择",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);Text(g,k+"hotkey","类别切换快捷键","","点击输入框后按下组合键；Esc 清除。运行中可热更新。",true);}

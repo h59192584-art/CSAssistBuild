@@ -441,6 +441,7 @@ class Engine {
     std::atomic<double> assistOutputDispatchLatencyMs{0.0};
     std::atomic<double> assistPredictionFrameAgeHorizonMs{0.0},assistPredictionOutputDelayHorizonMs{0.0};
     std::atomic<double> assistPredictionConfiguredLatencyMs{0.0};
+    std::atomic<double> assistV3WriteToCaptureMs{0.0};
     std::atomic<double> assistMotionAccelerationX{0.0},assistMotionAccelerationY{0.0};
     std::atomic<double> assistMotionConfidence{0.0};
     std::atomic<double> assistV3PendingX{0},assistV3PendingY{0},assistV3FutureX{0},assistV3FutureY{0};
@@ -1140,7 +1141,7 @@ class Engine {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // Preserve V1.15 latest-frame ordering and statistics.
-                    isLatest=capturedAt>=lastDetectionFrameTime;
+                    isLatest=capturedAt>lastDetectionFrameTime;
                     if(isLatest) {
                         detections=std::move(results);
                         latestAimPoint=previewAim;
@@ -1184,12 +1185,13 @@ class Engine {
                     }
                 }
 
-                // V2.1.1: the original V3 controller owns prediction and control.
+                // V3 owns capture-time prediction and control.
                 // The selected measurement is never pre-predicted by the legacy observer.
                 if(isLatest){
                     assistPredictedLeadX.store(0.0);assistPredictedLeadY.store(0.0);
                     assistTargetVelocityX.store(0.0);assistTargetVelocityY.store(0.0);
                     assistPredictionHorizonMs.store(0.0);assistMotionConfidence.store(0.0);
+                    assistV3WriteToCaptureMs.store(0.0);
                     assistV3PendingX.store(0.0);assistV3PendingY.store(0.0);
                     assistV3FutureX.store(0.0);assistV3FutureY.store(0.0);
                     assistV3BrakeX.store(false);assistV3BrakeY.store(false);
@@ -1258,7 +1260,10 @@ class Engine {
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
                             assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
-                            assistPredictionHorizonMs.store((cfg.v3.ffX||cfg.v3.ffY)?cfg.v3.latencyMs+cfg.v3.predictMs:0.0);
+                            const bool v3Tracking = vx.valid || vy.valid;
+                            assistPredictionHorizonMs.store(v3Tracking && (cfg.v3.ffX || cfg.v3.ffY) ?
+                                controlSender->v3ForecastHorizonMs() : 0.0);
+                            assistV3WriteToCaptureMs.store(v3Tracking ? controlSender->v3WriteToCaptureMs() : 0.0);
                             assistPredictionConfiguredLatencyMs.store(cfg.v3.latencyMs);
                             assistV3PendingX.store(vx.pending_px);assistV3PendingY.store(vy.pending_px);
                             assistV3FutureX.store(vx.future_error);assistV3FutureY.store(vy.future_error);
@@ -2191,7 +2196,8 @@ public:
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
-                <<" | ControlMode=V3-repaired"
+                <<" | ControlMode=V3-capture-time"
+                <<" | V3EstimatedWriteToCaptureMs="<<assistV3WriteToCaptureMs.load()
                 <<" | V3PendingFramePxXY="<<assistV3PendingX.load()<<","<<assistV3PendingY.load()
                 <<" | V3FutureErrorFramePxXY="<<assistV3FutureX.load()<<","<<assistV3FutureY.load()
                 <<" | V3BrakeClampedXY="<<assistV3BrakeX.load()<<","<<assistV3BrakeY.load()
@@ -2379,11 +2385,11 @@ public:
         RECT label{8,8,viewW-8,40};
         wchar_t statusLabel[180]{};
         if(showCrosshair) {
-            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
-            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair not calibrated - press configured sample hotkey | output suppressed");
-            else swprintf_s(statusLabel,L"CSAssist V2.1.1 | Crosshair not found - check sample color/visibility | output suppressed");
+            if(haveCrosshair)swprintf_s(statusLabel,L"CSAssist V2.1.2 | Crosshair FOUND (%.1f, %.1f) | Red=center, Cyan=reticle, Orange=predicted | sample hotkey calibrates",reticleX,reticleY);
+            else if(!crosshairConfigured.load())swprintf_s(statusLabel,L"CSAssist V2.1.2 | Crosshair not calibrated - press configured sample hotkey | using ROI center");
+            else swprintf_s(statusLabel,L"CSAssist V2.1.2 | Crosshair not found - check sample color/visibility | using ROI center");
         } else {
-            swprintf_s(statusLabel,L"CSAssist V2.1.1 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
+            swprintf_s(statusLabel,L"CSAssist V2.1.2 | Orange=V3 forecast (active output only) | 1/2/3 ROI | D diagnostic | S save | ESC exit");
         }
         DrawTextW(dc,statusLabel,-1,&label,DT_SINGLELINE);
     }
@@ -2881,6 +2887,24 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
 }
 int wmain(int argc,wchar_t** argv) {
     try {
+        if (argc == 2 && std::wstring(argv[1]) == L"--self-test-v3") {
+            using namespace std::chrono;
+            V3Adapter control;
+            V3Settings settings;
+            settings.gainRate = 1.0;
+            settings.ffX = settings.ffY = false;
+            control.configure(settings);
+            const auto t = steady_clock::now();
+            const auto first = control.updateFrame(4, 4, t, t + milliseconds(2));
+            control.record(t + milliseconds(3), -6, 2);
+            const auto next = control.updateFrame(4, 4, t + milliseconds(10), t + milliseconds(14));
+            if (!first.new_baseline || first.dx != 0 || first.dy != 0 ||
+                std::abs(next.dx - 5.0) > 1e-8 || std::abs(next.dy - 1.0) > 1e-8) {
+                throw std::runtime_error("V3 controller self-test failed");
+            }
+            std::cout << "CSAssist 2.1.2 V3 controller self-test passed\n";
+            return 0;
+        }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
@@ -3186,7 +3210,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V2.1.1] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V2.1.2] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

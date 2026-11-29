@@ -428,7 +428,6 @@ class UdpPidSender {
     BoundedPidAxis pidX_,pidY_;
 #ifdef CSASSIST_V3_CONTROL
     V3Adapter v3_;
-    std::chrono::steady_clock::time_point v3FrameAt_{};
 #endif
     PidSettings settings_;
     MotionControlState motionState_{};
@@ -443,6 +442,8 @@ class UdpPidSender {
             fraction=0.0;
             return 0;
         }
+        // An exact half-count left by lround must wait for another nonzero input.
+        if(value==0.0)return 0;
         const double total=value+fraction;
         const double bounded=std::clamp(total,-32767.0,32767.0);
         const long rounded=std::lround(bounded);
@@ -490,7 +491,7 @@ public:
 #ifdef CSASSIST_V3_CONTROL
         v3_.configure(settings_.v3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
-        v3_.resetTracking();v3FrameAt_={};
+        v3_.resetTracking();
 #endif
         lastUpdate_={};
         fractionalX_=fractionalY_=0.0;
@@ -531,21 +532,18 @@ public:
         }
 
         const auto now=clock::now();
-        const double dt=lastUpdate_.time_since_epoch().count()
-            ?std::chrono::duration<double>(now-lastUpdate_).count():0.01;
-        lastUpdate_=now;
-
         const double ex=targetX-originX;
         const double ey=targetY-originY;
 #ifdef CSASSIST_V3_CONTROL
         v3_.configure(settings_.v3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
-        const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
-            std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
-        v3FrameAt_=sourceCapturedAt;
-        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
+        const auto out=v3_.updateFrame(ex,ey,sourceCapturedAt,now);
+        if(out.new_baseline)fractionalX_=fractionalY_=0.0;
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
+        const double dt=lastUpdate_.time_since_epoch().count()
+            ?std::chrono::duration<double>(now-lastUpdate_).count():0.01;
+        lastUpdate_=now;
         if(settings_.directionBrake) {
             if((ex>0.0)!=(lastErrorX_>0.0))fractionalX_=0.0;
             if((ey>0.0)!=(lastErrorY_>0.0))fractionalY_=0.0;
@@ -668,6 +666,8 @@ public:
     #ifdef CSASSIST_V3_CONTROL
     const PredictiveController::AxisDiag& v3DiagX()const{return v3_.diagX();}
     const PredictiveController::AxisDiag& v3DiagY()const{return v3_.diagY();}
+    double v3ForecastHorizonMs() const { return v3_.forecastHorizonMs(); }
+    double v3WriteToCaptureMs() const { return v3_.writeToCaptureMs(); }
 #endif
     const PidSettings& settings()const{return settings_;}
 };

@@ -1,3 +1,7 @@
+# CSAssist V2.1.2
+
+Windows 11 x64 release with capture-time V3 feedback, earlier confirmed reversal response and directional braking. Extract the complete build and start `CSAssist.exe`. The source includes the original V2.1.1 comparison fixture. [中文版本说明与完整回放数据](V2.1.2-Guide.md)
+
 # CSAssist V1.47.4 — configurable crosshair sampling hotkey
 
 Based on V1.47.3. Adds a configurable global hotkey for sampled-HSV crosshair calibration (default F8), with runtime INI hot-reload and collision checks against model-class hotkeys and the device-output hotkey. The 1.5-second sampling procedure is unchanged. Trajectory dx>0 continues to move right. See [V1.47.4 Guide](V1.47.4-Guide.md).

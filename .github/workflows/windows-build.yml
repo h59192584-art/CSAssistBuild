@@ -1,10 +1,24 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer, v1.43.1-adaptive-motion-control, v1.47-trajectory-puzzle, v1.47.1-balanced-puzzle, v1.47.2-class-hotkeys, v1.47.3-trajectory-dx-right, v1.47.4-custom-crosshair-hotkey, v1.47.5-predictor-lab, v1.47.6-stable-tracking-response, v2.1.0-original-v3, v2.1.1-v3-repairs]
+    branches: [main, v1.18-v115-event-rmb-global, v1.19-rawinput-openvino-utf8, v1.20-tokenless-gui-autoarm, v1.23-global-mouse-hook-fallback, v1.24-stable-input-pid, v1.25-event-hotkeys-crosshair, v1.26-makcu-direct-serial, v1.27-hotkey-latency-fix, v1.27.1-rawinput-authoritative, v1.27.2-async-hotkey-poller, v1.28.0-live-settings-predictive-pid, v1.29.0-b580-resource-crosshair, v1.30.0-desktop, v1.31.0-resource-pacing, v1.32.0-reliability, v1.33.0-remote-callback-int8, v1.34.0-offline-calibration, v1.35.0-performance-measurement, v1.36.0-diagnostics-reliability, v1.37.0-unlimited-inference-simple-tuning, v1.38.0-d3d11-remote-context-fix, v1.39.0-legacy-capture-ab, v1.40.0-latency-pid-diagnostics, v1.41.0-openvino-input-ab, v1.42.0-control-stability, v1.43.0-robust-motion-observer, v1.43.1-adaptive-motion-control, v1.47-trajectory-puzzle, v1.47.1-balanced-puzzle, v1.47.2-class-hotkeys, v1.47.3-trajectory-dx-right, v1.47.4-custom-crosshair-hotkey, v1.47.5-predictor-lab, v1.47.6-stable-tracking-response, v2.1.0-original-v3, v2.1.1-v3-repairs, v2.1.2-v3-tracking]
   workflow_dispatch:
 jobs:
+  tracking-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run portable regressions and compare V3 versions
+        run: |
+          bash tests/run_portable_tests.sh
+          bash tests/run_v3_replay.sh
   build:
+    needs: [tracking-test, quantization-test]
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-package-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +90,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader build failed" }
           $lib = Get-ChildItem $build -Filter "OpenCL.lib" -File -Recurse | Select-Object -First 1
           if (-not $lib) { throw "OpenCL.lib import library not found" }
+          $loaderDll = Get-ChildItem $build -Filter OpenCL.dll -File -Recurse | Where-Object { $_.DirectoryName -match 'Release' } | Select-Object -First 1
+          if (-not $loaderDll) { throw "OpenCL ICD loader DLL not found" }
+          $loaderLicense = Get-ChildItem $loader -Filter "LICENSE*" -File | Select-Object -First 1
+          if (-not $loaderLicense) { throw "Missing ICD loader license" }
+          "OPENCL_LOADER_LICENSE=$($loaderLicense.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENCL_LOADER_DLL=$($loaderDll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "OPENCL_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "OpenCL import library: $($lib.FullName)"
       - name: Download official OpenVINO 2026.4.1 native Windows C++ runtime
@@ -110,7 +130,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run native V2.1.1 regression tests
+      - name: Run native V2.1.2 regression tests
         shell: pwsh
         run: |
           $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
@@ -145,6 +165,8 @@ jobs:
           Remove-Item (Join-Path $stage "ov_callback_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "preprocess_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "resource_governor_tests.exe") -ErrorAction SilentlyContinue
+          Copy-Item $env:OPENCL_LOADER_DLL (Join-Path $stage "OpenCL.dll") -Force
+          Remove-Item (Join-Path $stage "v3_tracking_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "v3_repair_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "v3_adapter_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
@@ -182,18 +204,9 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V2.1.1 - Windows 11 x64
-          Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V2.1.1-Guide.md for trajectory JSON, playback scaling, two-button cancellation and shared-output limitations. INT8 tools are optional advanced features.
-          The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
-          Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB), each with an optional custom global toggle hotkey.
-          PID, per-class participation/priority/box-relative X/Y/confidence and per-class hotkeys, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference. Category hotkeys toggle target-selection eligibility only; YOLO inference remains active.
-          Model path, model-size profile, inference backend, OpenVINO queue priority/throttle and Request count are startup settings. OpenVINO defaults to MEDIUM queue priority and MEDIUM throttle hint; unsupported driver properties fall back to runtime defaults. Model input is fixed FP32 [1,3,S,S], S=256/320/416, output [1,N,6]. Class IDs must match the seven labels above.
-          Model input profiles are restricted to 256, 320, or 416. The GUI checks the selected profile against the fixed ONNX input shape; ROI is a separate capture-crop setting. Use a matching ONNX export for each profile.
-          Crosshair tracking is OFF by default. The GUI supports sampled HSV with a configurable sampling hotkey (default F8), manual HSV range and manual RGB tolerance. The sampling hotkey remains available with device output disarmed and can be changed live. Confirm CrosshairConfigured=1 and CrosshairFound=1 in logs before relying on it. If tracking is not found, output remains fail-closed.
-          For dual-PC UDP mode, configure the receiver IPv4/port and run Receiver\\Run_Receiver_GUI.bat on the secondary PC. For direct MAKCU mode, select the USB2 COM port and test the device before enabling output. Do not run the secondary receiver in direct mode.
-          Logs are written to Host\\logs\\perf_*.txt. Review WGCFrame/s, Inference/s, InferenceCapFPS, InferenceRateSkipped, InferenceP95, InferEndAge, CrosshairFound, CrosshairPixels, TargetFound, and MAKCU write/expiry counters after each test.
-          Keep your V1.39.0 package for rollback. The model and personal device configuration are not included in this package.
+          CSAssist V2.1.2 - Windows 11 x64
+          Extract all files, launch CSAssist.exe and select your existing ONNX model and input size. For an Intel Arc B580 use OpenVINO GPU. For a direct MAKCU connection select the COM port on the game PC. Device output is disabled at startup.
+          V2.1.2-Guide.md describes V3 settings, the two-clock feedback estimate, repeatable comparisons and hardware validation limits.
           "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
           @"
           @echo off
@@ -341,7 +354,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V2.1.1 desktop and source archive
+      - name: Stage V2.1.2 desktop and runtime
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -354,11 +367,13 @@ jobs:
           Remove-Item (Join-Path $hostStage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $hostStage "crosshair_tracker_tests.exe") -ErrorAction SilentlyContinue
           Copy-Item "Host\*" $hostStage -Recurse -Force
+          $licenseDir = New-Item -ItemType Directory -Force -Path (Join-Path $hostStage "licenses")
+          Copy-Item $env:OPENCL_LOADER_LICENSE (Join-Path $licenseDir "OpenCL-ICD-Loader.txt")
           Copy-Item "Receiver\*" $receiverStage -Recurse -Force
           Copy-Item "desktop-out\*" $stage -Force
           Copy-Item "Tools" $stage -Recurse -Force
           Copy-Item "V1.39.0-Guide.md" $stage -Force
-          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.0-Guide.md","V2.1.1-Guide.md" $stage -Force
+          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.0-Guide.md","V2.1.1-Guide.md","V2.1.2-Guide.md" $stage -Force
           if (-not (Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Missing desktop EXE" }
           # Host keeps its own runtime files; root is the desktop launcher only.
           Get-ChildItem $stage -File | Where-Object { $_.Extension -in @('.dll','.lib') -or $_.Name -eq 'WGCMonitorROI.exe' -or $_.Name -eq 'cache.json' -or $_.Name -like 'Run_*.bat' } | Remove-Item -Force
@@ -369,37 +384,62 @@ jobs:
               (Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
-          # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V2.1.1-Source"
-          New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
-          Copy-Item "src" $sourceRoot -Recurse -Force
-          Copy-Item "tests" $sourceRoot -Recurse -Force
-          Copy-Item "Tools" $sourceRoot -Recurse -Force
-          Copy-Item "test_shims" $sourceRoot -Recurse -Force
-          Copy-Item "docs" $sourceRoot -Recurse -Force
-          Copy-Item "Host" $sourceRoot -Recurse -Force
-          Copy-Item "Receiver" $sourceRoot -Recurse -Force
-          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot "Desktop") | Out-Null
-          Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
-          Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
-          Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
-          Copy-Item "V2.1.0-Guide.md","V2.1.1-Guide.md" $sourceRoot -Force
-          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
-          Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.1-Source.zip"
-          Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
-          Write-Host "Staged Host + Receiver and source archive: $sourceZip"
-      - name: Upload Windows application
+      - name: Archive and smoke-test the delivery ZIPs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "v212-release")
+          $prefix = "CSAssist-V2.1.2"
+          $bin = Join-Path $out "$prefix-Complete-Build.zip"
+          $src = Join-Path $out "$prefix-Source.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $PWD "package"), $bin)
+          git archive --format=zip "-o" $src $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Source archive failed" }
+          $unpacked = Join-Path $env:RUNNER_TEMP "v212-unpacked"
+          [IO.Compression.ZipFile]::ExtractToDirectory($bin, $unpacked)
+          $hostDir = Join-Path $unpacked "Host"
+          foreach ($name in @("WGCMonitorROI.exe","DirectML.dll","onnxruntime.dll","openvino.dll","openvino_intel_gpu_plugin.dll","openvino_onnx_frontend.dll","OpenCL.dll","runtime_params.ini")) {
+            if (!(Test-Path -LiteralPath (Join-Path $hostDir $name) -PathType Leaf)) { throw "Missing runtime: $name" }
+          }
+          $desktop = Get-Item (Join-Path $unpacked "CSAssist.exe")
+          if ($desktop.VersionInfo.FileVersion -ne "2.1.2.0") { throw "Desktop version mismatch" }
+          $gui = Start-Process $desktop.FullName -WorkingDirectory $unpacked -ArgumentList "--self-test" -PassThru
+          if (!$gui.WaitForExit(30000)) { $gui.Kill(); throw "Packaged desktop self-test timed out" }
+          if ($gui.ExitCode -ne 0) { throw "Packaged desktop self-test failed: $($gui.ExitCode)" }
+          Push-Location $hostDir
+          try {
+            & .\WGCMonitorROI.exe --self-test-v3
+            if ($LASTEXITCODE -ne 0) { throw "Packaged core self-test failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
+          $source = [IO.Compression.ZipFile]::OpenRead($src)
+          try {
+            foreach ($name in @(".github/workflows/windows-build.yml",".github/scripts/publish-release.ps1","src/v3/PredictiveController.h","src/v3/upstream.zip","tests/v3_replay.cpp","V2.1.2-Guide.md")) {
+              if (!$source.GetEntry($name)) { throw "Missing source entry: $name" }
+            }
+          } finally { $source.Dispose() }
+          @($bin, $src) | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_))"
+          } | Set-Content -LiteralPath (Join-Path $out "$prefix-SHA256.txt") -Encoding ascii
+      - name: Publish verified V2.1.2 Release assets
+        if: github.ref == 'refs/heads/v2.1.2-v3-tracking'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: ./.github/scripts/publish-release.ps1 -Tag v2.1.2 -Directory (Join-Path $env:RUNNER_TEMP "v212-release")
+
+      - name: Upload Windows application for other build branches
+        if: github.ref != 'refs/heads/v2.1.2-v3-tracking'
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.1.1-Complete-Build
+          name: CSAssist-V2.1.2-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V2.1.1 source archive
+      - name: Upload source archive for other build branches
+        if: github.ref != 'refs/heads/v2.1.2-v3-tracking'
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.1.1-Source
-          path: CSAssist-V2.1.1-Source.zip
+          name: CSAssist-V2.1.2-Source
+          path: ${{ runner.temp }}/v212-release/CSAssist-V2.1.2-Source.zip
           if-no-files-found: error
 
   quantization-test:
