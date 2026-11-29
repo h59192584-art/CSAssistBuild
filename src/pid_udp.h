@@ -540,10 +540,16 @@ public:
 #ifdef CSASSIST_V3_CONTROL
         v3_.configure(settings_.v3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
-        const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
+        // Reject invalid observation order before quantizing or emitting anything.
+        if(sourceCapturedAt>now||(v3FrameAt_.time_since_epoch().count()&&
+           sourceCapturedAt-v3FrameAt_<=std::chrono::microseconds(100))) {
+            lastRawX_=lastRawY_=0;lastDx_=lastDy_=0;
+            return UdpSendResult::NoMovement;
+        }
+        const double frameDt=v3FrameAt_.time_since_epoch().count()?
             std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
         v3FrameAt_=sourceCapturedAt;
-        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
+        const auto out=v3_.updateObserved(ex,ey,sourceCapturedAt,now,std::clamp(frameDt,0.001,0.05));
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
         if(settings_.directionBrake) {

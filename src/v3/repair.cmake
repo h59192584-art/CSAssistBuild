@@ -142,3 +142,42 @@ v3_fix(SubFrameAccumulator.h [=[        std::int64_t rounded;
         else if (remainder <= -kHalf) --rounded;]=])
 v3_fix(SubFrameAccumulator.h [=[return a >= 0 ? std::numeric_limits<std::int64_t>::max() 
                           : std::numeric_limits<std::int64_t>::min();]=] [=[return a >= 0 ? std::numeric_limits<std::int64_t>::max() : a - b;]=])
+
+# V2.1.2: keep observation and dispatch clocks distinct. Legacy callers use
+# a single clock; new callers supply the actual capture timestamp.
+v3_fix(PredictiveController.h [=[        last_update_us_ = 0;]=] [=[        last_update_us_ = 0;
+        last_observation_us_ = 0;]=])
+v3_fix(PredictiveController.h [=[    Move2D Update(double ex, double ey, uint64_t now_us, double dt_seconds = 0.0) {
+        if (last_update_us_ != 0 && now_us <= last_update_us_) {]=] [=[    Move2D Update(double ex, double ey, uint64_t now_us, double dt_seconds = 0.0) {
+        return UpdateObserved(ex, ey, now_us, now_us, dt_seconds);
+    }
+
+    Move2D UpdateObserved(double ex, double ey, uint64_t captured_us, uint64_t now_us, double dt_seconds = 0.0) {
+        if (captured_us > now_us ||
+            (last_update_us_ != 0 && now_us <= last_update_us_) ||
+            (last_observation_us_ != 0 && (captured_us <= last_observation_us_ ||
+                captured_us - last_observation_us_ <= 100))) {]=])
+v3_fix(PredictiveController.h [=[        last_update_us_ = now_us;
+
+        Move2D out;
+        out.dx = UpdateAxis(ex, kp_x_, state_x_, now_us, dt, enable_ff_x_);
+        out.dy = UpdateAxis(ey, kp_y_, state_y_, now_us, dt, enable_ff_y_);]=] [=[        last_update_us_ = now_us;
+        last_observation_us_ = captured_us;
+
+        Move2D out;
+        out.dx = UpdateAxis(ex, kp_x_, state_x_, captured_us, dt, enable_ff_x_);
+        out.dy = UpdateAxis(ey, kp_y_, state_y_, captured_us, dt, enable_ff_y_);]=])
+v3_fix(PredictiveController.h [=[double UpdateAxis(double visual_error, double kp, AxisState& state, uint64_t now_us,]=] [=[double UpdateAxis(double visual_error, double kp, AxisState& state, uint64_t captured_us,]=])
+v3_fix(PredictiveController.h [=[GetInFlightDx(now_us, latency_sec_)]=] [=[GetInFlightDx(captured_us, latency_sec_)]=])
+v3_fix(PredictiveController.h [=[state.velocity_estimator.Update(target_displacement, now_us)]=] [=[state.velocity_estimator.Update(target_displacement, captured_us)]=])
+v3_fix(PredictiveController.h [=[    uint64_t last_update_us_ = 0;]=] [=[    uint64_t last_update_us_ = 0;
+    uint64_t last_observation_us_ = 0;]=])
+v3_fix(PredictiveController.h [=[            if (last_update_us_ != 0 && now_us > last_update_us_) {
+                dt = std::clamp(
+                    static_cast<double>(now_us - last_update_us_) / 1000000.0,]=] [=[            if (last_observation_us_ != 0 && captured_us > last_observation_us_) {
+                dt = std::clamp(
+                    static_cast<double>(captured_us - last_observation_us_) / 1000000.0,]=])
+# Remaining distance along the original error direction. Opposite pending
+# motion increases it; already crossed reference cannot grant more room.
+v3_fix(PredictiveController.h [=[        const double true_remaining = (std::max)(0.0, std::abs(visual_error) - std::abs(pending_px));]=] [=[        const double error_direction = (visual_error > 0.0) ? 1.0 : (visual_error < 0.0 ? -1.0 : 0.0);
+        const double true_remaining = (std::max)(0.0, error_direction * (visual_error - pending_px));]=])

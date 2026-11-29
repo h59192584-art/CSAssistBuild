@@ -25,3 +25,6 @@ cmake -DV3_DIR="$OUT/v3_upstream" -P "$ROOT/src/v3/repair.cmake"
 "$OUT/v3_adapter_tests"
 "$CXX" -std=c++20 -O2 -I"$OUT/v3_upstream" "$ROOT/tests/v3_repair_tests.cpp" -o "$OUT/v3_repair_tests"
 "$OUT/v3_repair_tests"
+
+"$CXX" -std=c++20 -O2 -I"$OUT/v3_upstream" "$ROOT/tests/v3_clock_brake_tests.cpp" -o "$OUT/v3_clock_brake_tests"
+"$OUT/v3_clock_brake_tests"

@@ -29,6 +29,9 @@ public:
     PredictiveController::Move2D update(double x,double y,std::chrono::steady_clock::time_point t,double dt){
         return core_.Update(x,y,timestamp(t),dt);
     }
+    PredictiveController::Move2D updateObserved(double x,double y,std::chrono::steady_clock::time_point captured,std::chrono::steady_clock::time_point now,double dt){
+        return core_.UpdateObserved(x,y,timestamp(captured),timestamp(now),dt);
+    }
     const PredictiveController::AxisDiag& diagX()const{return core_.DiagX();}
     const PredictiveController::AxisDiag& diagY()const{return core_.DiagY();}
 };

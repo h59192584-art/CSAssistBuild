@@ -12,5 +12,12 @@ int main(){
     v.update(10,0,t+std::chrono::milliseconds(20),.01);
     check(std::abs(v.diagX().pending_px-4)<1e-9,"written motion enters original in-flight tracker");
     v.reset();auto after=v.update(10,0,t+std::chrono::milliseconds(30),.01);check(after.dx==0,"reset initializes original controller");
-    std::cout<<"V3 original controller adapter passed\n";
+    v.reset();
+    v.updateObserved(10,0,t,t+std::chrono::milliseconds(4),.01);
+    v.record(t+std::chrono::milliseconds(11),2,0);
+    v.updateObserved(10,0,t+std::chrono::milliseconds(10),t+std::chrono::milliseconds(20),.01);
+    check(std::abs(v.diagX().pending_px-4)<1e-9,"adapter uses original observation time");
+    auto stale=v.updateObserved(100,0,t+std::chrono::milliseconds(10),t+std::chrono::milliseconds(21),.01);
+    check(stale.dx==0&&!v.diagX().valid,"adapter rejects duplicate observation");
+    std::cout<<"V3 controller adapter passed\n";
 }
