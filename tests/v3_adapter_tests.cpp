@@ -26,11 +26,19 @@ int main(){
     check(std::abs(autoLatency.effectiveLatencyMs()-21.0)<1e-9,"single latency outlier rejected");
     automatic.autoLatency=false;automatic.latencyMs=47.0;autoLatency.configure(automatic);
     check(std::abs(autoLatency.effectiveLatencyMs()-47.0)<1e-9,"manual latency overrides auto");
+    V3Adapter stale;automatic.autoLatency=true;automatic.latencyMs=50;
+    for(int i=0;i<8;++i)stale.observeSoftwareLatency(21,t+std::chrono::milliseconds(i*10));
+    stale.configure(automatic,t+std::chrono::milliseconds(70));check(stale.autoLatencyReady(),"fresh latency samples ready");
+    stale.configure(automatic,t+std::chrono::seconds(3));check(!stale.autoLatencyReady()&&stale.latencySampleCount()==0&&stale.effectiveLatencyMs()==50,"expired measurements fall back");
+    stale.observeSoftwareLatency(40,t+std::chrono::seconds(3));stale.configure(automatic,t+std::chrono::seconds(3));
+    check(stale.latencySampleCount()==1&&!stale.autoLatencyReady()&&stale.effectiveLatencyMs()==50,"fresh warmup after pause");
     const auto iniPath=std::filesystem::temp_directory_path()/"csassist-v214-runtime-test.ini";
     {std::ofstream f(iniPath,std::ios::binary|std::ios::trunc);f<<"[pid]\nv3_auto_latency=0\nv3_latency_ms=37\n";}
     RuntimeSettingsFile baseConfig,loadedConfig;std::string configError;
     check(loadRuntimeSettingsIni(iniPath,baseConfig,loadedConfig,configError),"runtime INI latency mode parse");
     check(!loadedConfig.pid.v3.autoLatency&&std::abs(loadedConfig.pid.v3.latencyMs-37.0)<1e-9,"runtime INI manual mode values");
+    {std::ofstream f(iniPath,std::ios::binary|std::ios::trunc);f<<"# empty settings\n";}
+    check(!loadRuntimeSettingsIni(iniPath,baseConfig,loadedConfig,configError),"empty INI rejected");
     std::error_code removeError;std::filesystem::remove(iniPath,removeError);
     std::cout<<"V3 original adapter + V2.1.4 latency/max-step tests passed\n";
 }

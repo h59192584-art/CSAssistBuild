@@ -1,5 +1,8 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0MainConsole.ps1"
-if errorlevel 1 pause
+if not exist "%~dp0..\CSAssist.exe" (
+  echo CSAssist.exe not found. Extract the full package.
+  pause
+  exit /b 1
+)
+start "" "%~dp0..\CSAssist.exe"

@@ -16,10 +16,24 @@ struct V3Settings {
 #include "PredictiveController.h"
 class V3Adapter {
     PredictiveController core_;
+    using Clock=std::chrono::steady_clock;
     std::array<double,31> latencySamples_{};
+    std::array<Clock::time_point,31> latencyTimes_{};
     size_t latencyHead_=0,latencyCount_=0;
     double autoLatencyMs_=50.0,effectiveLatencyMs_=50.0,effectiveMaxStep_=100.0;
     bool autoLatencyReady_=false;
+    // Timestamped rolling window: stale measurements must not survive a pause.
+    void refreshLatency(Clock::time_point now){
+        const size_t n=latencySamples_.size();
+        if(latencyCount_&&now<latencyTimes_[(latencyHead_+n-1)%n]){latencyHead_=0;latencyCount_=0;}
+        while(latencyCount_&&now-latencyTimes_[(latencyHead_+n-latencyCount_)%n]>std::chrono::seconds(2))--latencyCount_;
+        autoLatencyReady_=latencyCount_>=8;
+        if(!autoLatencyReady_)return;
+        std::array<double,31> sorted{};
+        for(size_t i=0;i<latencyCount_;++i)sorted[i]=latencySamples_[(latencyHead_+n-latencyCount_+i)%n];
+        std::sort(sorted.begin(),sorted.begin()+static_cast<std::ptrdiff_t>(latencyCount_));
+        autoLatencyMs_=std::clamp(sorted[latencyCount_/2],0.0,200.0);
+    }
 public:
     static uint64_t timestamp(std::chrono::steady_clock::time_point t) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count());
@@ -30,19 +44,16 @@ public:
     }
     // Software frame age measured from capture timestamp to control calculation start.
     // This is not a physical device acknowledgement or display-feedback measurement.
-    void observeSoftwareLatency(double sampleMs) {
+    void observeSoftwareLatency(double sampleMs,Clock::time_point now=Clock::now()) {
+        refreshLatency(now);
         if(!std::isfinite(sampleMs)||sampleMs<0.0||sampleMs>200.0)return;
-        latencySamples_[latencyHead_]=sampleMs;
+        latencySamples_[latencyHead_]=sampleMs;latencyTimes_[latencyHead_]=now;
         latencyHead_=(latencyHead_+1)%latencySamples_.size();
         latencyCount_=std::min(latencyCount_+1,latencySamples_.size());
-        if(latencyCount_<8)return;
-        std::array<double,31> sorted{};
-        for(size_t i=0;i<latencyCount_;++i)sorted[i]=latencySamples_[i];
-        std::sort(sorted.begin(),sorted.begin()+static_cast<std::ptrdiff_t>(latencyCount_));
-        autoLatencyMs_=std::clamp(sorted[latencyCount_/2],0.0,200.0);
-        autoLatencyReady_=true;
+        refreshLatency(now);
     }
-    void configure(const V3Settings& s) {
+    void configure(const V3Settings& s,Clock::time_point now=Clock::now()) {
+        refreshLatency(now);
         const double usedLatency=(s.autoLatency&&autoLatencyReady_)?autoLatencyMs_:s.latencyMs;
         effectiveLatencyMs_=usedLatency;
         effectiveMaxStep_=s.maxStep;

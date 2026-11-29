@@ -1,5 +1,4 @@
 $ErrorActionPreference = 'Stop'
-$scriptPath = Join-Path $PSScriptRoot 'MainConsole.ps1'
-$powerShell = Join-Path $PSHOME 'powershell.exe'
-$argumentLine = '-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "' + $scriptPath + '"'
-Start-Process -FilePath $powerShell -ArgumentList $argumentLine -WorkingDirectory $PSScriptRoot -Verb RunAs
+$desktop = Join-Path (Split-Path -Parent $PSScriptRoot) 'CSAssist.exe'
+if (-not (Test-Path -LiteralPath $desktop -PathType Leaf)) { throw 'CSAssist.exe not found. Extract the full application package.' }
+Start-Process -FilePath $desktop -WorkingDirectory (Split-Path -Parent $desktop) -Verb RunAs

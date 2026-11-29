@@ -155,6 +155,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         if(key.empty()||key.find_first_of("[]")!=std::string::npos||!values.emplace(section+"."+key,value).second){error="Invalid or duplicate key at line "+std::to_string(lineNumber);return false;}
     }
     if(file.bad()) { error="Could not read runtime_params.ini";return false; }
+    if(values.empty()) { error="runtime_params.ini has no settings";return false; }
 
     RuntimeSettingsFile candidate=base;
     using namespace runtime_config_detail;
@@ -235,21 +236,21 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         return false;
     }
     if(candidate.crosshairSampleHotkey.virtualKey) {
-        for(size_t i=0;i<candidate.classHotkeys.size();++i) {
-            const auto& key=candidate.classHotkeys[i];
+        for(size_t classIndex=0;classIndex<candidate.classHotkeys.size();++classIndex) {
+            const auto& key=candidate.classHotkeys[classIndex];
             if(key.virtualKey==candidate.crosshairSampleHotkey.virtualKey&&key.modifiers==candidate.crosshairSampleHotkey.modifiers) {
-                error="Crosshair sample hotkey conflicts with class"+std::to_string(i);
+                error="Crosshair sample hotkey conflicts with class"+std::to_string(classIndex);
                 return false;
             }
         }
     }
-    for(size_t i=0;i<candidate.classHotkeys.size();++i) {
-        const auto& a=candidate.classHotkeys[i];
+    for(size_t classIndex=0;classIndex<candidate.classHotkeys.size();++classIndex) {
+        const auto& a=candidate.classHotkeys[classIndex];
         if(!a.virtualKey)continue;
-        for(size_t j=i+1;j<candidate.classHotkeys.size();++j) {
-            const auto& b=candidate.classHotkeys[j];
-            if(a.virtualKey==b.virtualKey&&a.modifiers==b.modifiers) {
-                error="Duplicate class hotkey assigned to class"+std::to_string(i)+" and class"+std::to_string(j);
+        for(size_t j=classIndex+1;j<candidate.classHotkeys.size();++j) {
+            const auto& other=candidate.classHotkeys[j];
+            if(a.virtualKey==other.virtualKey&&a.modifiers==other.modifiers) {
+                error="Duplicate class hotkey assigned to class"+std::to_string(classIndex)+" and class"+std::to_string(j);
                 return false;
             }
         }

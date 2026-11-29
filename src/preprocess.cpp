@@ -26,7 +26,7 @@ const char* preprocessBackendName() noexcept {
 }
 
 void preprocessBgraToNchw(
-    const uint8_t* bgra, int width, int height,
+    const uint8_t* bgra, int width, int /*height*/,
     int inputSize, const int* xMap, const int* yMap, float* output,
     float& meanValue, float& maxValue) noexcept {
     if (inputSize>0 && inputSize%8==0 && preprocessAvx2Available()) {
