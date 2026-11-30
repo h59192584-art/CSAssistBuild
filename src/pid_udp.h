@@ -486,6 +486,7 @@ public:
     UdpPidSender& operator=(const UdpPidSender&)=delete;
 
     void reset() {
+        if(makcu_)makcu_->cancelPendingPid();
         pidX_.reset();
         pidY_.reset();
 #ifdef CSASSIST_V3_CONTROL
