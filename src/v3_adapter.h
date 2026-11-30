@@ -71,7 +71,7 @@ public:
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(t.time_since_epoch()).count());
     }
     static double maxStepForModelInput(int size) {
-        if(size!=256&&size!=320&&size!=416)size=416;
+        if(size!=256&&size!=320&&size!=416&&size!=512&&size!=640)size=416;
         return static_cast<double>(size)*2.0;
     }
     // Software frame age measured from capture timestamp to control calculation start.

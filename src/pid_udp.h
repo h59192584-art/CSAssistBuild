@@ -610,7 +610,7 @@ public:
     }
 
 #ifdef CSASSIST_V3_CONTROL
-    void setModelInputSize(int size) { modelInputSize_=(size==256||size==320||size==416)?size:416; }
+    void setModelInputSize(int size) { modelInputSize_=(size==256||size==320||size==416||size==512||size==640)?size:416; }
     double v3EffectiveLatencyMs()const{return v3_.effectiveLatencyMs();}
     size_t v3LatencySampleCount()const{return v3_.latencySampleCount();}
     double v3MaxStepLimit()const{return v3_.effectiveMaxStep();}

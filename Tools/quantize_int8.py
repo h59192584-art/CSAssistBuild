@@ -29,8 +29,8 @@ def shape_check(model):
         raise ValueError('Expected one input and output')
     inp, out = model.input(0), model.output(0)
     s, o = list(inp.shape), list(out.shape)
-    if len(s) != 4 or s[:2] != [1, 3] or s[2] != s[3] or s[2] not in (256, 320, 416) or inp.element_type != ov.Type.f32:
-        raise ValueError('Input must be FP32 [1,3,S,S], S=256/320/416')
+    if len(s) != 4 or s[:2] != [1, 3] or s[2] != s[3] or s[2] not in (256, 320, 416, 512, 640) or inp.element_type != ov.Type.f32:
+        raise ValueError('Input must be FP32 [1,3,S,S], S=256/320/416/512/640')
     if len(o) != 3 or o[0] != 1 or o[1] <= 0 or o[2] != 6 or out.element_type != ov.Type.f32:
         raise ValueError('Output must be FP32 [1,N,6]')
     return s[2]
@@ -113,7 +113,7 @@ def self_test():
         p=Path(t)/'color.png'
         a=np.arange(17*19*3,dtype=np.uint16).reshape(19,17,3).astype(np.uint8)
         Image.fromarray(a).save(p)
-        for side in (256,320,416):
+        for side in (256,320,416,512,640):
             x=pixels(p,side)
             assert x.shape==(1,3,side,side) and x.dtype==np.float32 and x.flags.c_contiguous
             for y,z in ((0,0),(side-1,side-1),(side//2,side//3)):
@@ -135,6 +135,12 @@ def ptq_self_test():
         c=ops.convolution(p,w,[1,1],[0,0],[0,0],[1,1])
         out=ops.reshape(ops.reduce_mean(ops.relu(c),ops.constant(np.array([2,3],np.int64)),False),ops.constant(np.array([1,1,6],np.int64)),False)
         model=ov.Model([out],[p],'ptq_fixture')
+        assert shape_check(model)==256
+        for side in (512,640):
+            probe=ops.parameter([1,3,side,side],ov.Type.f32)
+            probe_out=ops.reshape(ops.reduce_mean(probe,ops.constant(np.array([2,3],np.int64)),False),ops.constant(np.array([1,1,3],np.int64)),False)
+            probe_out=ops.concat([probe_out,probe_out],2)
+            assert shape_check(ov.Model([probe_out],[probe]))==side
         src=root/'fixture.xml';ov.save_model(model,str(src),compress_to_fp16=False)
         for i in range(36):Image.fromarray(rng.integers(0,256,(16,16,3),dtype=np.uint8)).save(data/f'{i:02}.png')
         dst=root/'fixture_int8.xml';quantize(src,data,dst,24)

@@ -185,8 +185,8 @@ public:
            inputShape_[2]!=inputShape_[3] || inputShape_[2]<=0)
             throw std::runtime_error("Unsupported model input. Expected fixed FP32 [1,3,S,S].");
         inputSize_=static_cast<int>(inputShape_[2]);
-        if(inputSize_!=256 && inputSize_!=320 && inputSize_!=416)
-            throw std::runtime_error("V1.29 supports only fixed ONNX input sizes 256, 320, or 416.");
+        if(inputSize_!=256 && inputSize_!=320 && inputSize_!=416 && inputSize_!=512 && inputSize_!=640)
+            throw std::runtime_error("Supported fixed ONNX input sizes: 256, 320, 416, 512, 640.");
 
         auto outputInfo=session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo();
         const auto outputDims=outputInfo.GetShape();

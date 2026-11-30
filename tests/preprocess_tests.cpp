@@ -6,7 +6,7 @@
 #include <vector>
 int main(){
  if(!preprocessAvx2Available()){std::cout<<"AVX2 unavailable; skipped SIMD comparison\n";return 0;}
- for(int size:{256,320,416})for(int width:{size,size+16,size-16})for(int height:{size,size+12,size-12}){std::vector<uint8_t> src(static_cast<size_t>(width)*height*4);
+ for(int size:{256,320,416,512,640})for(int width:{size,size+16,size-16})for(int height:{size,size+12,size-12}){std::vector<uint8_t> src(static_cast<size_t>(width)*height*4);
   for(size_t i=0;i<src.size();++i)src[i]=static_cast<uint8_t>((i*37+i/13)%256);
   std::vector<int> x(size),y(size);for(int i=0;i<size;++i){x[i]=i*width/size;y[i]=i*height/size;}
   const size_t count=static_cast<size_t>(size)*size*3;

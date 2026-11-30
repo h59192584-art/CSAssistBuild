@@ -128,6 +128,7 @@ class MakcuSerialSender {
     }
     void workerMain() {
         BalancedMotionScheduler fusion;
+        FixedOutputRate100Hz pidRate;
         for(;;) {
             int px=0,py=0;
             bool havePid=false,havePuzzle=false;
@@ -135,10 +136,15 @@ class MakcuSerialSender {
             std::chrono::steady_clock::time_point queuedAt{},oldestFrameAt{},newestFrameAt{};
             {
                 std::unique_lock<std::mutex> lock(mtx_);
-                cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
+                // Sleep until a pending source is eligible. No spin and no catch-up burst.
+                for(;;) {
+                    cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
+                    if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
+                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!puzzleQueue_.empty();});
+                }
                 if(stopping_) break;
                 const auto now=std::chrono::steady_clock::now();
-                const bool hasPid=pending_;
+                const bool hasPid=pending_&&pidRate.ready(now);
                 const bool hasPuzzle=!puzzleQueue_.empty();
                 const auto source=fusion.choose(hasPid,hasPuzzle);
                 if(source==MotionOutputSource::Pid&&hasPid) {
@@ -185,6 +191,7 @@ class MakcuSerialSender {
                 continue;
             }
             const auto writeStarted=std::chrono::steady_clock::now();
+            if(havePid)pidRate.markWriteStart(writeStarted);
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);

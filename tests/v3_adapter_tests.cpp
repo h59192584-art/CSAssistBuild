@@ -17,6 +17,8 @@ int main(){
     check(V3Adapter::maxStepForModelInput(256)==512.0,"256 model max step");
     check(V3Adapter::maxStepForModelInput(320)==640.0,"320 model max step");
     check(V3Adapter::maxStepForModelInput(416)==832.0,"416 model max step");
+    check(V3Adapter::maxStepForModelInput(512)==1024.0,"512 model max step");
+    check(V3Adapter::maxStepForModelInput(640)==1280.0,"640 model max step");
     check(V3Adapter::maxStepForModelInput(0)==832.0,"invalid model size safe fallback");
     V3Adapter autoLatency;V3Settings automatic;automatic.autoLatency=true;automatic.latencyMs=50;automatic.downstreamLatencyMs=8;
     autoLatency.configure(automatic,t);check(autoLatency.effectiveLatencyMs()==50,"fallback before first valid frame");

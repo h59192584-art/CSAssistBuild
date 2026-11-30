@@ -395,6 +395,26 @@ int main() {
         check(scheduler.choose(true,false)==MotionOutputSource::Pid,"single pending PID is not delayed");
         check(scheduler.choose(false,true)==MotionOutputSource::Trajectory,"single pending trajectory is not delayed");
     }
+    // Pure simulated time tests: first write immediate, 10ms minimum gap,
+    // no burst to catch up after a late wake, and a separate trajectory lane.
+    {
+        using Clock=FixedOutputRate100Hz::Clock;
+        using namespace std::chrono;
+        FixedOutputRate100Hz rate;
+        auto t=Clock::time_point{}+seconds(1);
+        check(rate.ready(t),"first write ready");
+        rate.markWriteStart(t);
+        check(!rate.ready(t+microseconds(9999)),"minimum ten millisecond interval");
+        check(rate.ready(t+milliseconds(10)),"ready at ten ms");
+        rate.markWriteStart(t+milliseconds(47));
+        check(!rate.ready(t+milliseconds(50)),"no catch-up burst after late wake");
+        check(rate.nextAllowed()==t+milliseconds(57),"next deadline relative to actual start");
+        check(rate.ready(t+milliseconds(57)),"late wake interval correct");
+        FixedOutputRate100Hz dense;
+        int writes=0;
+        for(int i=0;i<10000;++i){auto now=t+milliseconds(i);if(dense.ready(now)){dense.markWriteStart(now);++writes;}}
+        check(writes==1000,"100 writes per second with dense demand");
+    }
     // Runtime snapshot replacement is idle-only and preserves the chord latch.
     {
         PuzzleStep step;

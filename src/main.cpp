@@ -1634,10 +1634,10 @@ public:
             modelInputSize.store(detector->inputSize(),std::memory_order_relaxed);
         }
         const int actualModelSize=modelInputSize.load(std::memory_order_relaxed);
-        if(actualModelSize!=256&&actualModelSize!=320&&actualModelSize!=416)
-            throw std::runtime_error("V1.29 supports only fixed ONNX input sizes 256, 320, or 416.");
+        if(actualModelSize!=256&&actualModelSize!=320&&actualModelSize!=416&&actualModelSize!=512&&actualModelSize!=640)
+            throw std::runtime_error("Supported fixed model sizes: 256, 320, 416, 512, 640.");
         if(expectedModelSize!=0&&actualModelSize!=expectedModelSize)
-            throw std::runtime_error("Selected model size does not match the ONNX input shape. Select the matching 256/320/416 profile.");
+            throw std::runtime_error("Selected model size does not match the ONNX input shape. Select the matching 256/320/416/512/640 profile.");
         std::cout<<"[YOLO] Model: "<<wideToUtf8(modelPath.wstring())<<std::endl;
         std::cout<<"[YOLO] Provider: "<<providerName<<std::endl;
         std::cout<<"[YOLO] Preprocess: "<<preprocessPathName<<std::endl;
@@ -2281,6 +2281,8 @@ public:
                         <<" | PuzzleLateWrites="<<controlSender->puzzleLateWrites()
                         <<" | PuzzleQueueWaitEmaMs="<<controlSender->puzzleQueueWaitEmaMs()
                         <<" | FusionMode=ROUND_ROBIN_1_1"
+                        <<" | MakcuPidRateLimitHz=100"
+                        <<" | MakcuPidWriteHz="<<(windowMs>0?1000.0*static_cast<double>(timing.samples)/windowMs:0.0)
                         <<" | MakcuTimingSamples="<<timing.samples
                         <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"
                         <<" | MakcuWriteCallP50/P95/Max="<<timing.writeCall.p50<<"/"<<timing.writeCall.p95<<"/"<<timing.writeCall.maximum<<"ms"
@@ -2945,8 +2947,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--model"&&i+1<argc)modelPath=argv[++i];
             else if(a==L"--model-size"&&i+1<argc) {
                 expectedModelSize=std::stoi(argv[++i]);
-                if(expectedModelSize!=256&&expectedModelSize!=320&&expectedModelSize!=416)
-                    throw std::runtime_error("--model-size must be 256, 320, or 416");
+                if(expectedModelSize!=256&&expectedModelSize!=320&&expectedModelSize!=416&&expectedModelSize!=512&&expectedModelSize!=640)
+                    throw std::runtime_error("--model-size must be 256, 320, 416, 512, or 640");
             }
             else if(a==L"--ov-queue-priority"&&i+1<argc) {
                 ovQueuePriority=lowerWide(argv[++i]);

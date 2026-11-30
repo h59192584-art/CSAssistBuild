@@ -105,8 +105,8 @@ public:
         const auto outputShape=model->output().get_shape();
         if(inputShape.size()!=4 || inputShape[0]!=1 || inputShape[1]!=3 ||
            inputShape[2]!=inputShape[3] ||
-           (inputShape[2]!=256 && inputShape[2]!=320 && inputShape[2]!=416))
-            throw std::runtime_error("Unsupported OpenVINO input. V1.29 supports fixed square FP32 [1,3,S,S] where S is 256, 320, or 416.");
+           (inputShape[2]!=256 && inputShape[2]!=320 && inputShape[2]!=416 && inputShape[2]!=512 && inputShape[2]!=640))
+            throw std::runtime_error("Unsupported OpenVINO input. Expected fixed square [1,3,S,S] where S is 256, 320, 416, 512, or 640.");
         if(outputShape.size()!=3 || outputShape[0]!=1 || outputShape[1]<=0 || outputShape[2]!=6)
             throw std::runtime_error("Unsupported OpenVINO output. Expected [1,N,6].");
         const auto originalType=model->input().get_element_type();
