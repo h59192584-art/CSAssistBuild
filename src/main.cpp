@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include "pid_udp.h"
+#include "observation_gap.h"
 #include "trajectory_puzzle.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
@@ -428,6 +429,10 @@ class Engine {
     std::atomic<bool> assistFirstOutputPending{false};
     std::atomic<double> assistHotkeyToFirstOutputMs{-1.0};
     std::atomic<bool> assistTargetFound{false};
+    ObservationGap selectedObservationGap; // guarded by controlMtx; diagnostics only
+    std::atomic<unsigned> observationState{0};
+    std::atomic<uint32_t> observationMissingFrames{0};
+    std::atomic<uint64_t> observationEpisodes{0},observationShortRecoveries{0},observationExpired{0};
     std::atomic<int> assistTargetClass{-1};
     std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
@@ -549,6 +554,13 @@ class Engine {
         crosshairSampleHotkeyVk.store(settings.crosshairSampleHotkey.virtualKey,std::memory_order_release);
         crosshairSampleHotkeyModifiers.store(settings.crosshairSampleHotkey.modifiers,std::memory_order_release);
     }
+    void clearControlOutputTelemetry() noexcept {
+        assistLastDx.store(0,std::memory_order_relaxed);
+        assistLastDy.store(0,std::memory_order_relaxed);
+        assistPidRawX.store(0.0,std::memory_order_relaxed);
+        assistPidRawY.store(0.0,std::memory_order_relaxed);
+        assistControlEnqueueMs.store(0.0,std::memory_order_relaxed);
+    }
     void setCrosshairEnabled(bool enabled) {
         {
             std::lock_guard<std::mutex> lock(crosshairMtx);
@@ -564,6 +576,7 @@ class Engine {
             std::lock_guard<std::mutex> controlLock(controlMtx);
             if(controlSender)controlSender->reset();
             hasLastPidTarget=false;
+            clearControlOutputTelemetry();
         }
         {
             std::lock_guard<std::mutex> queueLock(crosshairQueueMtx);
@@ -1218,22 +1231,32 @@ class Engine {
                     assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> controlLock(controlMtx);
                     controlSender->updateSettings(cfg);
-                    if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel)) {
+                    const double observationAgeMs=std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count();
+                    const bool observationFresh=std::isfinite(observationAgeMs)&&observationAgeMs>=0.0&&observationAgeMs<=100.0;
+                    // Read-only gap classification; never used to authorize device output.
+                    if(!observationFresh)selectedObservationGap.clear();
+                    else if(aim)selectedObservationGap.observe(capturedAt);
+                    else selectedObservationGap.miss(capturedAt);
+                    observationState.store(static_cast<unsigned>(selectedObservationGap.state()),std::memory_order_relaxed);
+                    observationMissingFrames.store(selectedObservationGap.frames(),std::memory_order_relaxed);
+                    observationEpisodes.store(selectedObservationGap.episodes(),std::memory_order_relaxed);
+                    observationShortRecoveries.store(selectedObservationGap.shortRecoveries(),std::memory_order_relaxed);
+                    observationExpired.store(selectedObservationGap.expired(),std::memory_order_relaxed);
+                    const auto resetOutput=[&] {
                         controlSender->reset();
                         hasLastPidTarget=false;
-                    }
+                        clearControlOutputTelemetry();
+                    };
+                    if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel))resetOutput();
                     const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
                     if(!keyHeld) {
-                        controlSender->reset();
-                        hasLastPidTarget=false;
+                        resetOutput();
                     } else if(!aim) {
                         assistNoTargetPackets.fetch_add(1,std::memory_order_relaxed);
-                        controlSender->reset();
-                        hasLastPidTarget=false;
-                    } else if(std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count()>100.0) {
+                        resetOutput();
+                    } else if(!observationFresh) {
                         assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
-                        controlSender->reset();
-                        hasLastPidTarget=false;
+                        resetOutput();
                     } else {
                         const double targetX=aim->first;
                         const double targetY=aim->second;
@@ -1250,8 +1273,7 @@ class Engine {
                         // A release may arrive while this frame is being prepared.
                         // Recheck the atomic gate immediately before enqueueing output.
                         if(stopping.load(std::memory_order_acquire)||!assistHotkeyDown.load(std::memory_order_acquire)) {
-                            controlSender->reset();
-                            hasLastPidTarget=false;
+                            resetOutput();
                             assistHotkeyResetPending.store(false,std::memory_order_release);
                         } else {
                             const double originFrameX=aimOriginX/416.0*frameW;
@@ -2201,6 +2223,11 @@ public:
                 <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":(v==3?"ASYNC_POLL":"NONE"));})()
                 <<" | TargetFound="<<(assistTargetFound.load()?1:0)
                 <<" | TargetClass="<<assistTargetClass.load()
+                <<" | SelectedObservationState="<<observationState.load()
+                <<" | SelectedObservationMissingFrames="<<observationMissingFrames.load()
+                <<" | SelectedObservationGapEpisodes="<<observationEpisodes.load()
+                <<" | SelectedObservationShortRecoveries="<<observationShortRecoveries.load()
+                <<" | SelectedObservationExpired="<<observationExpired.load()
                 <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
                 <<" | ControlMode=V3-original"
                 <<" | V3PendingFramePxXY="<<assistV3PendingX.load()<<","<<assistV3PendingY.load()
