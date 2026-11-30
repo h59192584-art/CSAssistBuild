@@ -1,3 +1,7 @@
+# CSAssist V2.1.10 — detection dropout safety and diagnostics
+
+Based on V2.1.9. Cancels pending direct-output control contributions on reset, zeros historical output telemetry and adds read-only missing-observation diagnostics. No movement is authorized by a missing detection. See [V2.1.10 guide](V2.1.10-Guide.md).
+
 # CSAssist V2.1.4 — automatic model-size step limit and selectable V3 software latency
 
 Based on the V2.1.0 original V3 controller branch. Adds a model-input-derived V3 step limit (2 × actual model input size) and automatic/manual software frame-age compensation. Automatic mode uses the rolling median of the latest 31 valid capture-to-control-start samples, requires 8 samples, and falls back to the manual value during warm-up. The original V3 controller equations are unchanged. See [V2.1.4 Guide](V2.1.4-Guide.md).
