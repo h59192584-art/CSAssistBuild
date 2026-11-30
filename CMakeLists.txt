@@ -116,3 +116,8 @@ target_compile_definitions(ov_callback_tests PRIVATE NOMINMAX)
 target_link_libraries(ov_callback_tests PRIVATE openvino::runtime)
 add_test(NAME openvino_callback_lifecycle COMMAND ov_callback_tests)
 set_tests_properties(openvino_callback_lifecycle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
+# Device-free observation gap diagnostic regression.
+add_executable(observation_gap_tests tests/observation_gap_tests.cpp src/observation_gap.h)
+target_compile_features(observation_gap_tests PRIVATE cxx_std_20)
+add_test(NAME observation_gap_diagnostics COMMAND observation_gap_tests)
