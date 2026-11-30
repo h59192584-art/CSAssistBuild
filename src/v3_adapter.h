@@ -7,7 +7,7 @@
 #include <cstddef>
 struct V3Settings {
     double kpX=0.5,kpY=0.5,scaleX=1.0,scaleY=1.0;
-    double latencyMs=50.0,predictMs=20.0,maxStep=100.0,gainRate=0.30;
+    double latencyMs=50.0,downstreamLatencyMs=8.0,predictMs=20.0,maxStep=100.0,gainRate=0.30;
     bool autoLatency=true;
     bool ffX=true,ffY=false;
     bool operator==(const V3Settings&) const = default;
@@ -16,11 +16,18 @@ struct V3Settings {
 class SoftwareLatencyWindow {
 public:
     using Clock=std::chrono::steady_clock;
+    static double automaticTotal(const V3Settings& s,double age) {
+        return std::clamp(age+s.downstreamLatencyMs,0.0,200.0);
+    }
+    static double resolveFrame(const V3Settings& s,double age) {
+        return s.autoLatency&&std::isfinite(age)&&age>=0&&age<=200?automaticTotal(s,age):s.latencyMs;
+    }
     struct Snapshot {
         size_t count=0;
-        double medianMs=0;
-        bool ready() const {return count>=8;}
-        double resolve(const V3Settings& s) const {return s.autoLatency&&ready()?medianMs:s.latencyMs;}
+        double medianMs=0,latestMs=0;
+        bool ready() const {return count>0;}
+        bool medianReady() const {return count>=8;}
+        double resolve(const V3Settings& s) const {return ready()?resolveFrame(s,latestMs):s.latencyMs;}
     };
 private:
     std::array<double,31> samples_{};
@@ -41,7 +48,8 @@ public:
     Snapshot snapshot(Clock::time_point now){
         expire(now);
         Snapshot out;out.count=count_;
-        if(out.ready()){
+        if(out.ready())out.latestMs=samples_[(head_+samples_.size()-1)%samples_.size()];
+        if(out.medianReady()){
             std::array<double,31> sorted{};
             for(size_t i=0;i<count_;++i)sorted[i]=samples_[(head_+samples_.size()-count_+i)%samples_.size()];
             std::sort(sorted.begin(),sorted.begin()+static_cast<std::ptrdiff_t>(count_));

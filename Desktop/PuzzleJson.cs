@@ -37,6 +37,34 @@ namespace CSAssist.Desktop {
    var f=new FileInfo(path);if(!f.Exists||f.Length>16*1024*1024)throw new InvalidDataException("JSON 文件不存在或超过 16MB");
    return Parse(File.ReadAllText(path,Encoding.UTF8),rate,sx,sy);
   }
+  // Generate immutable, bounded stages using the existing V2 snapshot format.
+  // A positive speed means downward nominal screen pixels per second.
+  internal static PuzzleJson FromStages(string text,double pixelsPerCount){
+   if(double.IsNaN(pixelsPerCount)||double.IsInfinity(pixelsPerCount)||pixelsPerCount<0.01||pixelsPerCount>10)
+    throw new InvalidDataException("Scale Y 必须为 0.01～10");
+   var stages=(text??"").Split(';');
+   if(stages.Length<1||stages.Length>64)throw new InvalidDataException("阶段数量必须为 1～64");
+   var result=new PuzzleJson{Rate=1,ScaleX=1,ScaleY=1};double start=0;
+   foreach(var stage in stages){
+    var fields=stage.Trim().Split(',');double speed,seconds;
+    if(fields.Length!=2||!double.TryParse(fields[0],NumberStyles.Float,C,out speed)||!double.TryParse(fields[1],NumberStyles.Float,C,out seconds)||
+       double.IsNaN(speed)||double.IsInfinity(speed)||double.IsNaN(seconds)||double.IsInfinity(seconds)||speed<0||speed>5000||seconds<0.001||seconds>600)
+     throw new InvalidDataException("每阶段为 速度,秒数；速度0～5000，时间0.001～600秒");
+    double duration=seconds*1000;
+    if(start+duration>600000+1e-7)throw new InvalidDataException("总持续时间不能超过600秒");
+    int steps=(int)Math.Ceiling(duration/10);
+    double prev=0;
+    for(int i=1;i<=steps;i++){
+     double elapsed=Math.Min(duration,i*10.0);
+     if(elapsed<=prev)continue;
+     double end=Math.Min(600000,start+elapsed);
+     result.Points.Add(new Point{T=end,X=0,Y=(speed*(elapsed-prev)/1000)/pixelsPerCount,M=1});
+     prev=elapsed;
+    }
+    start+=duration;
+   }
+   return result;
+  }
   internal string Snapshot(long revision){
    if(revision<=0)throw new InvalidDataException("轨迹快照版本必须大于零");
    var b=new StringBuilder();
@@ -46,6 +74,8 @@ namespace CSAssist.Desktop {
   }
   internal double DurationMs{get{return Points[Points.Count-1].T/Rate;}}
   internal static void SelfTest(){
+   var staged=FromStages("100,0.025;0,0.015;20,0.11",2);double dy=0;foreach(var step in staged.Points){if(step.X!=0||step.Y<0)throw new Exception("stage direction");dy+=step.Y;}if(Math.Abs(staged.DurationMs-150)>1e-8||Math.Abs(dy-2.35)>1e-8||staged.Points.Count!=16)throw new Exception("stage timing / units");
+   bool invalidStage=false;try{FromStages("10,-1",1);}catch(InvalidDataException){invalidStage=true;}if(!invalidStage)throw new Exception("invalid stage accepted");
    var p=Parse("{\"trajectory\":[{\"dx\":1.5,\"dy\":2,\"time_ms\":0},{\"dx\":-1,\"dy\":1,\"time_ms\":100,\"speed_multiplier\":0.5}]}",0.5,2,0.5);
    if(p.Points.Count!=2||p.DurationMs!=200||p.Points[0].M!=1||!p.Snapshot(42).Contains("42 0.5 2 0.5 2"))throw new Exception("Puzzle JSON/rate validation");
    bool bad=false;try{Parse("{\"trajectory\":[{\"dx\":1,\"dy\":1,\"time_ms\":20},{\"dx\":1,\"dy\":1,\"time_ms\":10}]}",1,1,1);}catch(InvalidDataException){bad=true;}if(!bad)throw new Exception("Puzzle timestamp order validation");

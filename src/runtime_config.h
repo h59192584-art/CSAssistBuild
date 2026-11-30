@@ -194,7 +194,7 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !pb("prediction_enabled",candidate.pid.predictionEnabled)||
        !d("v3_kp_x",candidate.pid.v3.kpX,0.01,1.5)||!d("v3_kp_y",candidate.pid.v3.kpY,0.01,1.5)||
        !d("v3_scale_x",candidate.pid.v3.scaleX,0.01,10)||!d("v3_scale_y",candidate.pid.v3.scaleY,0.01,10)||
-       !d("v3_latency_ms",candidate.pid.v3.latencyMs,0,200)||!pb("v3_auto_latency",candidate.pid.v3.autoLatency)||!d("v3_predict_ms",candidate.pid.v3.predictMs,0,60)||
+       !d("v3_latency_ms",candidate.pid.v3.latencyMs,0,200)||!d("v3_downstream_latency_ms",candidate.pid.v3.downstreamLatencyMs,0,200)||!pb("v3_auto_latency",candidate.pid.v3.autoLatency)||!d("v3_predict_ms",candidate.pid.v3.predictMs,0,60)||
        !d("v3_gain_rate",candidate.pid.v3.gainRate,0.01,1)||!d("v3_max_step",candidate.pid.v3.maxStep,1,1000)||
        !pb("v3_ff_x",candidate.pid.v3.ffX)||!pb("v3_ff_y",candidate.pid.v3.ffY)||
        !d("latency_comp_ms",candidate.pid.latencyCompMs,0,80)||

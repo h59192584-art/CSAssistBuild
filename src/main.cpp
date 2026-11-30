@@ -1139,15 +1139,14 @@ class Engine {
                 }
 
                 bool isLatest=false;
-                double resolvedLatencyMs=cfg.v3.latencyMs;
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     // Preserve V1.15 latest-frame ordering and statistics.
                     isLatest=capturedAt>=lastDetectionFrameTime;
                     if(isLatest) {
                         const auto observedAt=Clock::now();
-                        if(capturedAt>lastDetectionFrameTime)softwareLatency.observe(endAge,observedAt);
-                        resolvedLatencyMs=softwareLatency.snapshot(observedAt).resolve(cfg.v3);
+                        if(capturedAt>lastDetectionFrameTime)softwareLatency.observe(
+                            std::chrono::duration<double,std::milli>(observedAt-capturedAt).count(),observedAt);
                         detections=std::move(results);
                         latestAimPoint=previewAim;
                         latestAimClass=aim?aimClass:-1;
@@ -1261,7 +1260,7 @@ class Engine {
                             const double scaleY=static_cast<double>(frameH)/416.0;
                             const auto controlStarted=Clock::now();
                             controlSender->setModelInputSize(modelInputSize.load(std::memory_order_relaxed));
-                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt,resolvedLatencyMs);
+                            const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
                             assistTargetVelocityX.store(vx.velocity/scaleX);assistTargetVelocityY.store(vy.velocity/scaleY);
@@ -2215,8 +2214,11 @@ public:
                 <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
                 <<" | V3LatencyMode="<<(pidLogSettings.v3.autoLatency?"AUTO":"MANUAL")
                 <<" | V3LatencySamples="<<latencyStatus.count
-                <<" | V3LatencyState="<<(pidLogSettings.v3.autoLatency?(latencyStatus.ready()?"READY":(latencyStatus.count?"WARMUP":"NO_SAMPLE")):"MANUAL")
-                <<" | V3AutoLatencyMs="<<(latencyStatus.ready()?std::to_string(latencyStatus.medianMs):"NA")
+                <<" | V3LatencyState="<<(pidLogSettings.v3.autoLatency?(latencyStatus.ready()?"READY":"NO_SAMPLE"):"MANUAL")
+                <<" | V3AutoLatencyMs="<<(latencyStatus.ready()?std::to_string(SoftwareLatencyWindow::automaticTotal(pidLogSettings.v3,latencyStatus.latestMs)):"NA")
+                <<" | V3SoftwareFrameAgeMs="<<(latencyStatus.ready()?std::to_string(latencyStatus.latestMs):"NA")
+                <<" | V3SoftwareMedianMs="<<(latencyStatus.medianReady()?std::to_string(latencyStatus.medianMs):"NA")
+                <<" | V3DownstreamLatencyMs="<<pidLogSettings.v3.downstreamLatencyMs
                 <<" | V3ManualLatencyMs="<<pidLogSettings.v3.latencyMs
                 <<" | V3LastAppliedLatencyMs="<<(assistPredictionConfiguredLatencyMs.load()>=0?std::to_string(assistPredictionConfiguredLatencyMs.load()):"NA")
                 <<" | V3MaxStepLimit="<<assistV3MaxStep.load()

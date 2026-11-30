@@ -522,7 +522,7 @@ public:
     }
 
     UdpSendResult send(double targetX,double targetY,double originX,double originY,
-                       std::chrono::steady_clock::time_point sourceCapturedAt,double resolvedLatencyMs=-1.0) {
+                       std::chrono::steady_clock::time_point sourceCapturedAt) {
         using clock=std::chrono::steady_clock;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
            !std::isfinite(originX)||!std::isfinite(originY)) {
@@ -540,12 +540,8 @@ public:
 #ifdef CSASSIST_V3_CONTROL
         const double softwareFrameAgeMs=std::chrono::duration<double,std::milli>(now-sourceCapturedAt).count();
         V3Settings effectiveV3=settings_.v3;
-        if(std::isfinite(resolvedLatencyMs)&&resolvedLatencyMs>=0.0&&resolvedLatencyMs<=200.0){
-            effectiveV3.latencyMs=resolvedLatencyMs;
-            effectiveV3.autoLatency=false; // caller resolved the current shared estimate; no duplicate sample
-        }else{
-            v3_.observeSoftwareLatency(softwareFrameAgeMs);
-        }
+        effectiveV3.latencyMs=SoftwareLatencyWindow::resolveFrame(settings_.v3,softwareFrameAgeMs);
+        effectiveV3.autoLatency=false; // resolved at entry for this frame
         effectiveV3.maxStep=V3Adapter::maxStepForModelInput(modelInputSize_);
         v3_.configure(effectiveV3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
