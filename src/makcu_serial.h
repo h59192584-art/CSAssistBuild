@@ -279,6 +279,19 @@ public:
         const bool previous=armed_.exchange(enabled,std::memory_order_acq_rel);
         if(previous!=enabled)outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
     }
+    // Invalidate a queued or dequeued PID contribution on control reset.
+    // Does not affect the independent trajectory lane or change hotkey state.
+    // A write already past the worker's final validity check may be in flight.
+    void cancelPendingPid() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
+            if(pending_)cancelled_.fetch_add(1,std::memory_order_relaxed);
+            pending_=false;pendingX_=pendingY_=0;
+            pendingAt_={};pendingOldestFrameAt_={};pendingNewestFrameAt_={};
+        }
+        cv_.notify_one();
+    }
     bool sendMove(int dx,int dy) {
         return sendMove(dx,dy,std::chrono::steady_clock::now());
     }
@@ -374,6 +387,7 @@ class MakcuSerialSender {
 public:
     explicit MakcuSerialSender(const std::string&,uint32_t=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
+    void cancelPendingPid() {}
     void setPuzzleArmed(bool) {}
     bool sendPuzzleMove(int,int){return false;}
     uint64_t puzzleAccepted()const{return 0;}
