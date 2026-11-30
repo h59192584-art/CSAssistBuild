@@ -1,4 +1,5 @@
 #pragma once
+#include "output_cancel_gate.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -42,8 +43,7 @@ class MakcuSerialSender {
     RollingLatencyStats timingStats_;
     std::atomic<double> dispatchLatencyEmaMs_{0.0};
     std::atomic<bool> failed_{false};
-    std::atomic<bool> armed_{false};
-    std::atomic<uint64_t> outputGeneration_{0};
+    OutputCancelGate outputGate_;
     uint64_t pendingGeneration_=0; // protected by mtx_
     struct PuzzleMove { int x,y; uint64_t generation; std::chrono::steady_clock::time_point queued; };
     static constexpr size_t PuzzleQueueCapacity=4096;
@@ -140,7 +140,7 @@ class MakcuSerialSender {
                 for(;;) {
                     cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
                     if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
-                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!puzzleQueue_.empty();});
+                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty();});
                 }
                 if(stopping_) break;
                 const auto now=std::chrono::steady_clock::now();
@@ -167,8 +167,7 @@ class MakcuSerialSender {
             // Recheck each source independently immediately before its own write.
             // The two vectors are never summed, so opposite directions cannot
             // erase one another into a single zero-length serial command.
-            if(havePid&&(!armed_.load(std::memory_order_acquire)||
-                generation!=outputGeneration_.load(std::memory_order_acquire))){
+            if(havePid&&!outputGate_.valid(generation)){
                 havePid=false;cancelled_.fetch_add(1,std::memory_order_relaxed);
             }
             if(havePuzzle&&!puzzleValid(puzzleGen)){
@@ -179,10 +178,12 @@ class MakcuSerialSender {
             if(x==0&&y==0)continue;
             char cmd[64]{};
             const int n=std::snprintf(cmd,sizeof(cmd),"km.move(%d,%d)\r\n",x,y);
-            // Close the release/disable race once more immediately before WriteFile.
-            // After WriteFile begins, an in-flight serial command cannot be recalled.
-            if(havePid&&(!armed_.load(std::memory_order_acquire)||
-                generation!=outputGeneration_.load(std::memory_order_acquire))) {
+            // Cancellation invalidates the epoch first and then waits for this
+            // barrier. Once cancellation returns, an old PID write cannot start.
+            // The lock-free hotkey still cannot recall a committed write.
+            std::unique_lock<std::mutex> pidWriteLock;
+            if(havePid)pidWriteLock=outputGate_.acquireWrite();
+            if(havePid&&!outputGate_.valid(generation)) {
                 cancelled_.fetch_add(1,std::memory_order_relaxed);
                 continue;
             }
@@ -205,6 +206,7 @@ class MakcuSerialSender {
              if(writtenMoves_.size()>=2048)writtenMoves_.pop_front();
              writtenMoves_.push_back({writeCompleted,x,y});}
 #endif
+            if(pidWriteLock.owns_lock())pidWriteLock.unlock();
             if(havePuzzle) {
                 puzzleWritten_.fetch_add(1,std::memory_order_relaxed);
                 const double waitMs=std::chrono::duration<double,std::milli>(writeStarted-queuedAt).count();
@@ -264,6 +266,7 @@ public:
         worker_=std::thread(&MakcuSerialSender::workerMain,this);
     }
     ~MakcuSerialSender() {
+        outputGate_.setArmed(false);
         {
             std::lock_guard<std::mutex> lock(mtx_);
             stopping_=true; pending_=false; pendingX_=pendingY_=0;
@@ -276,21 +279,21 @@ public:
     MakcuSerialSender& operator=(const MakcuSerialSender&)=delete;
 
     void setArmed(bool enabled) {
-        const bool previous=armed_.exchange(enabled,std::memory_order_acq_rel);
-        if(previous!=enabled)outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
+        outputGate_.setArmed(enabled);
     }
     // Invalidate a queued or dequeued PID contribution on control reset.
     // Does not affect the independent trajectory lane or change hotkey state.
-    // A write already past the worker's final validity check may be in flight.
+    // Wait for a committed host write to finish; physical device actions cannot be recalled.
     void cancelPendingPid() {
         {
             std::lock_guard<std::mutex> lock(mtx_);
-            outputGeneration_.fetch_add(1,std::memory_order_acq_rel);
+            outputGate_.invalidate();
             if(pending_)cancelled_.fetch_add(1,std::memory_order_relaxed);
             pending_=false;pendingX_=pendingY_=0;
             pendingAt_={};pendingOldestFrameAt_={};pendingNewestFrameAt_={};
         }
         cv_.notify_one();
+        outputGate_.waitForWrite(); // never hold the queue mutex across the barrier
     }
     bool sendMove(int dx,int dy) {
         return sendMove(dx,dy,std::chrono::steady_clock::now());
@@ -298,11 +301,10 @@ public:
     bool sendMove(int dx,int dy,std::chrono::steady_clock::time_point sourceCapturedAt) {
         if(failed_.load(std::memory_order_acquire)) return false;
         if(dx==0&&dy==0) return true;
-        if(!armed_.load(std::memory_order_acquire)) return false;
+        if(!OutputCancelGate::armed(outputGate_.token()))return false;
         std::lock_guard<std::mutex> lock(mtx_);
-        if(stopping_||failed_.load(std::memory_order_relaxed) ||
-           !armed_.load(std::memory_order_acquire)) return false;
-        const uint64_t generation=outputGeneration_.load(std::memory_order_acquire);
+        const uint64_t generation=outputGate_.token();
+        if(stopping_||failed_.load(std::memory_order_relaxed)||!OutputCancelGate::armed(generation))return false;
         const auto now=std::chrono::steady_clock::now();
         if(!sourceCapturedAt.time_since_epoch().count())sourceCapturedAt=now;
         if(!pending_ || pendingGeneration_!=generation) {
