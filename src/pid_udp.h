@@ -474,8 +474,8 @@ public:
     }
 
     // Direct USB2/COM output. PID calculation is shared with the UDP backend.
-    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings)
-      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud)) {}
+    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100)
+      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz)) {}
 
     ~UdpPidSender() {
         if(socket_!=INVALID_SOCKET)closesocket(socket_);
@@ -649,6 +649,7 @@ public:
     double puzzleQueueWaitEmaMs()const{return makcu_?makcu_->puzzleQueueWaitEmaMs():0.0;}
     bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
     uint32_t makcuBaud()const{return makcu_?makcu_->baud():0;}
+    unsigned makcuPidRateHz()const{return makcu_?makcu_->pidRateHz():0;}
     bool outputFailed()const{return makcu_?makcu_->failed():false;}
     uint64_t outputAccepted()const{return makcu_?makcu_->accepted():packetsSent_;}
     uint64_t outputWritten()const{return makcu_?makcu_->written():packetsSent_;}
