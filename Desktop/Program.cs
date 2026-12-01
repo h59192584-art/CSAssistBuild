@@ -278,6 +278,7 @@ namespace CSAssist.Desktop {
    MainWindow w=null;
    try{
     w=new MainWindow(testRoot);
+    var practice=new AccessibilityPracticeWindow();practice.Close();
     if(w.studyStatus==null||w.studyDetails==null||w.studyDuration==null||w.benchmarkLimit==null)
      throw new Exception("Startup UI regression: calibration controls missing");
     w.ResetSessionUi();
