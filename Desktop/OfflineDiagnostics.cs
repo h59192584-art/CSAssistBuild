@@ -32,6 +32,8 @@ namespace CSAssist.Desktop {
    if(new FileInfo(path).Length>16*1024*1024)throw new InvalidDataException("CSV 超过 16MB");
    var groups=new Dictionary<string,List<double>>(StringComparer.Ordinal);
    var ids=new HashSet<string>(StringComparer.Ordinal);
+   var blocks=new Dictionary<int,HashSet<int>>();
+   var handoff=new HashSet<int>();
    using(var reader=new StreamReader(path,Encoding.UTF8,true)){
     if(reader.ReadLine()!="test,block,sample,elapsed_ms")throw new InvalidDataException("仅支持独立基准工具生成的逐样本 CSV");
     int n=0;string line;
@@ -42,16 +44,28 @@ namespace CSAssist.Desktop {
      if(f.Length!=4||!(f[0]=="tensor_allocate"||f[0]=="tensor_reuse"||f[0]=="thread_handoff")||
       !int.TryParse(f[1],NumberStyles.None,C,out block)||block<0||block>3||
       !int.TryParse(f[2],NumberStyles.None,C,out index)||index<0||
-      !double.TryParse(f[3],NumberStyles.Float,C,out elapsed)||elapsed<0||double.IsNaN(elapsed)||double.IsInfinity(elapsed)||
+      !double.TryParse(f[3],NumberStyles.Float,C,out elapsed)||elapsed<0||elapsed>1000000||double.IsNaN(elapsed)||double.IsInfinity(elapsed)||
       !ids.Add(f[0]+"/"+block+"/"+index))
       throw new InvalidDataException("CSV 第 "+(n+1)+" 行无效或重复");
+     if(f[0]=="thread_handoff"){
+      if(block!=0||!handoff.Add(index))throw new InvalidDataException("无效线程样本索引");
+     }else{
+      string expected=(block==0||block==3)?"tensor_allocate":"tensor_reuse";
+      if(f[0]!=expected)throw new InvalidDataException("无效 ABBA 测试块");
+      if(!blocks.TryGetValue(block,out var indices))blocks.Add(block,indices=new HashSet<int>());
+      if(!indices.Add(index))throw new InvalidDataException("重复块样本");
+     }
      if(!groups.TryGetValue(f[0],out var list))groups.Add(f[0],list=new List<double>());
      list.Add(elapsed);
     }
    }
    if(groups.Count!=3)throw new InvalidDataException("CSV 缺少测试类别；不能作为完整报告");
-   if(groups["tensor_allocate"].Count!=groups["tensor_reuse"].Count)
-    throw new InvalidDataException("分配和复用样本数不一致");
+   if(blocks.Count!=4)throw new InvalidDataException("缺少 ABBA 测试块");
+   int perBlock=blocks[0].Count;
+   if(perBlock<10||perBlock>2000||blocks.Values.Any(b=>b.Count!=perBlock||!Enumerable.Range(0,perBlock).All(b.Contains)))
+    throw new InvalidDataException("Tensor 测试样本不完整");
+   if((handoff.Count!=100&&handoff.Count!=10000)||!Enumerable.Range(0,handoff.Count).All(handoff.Contains))
+    throw new InvalidDataException("线程测试样本不完整");
    var sb=new StringBuilder("独立合成计算基准；逐样本统计（ms）\n");
    foreach(var name in new[]{"tensor_allocate","tensor_reuse","thread_handoff"})sb.AppendLine(Describe(name,groups[name]).ToString());
    sb.AppendLine("仅描述本次合成计算和线程交接，不代表主程序或游戏控制延迟。");
@@ -63,9 +77,12 @@ namespace CSAssist.Desktop {
    var path=Path.Combine(Path.GetTempPath(),"CSAssist-bench-test-"+Guid.NewGuid().ToString("N")+".csv");
    try{
     const string valid="test,block,sample,elapsed_ms\n tensor_allocate,0,0,1\n";
-    File.WriteAllText(path,"test,block,sample,elapsed_ms\ntensor_allocate,0,0,1\ntensor_reuse,1,0,2\nthread_handoff,0,0,0.1\n");
+    var good=new StringBuilder("test,block,sample,elapsed_ms\n");
+    for(int block=0;block<4;block++)for(int i=0;i<10;i++)good.AppendLine(((block==0||block==3)?"tensor_allocate":"tensor_reuse")+","+block+","+i+",1");
+    for(int i=0;i<100;i++)good.AppendLine("thread_handoff,0,"+i+",0.1");
+    File.WriteAllText(path,good.ToString());
     if(!ReadReport(path).Contains("tensor_reuse"))throw new Exception("diagnostic read");
-    foreach(var bad in new[]{valid,"test,block,sample,elapsed_ms\ntensor_allocate,0,0,NaN\n","test,block,sample,elapsed_ms\ntensor_allocate,0,0,1\ntensor_allocate,0,0,2\n"}){
+    foreach(var bad in new[]{good.ToString().Substring(0,good.ToString().LastIndexOf("thread_handoff",StringComparison.Ordinal)),valid,"test,block,sample,elapsed_ms\ntensor_allocate,0,0,NaN\n","test,block,sample,elapsed_ms\ntensor_allocate,0,0,1\ntensor_allocate,0,0,2\n"}){
      File.WriteAllText(path,bad);bool rejected=false;try{ReadReport(path);}catch(InvalidDataException){rejected=true;}
      if(!rejected)throw new Exception("invalid diagnostics accepted");
     }
