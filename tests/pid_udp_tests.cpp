@@ -414,6 +414,18 @@ int main() {
         int writes=0;
         for(int i=0;i<10000;++i){auto now=t+milliseconds(i);if(dense.ready(now)){dense.markWriteStart(now);++writes;}}
         check(writes==1000,"100 writes per second with dense demand");
+        FixedOutputRate fast(1000);
+        check(fast.ready(t),"1000 Hz first write immediate");
+        fast.markWriteStart(t);
+        check(!fast.ready(t+microseconds(999)),"1000 Hz rejects early write");
+        check(fast.ready(t+milliseconds(1)),"1000 Hz permits 1 ms boundary");
+        fast.markWriteStart(t+milliseconds(47));
+        check(!fast.ready(t+milliseconds(47)+microseconds(999)),"1000 Hz no catch-up burst");
+        check(fast.nextAllowed()==t+milliseconds(48),"1000 Hz next deadline");
+        check(FixedOutputRate::intervalFor(100)==milliseconds(10)&&FixedOutputRate::intervalFor(1000)==milliseconds(1),"rate intervals");
+        check(!FixedOutputRate::supported(0)&&!FixedOutputRate::supported(8000),"unsupported rates rejected");
+        bool invalid=false;try{FixedOutputRate bad(8000);}catch(const std::invalid_argument&){invalid=true;}
+        check(invalid,"constructor rejects unsupported rate");
     }
     // Runtime snapshot replacement is idle-only and preserves the chord latch.
     {
