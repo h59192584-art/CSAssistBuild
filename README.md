@@ -1,3 +1,7 @@
+# CSAssist V2.1.12 — local accessibility practice
+
+Adds an isolated WPF practice window for right-button authorized local click/hold events with dwell and cooldown. It does not use external screen detection or inject operating-system input. See [V2.1.12 guide](V2.1.12-Guide.md).
+
 # CSAssist V2.1.11 — dropout diagnostic reliability
 
 Adds timer-driven diagnostic expiry, coherent per-result reports, monotonic input rejection, idempotent idle resets and host serial cancellation synchronization. See [V2.1.11 guide](V2.1.11-Guide.md).
