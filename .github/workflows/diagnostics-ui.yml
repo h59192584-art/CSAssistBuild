@@ -1,0 +1,106 @@
+name: V2.1.16 desktop diagnostics update
+on:
+  push:
+    branches: [v2.1.16-diagnostics-ui]
+    paths:
+      - 'Desktop/**'
+      - 'OfflineBenchmark/**'
+      - 'V2.1.16-Guide.md'
+      - '.github/workflows/diagnostics-ui.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  benchmark:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download OpenVINO native runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "openvino.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "openvino"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          & curl.exe -fL --retry 3 --connect-timeout 30 --output $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO download failed" }
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO extraction failed" }
+          $config = Get-ChildItem $folder -Filter OpenVINOConfig.cmake -File -Recurse | Select-Object -First 1
+          $runtime = Get-ChildItem $folder -Filter openvino.dll -File -Recurse | Where-Object { $_.DirectoryName -match "Release" } | Select-Object -First 1
+          $tbb = Get-ChildItem $folder -Filter tbb12.dll -File -Recurse | Where-Object { $_.DirectoryName -notmatch "Debug" } | Select-Object -First 1
+          if (!$config -or !$runtime -or !$tbb) { throw "Required OpenVINO runtime components missing" }
+          "OpenVINO_DIR=$($config.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+          "OV_BIN_DIR=$($runtime.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+          "TBB_BIN_DIR=$($tbb.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+      - name: Build independent benchmark
+        shell: pwsh
+        run: |
+          cmake -S OfflineBenchmark -B bench-build -G "Visual Studio 17 2022" -A x64 -DOpenVINO_DIR="$env:OpenVINO_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Configure failed" }
+          cmake --build bench-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+      - name: Run synthetic CPU correctness test
+        shell: pwsh
+        run: |
+          $env:Path="$env:OV_BIN_DIR;$env:TBB_BIN_DIR;$env:Path"
+          ctest --test-dir bench-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CPU test failed" }
+      - name: Build and test WPF desktop
+        shell: pwsh
+        run: |
+          dotnet build Desktop/CSAssist.Desktop.csproj -c Release -o desktop-out
+          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
+          $p = Start-Process -FilePath (Join-Path $PWD "desktop-out/CSAssist.exe") -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { if(Test-Path "desktop-out/logs/desktop-errors.log"){Get-Content "desktop-out/logs/desktop-errors.log"}; throw "Desktop self-tests failed: $($p.ExitCode)" }
+      - name: Package desktop update and independent benchmark
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "diagnostics-update"
+          $bench = Join-Path $stage "OfflineBenchmark"
+          New-Item -ItemType Directory -Force -Path $stage,$bench | Out-Null
+          Get-ChildItem "desktop-out" -File | Copy-Item -Destination $stage
+          Copy-Item "bench-build/Release/OfflineBenchmark.exe" $bench
+          foreach ($name in @("openvino.dll","openvino_intel_cpu_plugin.dll","openvino_intel_gpu_plugin.dll")) {
+            Copy-Item (Join-Path $env:OV_BIN_DIR $name) $bench
+          }
+          Get-ChildItem $env:OV_BIN_DIR -File | Where-Object { $_.Name -eq "plugins.xml" -or $_.Name -eq "cache.json" } | Copy-Item -Destination $bench
+          Get-ChildItem $env:TBB_BIN_DIR -Filter "*.dll" -File | Copy-Item -Destination $bench
+          Copy-Item "OfflineBenchmark/README.md" $bench
+          Copy-Item "V2.1.16-Guide.md" $stage
+          "version=2.1.16-desktop-update" | Set-Content (Join-Path $stage "BUILD-INFO-2.1.16.txt")
+          "commit=$env:GITHUB_SHA" | Add-Content (Join-Path $stage "BUILD-INFO-2.1.16.txt")
+          Push-Location $bench
+          try {
+            & ".\OfflineBenchmark.exe" --self-test
+            if ($LASTEXITCODE -ne 0) { throw "Packaged CPU self-test failed" }
+            Remove-Item "offline_self_test.csv"
+          } finally { Pop-Location }
+          if (!(Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Desktop executable missing" }
+          Compress-Archive -Path "$stage/*" -DestinationPath "V2.1.16-Desktop-Update-Windows-x64.zip" -Force
+          $source = Join-Path $env:RUNNER_TEMP "v216-desktop-source"
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+          Copy-Item "Desktop","OfflineBenchmark" $source -Recurse -Force
+          Copy-Item "V2.1.16-Guide.md" $source
+          Copy-Item ".github/workflows/diagnostics-ui.yml" $source
+          Compress-Archive -Path "$source/*" -DestinationPath "V2.1.16-Desktop-Source.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: V2.1.16-Desktop-Update
+          path: |
+            V2.1.16-Desktop-Update-Windows-x64.zip
+            V2.1.16-Desktop-Source.zip
+          if-no-files-found: error
+      - name: Publish desktop update
+        if: github.ref == 'refs/heads/v2.1.16-diagnostics-ui'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1.16-diagnostics-ui
+          target_commitish: ${{ github.sha }}
+          name: V2.1.16 Desktop Diagnostics Update
+          prerelease: true
+          files: |
+            V2.1.16-Desktop-Update-Windows-x64.zip
+            V2.1.16-Desktop-Source.zip
