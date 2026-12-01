@@ -79,7 +79,7 @@ namespace CSAssist.Desktop {
  internal sealed class AccessibilityPracticeWindow : Window {
   readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(16)};
   readonly Stopwatch clock=Stopwatch.StartNew();
-  readonly Canvas area=new Canvas{Height=300,MinWidth=300,Background=Brushes.MidnightBlue,ClipToBounds=true};
+  readonly Canvas area=new Canvas{Height=300,MinWidth=300,Focusable=true,Background=Brushes.MidnightBlue,ClipToBounds=true};
   readonly Ellipse target=new Ellipse{Stroke=Brushes.LightGreen,StrokeThickness=2};
   readonly Ellipse cross=new Ellipse{Width=12,Height=12,Stroke=Brushes.White,StrokeThickness=2,IsHitTestVisible=false};
   readonly TextBlock status=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,8)};
@@ -136,7 +136,7 @@ namespace CSAssist.Desktop {
     var d=Read(dwell,0,10000);var h=Read(hold,1,10000);var c=Read(cool,0,60000);activeRadius=Read(radius,5,80);
     gate=new PracticeClickGate(d,h,c,click.SelectedIndex==1);
     count=0;held=false;active=true;started=lastTick=clock.ElapsedMilliseconds;
-    SetEdits(false);area.Focus();timer.Start();Tick();
+    SetEdits(false);Keyboard.Focus(area);timer.Start();Tick();
    }catch(Exception e){End("参数错误："+e.Message);}
   }
   void Apply(PracticeClickGate.Action a) {
