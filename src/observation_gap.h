@@ -47,6 +47,7 @@ public:
             state_=State::Stalled;haveLast_=false;++stalls_;
         }
     }
+    void noteRejected() noexcept {++rejected_;}
     Snapshot snapshot() const noexcept {return {state_,frames_,episodes_,shortRecoveries_,expired_,stalls_,rejected_};}
 private:
     State state_=State::NoHistory;
