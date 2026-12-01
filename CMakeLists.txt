@@ -122,3 +122,11 @@ add_executable(observation_gap_tests tests/observation_gap_tests.cpp src/observa
 target_compile_features(observation_gap_tests PRIVATE cxx_std_20)
 add_test(NAME observation_gap_diagnostics COMMAND observation_gap_tests)
 set_tests_properties(observation_gap_diagnostics PROPERTIES TIMEOUT 20)
+
+# Shutdown-only waiter synchronization regression (no capture or device I/O).
+find_package(Threads REQUIRED)
+add_executable(shutdown_wait_tests tests/shutdown_wait_tests.cpp src/shutdown_wait.h)
+target_compile_features(shutdown_wait_tests PRIVATE cxx_std_20)
+target_link_libraries(shutdown_wait_tests PRIVATE Threads::Threads)
+add_test(NAME shutdown_waiter_lifecycle COMMAND shutdown_wait_tests)
+set_tests_properties(shutdown_waiter_lifecycle PROPERTIES TIMEOUT 30)
