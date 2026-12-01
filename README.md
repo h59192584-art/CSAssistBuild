@@ -1,3 +1,7 @@
+# CSAssist V2.1.11 — dropout diagnostic reliability
+
+Adds timer-driven diagnostic expiry, coherent per-result reports, monotonic input rejection, idempotent idle resets and host serial cancellation synchronization. See [V2.1.11 guide](V2.1.11-Guide.md).
+
 # CSAssist V2.1.10 — detection dropout safety and diagnostics
 
 Based on V2.1.9. Cancels pending direct-output control contributions on reset, zeros historical output telemetry and adds read-only missing-observation diagnostics. No movement is authorized by a missing detection. See [V2.1.10 guide](V2.1.10-Guide.md).
