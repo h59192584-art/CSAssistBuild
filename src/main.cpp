@@ -1798,12 +1798,12 @@ public:
     void resize(int n){size=std::clamp(n,64,1440);}
     int roi() const{return size.load();}
     void toggleDiagnostic() { diagnosticOnly=!diagnosticOnly.load(); }
-    void configureUdp(const std::string& ip,int port,const PidSettings& settings) {
+    void configureUdp(const std::string& ip,int port,const PidSettings& settings,bool dualButtonStop=false) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
+        controlSender=std::make_unique<UdpPidSender>(ip,port,settings,dualButtonStop);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[CONTROL] UDP configured: GLOBAL HOTKEY | destination="<<ip<<":"<<port
                  <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
@@ -1811,12 +1811,12 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
-    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool dualButtonStop=false) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz);
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,dualButtonStop);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
@@ -2364,6 +2364,7 @@ public:
                         <<" | PuzzleLateWrites="<<controlSender->puzzleLateWrites()
                         <<" | PuzzleQueueWaitEmaMs="<<controlSender->puzzleQueueWaitEmaMs()
                         <<" | FusionMode=ROUND_ROBIN_1_1"
+                        <<" | ManualOutputStopActive="<<(controlSender->manualOutputStopActive()?1:0)
                         <<" | MakcuPidRateLimitHz="<<controlSender->makcuPidRateHz()
                         <<" | MakcuPidWriteHz="<<(windowMs>0?1000.0*static_cast<double>(timing.samples)/windowMs:0.0)
                         <<" | MakcuTimingSamples="<<timing.samples
@@ -3000,7 +3001,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32";
-        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
+        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false,dualButtonStop=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         std::filesystem::path puzzlePath;
@@ -3085,6 +3086,7 @@ int wmain(int argc,wchar_t** argv) {
                 else if(v==L"1000")makcuPidRateHz=1000;
                 else throw std::runtime_error("--makcu-pid-rate-hz must be 100 or 1000");
             }
+            else if(a==L"--dual-button-output-stop")dualButtonStop=true;
             else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
@@ -3174,6 +3176,7 @@ int wmain(int argc,wchar_t** argv) {
             throw std::runtime_error("Startup configuration rejected: "+runtimeConfigError);
         }
         if(benchmarkFps&&(assistArm||makcuTest))throw std::runtime_error("Benchmark must run without device output");
+        if(dualButtonStop&&!puzzlePath.empty())throw std::runtime_error("Dual-button safety stop conflicts with trajectory playback");
         std::optional<PuzzleTrajectory> puzzleData;
         if(!puzzlePath.empty()){
             if(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest||puzzleProcess.empty())
@@ -3274,9 +3277,9 @@ int wmain(int argc,wchar_t** argv) {
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
             if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz);
+                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,dualButtonStop);
             else
-                e.configureUdp(udpIp,udpPort,pidSettings);
+                e.configureUdp(udpIp,udpPort,pidSettings,dualButtonStop);
             const bool hookReady=startGlobalRmbFallback();
             if(!hookReady && !isMouseHotkey())
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
@@ -3308,6 +3311,7 @@ int wmain(int argc,wchar_t** argv) {
             <<" | Dispatch="<<(eventDispatch?"EVENT":"POLL-180Hz")
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
+            <<" | DualButtonOutputStop="<<(dualButtonStop?"ON":"OFF")
             <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")
             <<" | Output="<<(assistArm?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
         SetTimer(window,1,350,nullptr);
