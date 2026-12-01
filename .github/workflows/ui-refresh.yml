@@ -1,0 +1,50 @@
+name: V2.1.18 desktop appearance validation
+on:
+  push:
+    branches: [v2.1.18-ui-refresh]
+    paths:
+      - 'Desktop/**'
+      - 'V2.1.18-UI-Notes.md'
+      - '.github/workflows/ui-refresh.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  desktop:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build WPF desktop
+        shell: pwsh
+        run: |
+          dotnet build Desktop/CSAssist.Desktop.csproj -c Release -o desktop-out
+          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
+      - name: Run desktop and theme self-tests
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath (Join-Path $PWD "desktop-out/CSAssist.exe") -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { if(Test-Path "desktop-out/logs/desktop-errors.log"){Get-Content "desktop-out/logs/desktop-errors.log"}; throw "Desktop self-tests failed: $($p.ExitCode)" }
+      - name: Package presentation-only desktop update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $PWD "desktop-ui-update"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Get-ChildItem "desktop-out" -File | Copy-Item -Destination $stage
+          Copy-Item "V2.1.18-UI-Notes.md" $stage
+          "commit=$env:GITHUB_SHA" | Set-Content (Join-Path $stage "BUILD-INFO-2.1.18.txt")
+          Compress-Archive -Path "$stage/*" -DestinationPath "V2.1.18-Desktop-UI-Update.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: V2.1.18-Desktop-UI-Update
+          path: V2.1.18-Desktop-UI-Update.zip
+          if-no-files-found: error
+      - name: Publish presentation-only update
+        if: github.ref == 'refs/heads/v2.1.18-ui-refresh'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.1.18-ui-refresh
+          target_commitish: ${{ github.sha }}
+          name: V2.1.18 Desktop UI Refresh
+          prerelease: true
+          files: V2.1.18-Desktop-UI-Update.zip
