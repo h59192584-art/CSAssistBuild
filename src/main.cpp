@@ -5,6 +5,7 @@
 #include <windows.h>
 #include "pid_udp.h"
 #include "observation_gap.h"
+#include "shutdown_wait.h"
 #include "trajectory_puzzle.h"
 #include "yolo_detector.h"
 #include "openvino_detector.h"
@@ -889,11 +890,9 @@ class Engine {
     // This also wakes workers when no new desktop frames are arriving.
     void requestWorkerStop() {
         stopping.store(true,std::memory_order_release);
-        {std::lock_guard<std::mutex> lock(inferenceMtx);}
-        inferenceCv.notify_all();
-        crosshairCv.notify_all();
-        {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
-        readbackWakeCv.notify_all();
+        notifyShutdownWaiter(inferenceMtx,inferenceCv);
+        notifyShutdownWaiter(crosshairQueueMtx,crosshairCv);
+        notifyShutdownWaiter(readbackWakeMtx,readbackWakeCv);
     }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
@@ -1788,11 +1787,24 @@ public:
         if(completionThread.joinable())completionThread.join();
         if(readbackThread.joinable())readbackThread.join();
         if(crosshairThread.joinable())crosshairThread.join();
-        try {
-            if(pool&&subscribed)pool.FrameArrived(token);
-            if(session)session.Close();
-            if(pool)pool.Close();
-        }catch(...){}
+        // Attempt each cleanup independently. A failed revoke must not skip
+        // session or frame-pool closure; repeated stop calls retry only failures.
+        const auto cleanupFailed=[this](const char* resource){
+            fatalWorkerFailure.store(true,std::memory_order_release);
+            std::cerr<<"[SHUTDOWN] Cleanup failed: "<<resource<<std::endl;
+        };
+        if(pool&&subscribed) {
+            try {pool.FrameArrived(token);subscribed=false;}
+            catch(...) {cleanupFailed("FrameArrived revoke");}
+        }
+        if(session) {
+            try {session.Close();session=nullptr;}
+            catch(...) {cleanupFailed("capture session");}
+        }
+        if(pool) {
+            try {pool.Close();pool=nullptr;subscribed=false;}
+            catch(...) {cleanupFailed("frame pool");}
+        }
     }
     bool failed() const noexcept {return fatalWorkerFailure.load(std::memory_order_acquire);}
     void resize(int n){size=std::clamp(n,64,1440);}
