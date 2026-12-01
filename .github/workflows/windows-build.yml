@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [v2.1.12-accessibility-practice]
+    branches: [v2.1.13-adaptive-practice]
   workflow_dispatch:
 permissions:
   contents: write
@@ -113,7 +113,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run native V2.1.12 regression tests
+      - name: Run native V2.1.13 regression tests
         shell: pwsh
         run: |
           $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
@@ -185,9 +185,9 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V2.1.12 - Windows 11 x64
+          CSAssist V2.1.13 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V2.1.12-Guide.md for trajectory JSON, playback scaling, two-button cancellation and shared-output limitations. INT8 tools are optional advanced features.
+          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V2.1.13-Guide.md for trajectory JSON, playback scaling, two-button cancellation and shared-output limitations. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
           Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB), each with an optional custom global toggle hotkey.
           PID, per-class participation/priority/box-relative X/Y/confidence and per-class hotkeys, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference. Category hotkeys toggle target-selection eligibility only; YOLO inference remains active.
@@ -344,7 +344,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V2.1.12 desktop and source archive
+      - name: Stage V2.1.13 desktop and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -361,7 +361,7 @@ jobs:
           Copy-Item "desktop-out\*" $stage -Force
           Copy-Item "Tools" $stage -Recurse -Force
           Copy-Item "V1.39.0-Guide.md" $stage -Force
-          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.12-Guide.md" $stage -Force
+          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.13-Guide.md" $stage -Force
           if (-not (Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Missing desktop EXE" }
           # Host keeps its own runtime files; root is the desktop launcher only.
           Get-ChildItem $stage -File | Where-Object { $_.Extension -in @('.dll','.lib') -or $_.Name -eq 'WGCMonitorROI.exe' -or $_.Name -eq 'cache.json' -or $_.Name -like 'Run_*.bat' } | Remove-Item -Force
@@ -373,7 +373,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V2.1.12-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V2.1.13-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -386,50 +386,50 @@ jobs:
           Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
           Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
-          Copy-Item "V2.1.12-Guide.md" $sourceRoot -Force
+          Copy-Item "V2.1.13-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $buildInfo = "version=2.1.12`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          $buildInfo = "version=2.1.13`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.12-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.1.13-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
-      - name: Package V2.1.12 Windows application archive
+      - name: Package V2.1.13 Windows application archive
         shell: pwsh
-        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V2.1.12-Complete-Build.zip') -Force
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V2.1.13-Complete-Build.zip') -Force
       - name: Check release tag identity
-        if: github.ref == 'refs/heads/v2.1.12-accessibility-practice'
+        if: github.ref == 'refs/heads/v2.1.13-adaptive-practice'
         shell: pwsh
         run: |
-          $existing = git ls-remote origin refs/tags/v2.1.12
+          $existing = git ls-remote origin refs/tags/v2.1.13
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
-          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v2.1.12 tag points to a different commit; refusing overwrite" }
-      - name: Publish V2.1.12 build and source release assets
-        if: github.ref == 'refs/heads/v2.1.12-accessibility-practice'
+          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v2.1.13 tag points to a different commit; refusing overwrite" }
+      - name: Publish V2.1.13 build and source release assets
+        if: github.ref == 'refs/heads/v2.1.13-adaptive-practice'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.1.12
+          tag_name: v2.1.13
           target_commitish: ${{ github.sha }}
-          name: CSAssist V2.1.12
+          name: CSAssist V2.1.13
           draft: false
           prerelease: true
           files: |
-            CSAssist-V2.1.12-Complete-Build.zip
-            CSAssist-V2.1.12-Source.zip
+            CSAssist-V2.1.13-Complete-Build.zip
+            CSAssist-V2.1.13-Source.zip
       - name: Upload Windows application
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.1.12-Complete-Build
+          name: CSAssist-V2.1.13-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V2.1.12 source archive
+      - name: Upload V2.1.13 source archive
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.1.12-Source
-          path: CSAssist-V2.1.12-Source.zip
+          name: CSAssist-V2.1.13-Source
+          path: CSAssist-V2.1.13-Source.zip
           if-no-files-found: error
 
   quantization-test:
