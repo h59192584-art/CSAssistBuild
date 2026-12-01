@@ -1811,16 +1811,17 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
-    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings);
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
                  <<" | baud="<<controlSender->makcuBaud()
+                 <<" | host-rate-cap-hz="<<controlSender->makcuPidRateHz()
                  <<" | firmware=identity verified"
                  <<" | PID shared with UDP backend"
                  <<" | serial worker=ON"<<std::endl;
@@ -2363,7 +2364,7 @@ public:
                         <<" | PuzzleLateWrites="<<controlSender->puzzleLateWrites()
                         <<" | PuzzleQueueWaitEmaMs="<<controlSender->puzzleQueueWaitEmaMs()
                         <<" | FusionMode=ROUND_ROBIN_1_1"
-                        <<" | MakcuPidRateLimitHz=100"
+                        <<" | MakcuPidRateLimitHz="<<controlSender->makcuPidRateHz()
                         <<" | MakcuPidWriteHz="<<(windowMs>0?1000.0*static_cast<double>(timing.samples)/windowMs:0.0)
                         <<" | MakcuTimingSamples="<<timing.samples
                         <<" | MakcuQueueWaitP50/P95/Max="<<timing.queueWait.p50<<"/"<<timing.queueWait.p95<<"/"<<timing.queueWait.maximum<<"ms"
@@ -3005,6 +3006,7 @@ int wmain(int argc,wchar_t** argv) {
         std::filesystem::path puzzlePath;
         std::wstring puzzleProcess;
         uint32_t makcuBaud=0;
+        unsigned makcuPidRateHz=100;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
@@ -3075,6 +3077,13 @@ int wmain(int argc,wchar_t** argv) {
                 else if(v==L"4000000")makcuBaud=4000000;
                 else if(v==L"115200")makcuBaud=115200;
                 else throw std::runtime_error("--makcu-baud must be auto, 4000000 or 115200");
+            }
+            else if(a==L"--makcu-pid-rate-hz") {
+                if(i+1>=argc)throw std::runtime_error("--makcu-pid-rate-hz requires 100 or 1000");
+                const std::wstring v=argv[++i];
+                if(v==L"100")makcuPidRateHz=100;
+                else if(v==L"1000")makcuPidRateHz=1000;
+                else throw std::runtime_error("--makcu-pid-rate-hz must be 100 or 1000");
             }
             else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
@@ -3265,7 +3274,7 @@ int wmain(int argc,wchar_t** argv) {
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
             if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings);
+                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz);
             else
                 e.configureUdp(udpIp,udpPort,pidSettings);
             const bool hookReady=startGlobalRmbFallback();
