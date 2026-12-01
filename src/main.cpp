@@ -1271,8 +1271,11 @@ class Engine {
                         lastControlCapturedAt=capturedAt;haveControlCapture=true;
                     }
                     controlSender->updateSettings(cfg);
-                    const double observationAgeMs=std::chrono::duration<double,std::milli>(observationNow-capturedAt).count();
-                    const bool observationFresh=std::isfinite(observationAgeMs)&&observationAgeMs>=0.0&&observationAgeMs<=100.0;
+                    const auto isObservationFresh=[&] {
+                        const double age=std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count();
+                        return std::isfinite(age)&&age>=0.0&&age<=100.0;
+                    };
+                    bool observationFresh=isObservationFresh();
                     clearControlOutputTelemetry();
                     const auto resetOutput=[&] {
                         // Only the transition away from a used controller needs reset.
@@ -1282,6 +1285,7 @@ class Engine {
                         clearControlOutputTelemetry();
                     };
                     if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel))resetOutput();
+                    observationFresh=isObservationFresh();
                     const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
                     if(!keyHeld) {
                         resetOutput();
@@ -1306,7 +1310,10 @@ class Engine {
                         hasLastPidTarget=true;
                         // A release may arrive while this frame is being prepared.
                         // Recheck the atomic gate immediately before enqueueing output.
-                        if(stopping.load(std::memory_order_acquire)||!assistHotkeyDown.load(std::memory_order_acquire)) {
+                        observationFresh=isObservationFresh();
+                        if(stopping.load(std::memory_order_acquire)||!assistHotkeyDown.load(std::memory_order_acquire)||
+                           assistHotkeyResetPending.load(std::memory_order_acquire)||!observationFresh) {
+                            if(!observationFresh)assistStaleTargetSuppressed.fetch_add(1,std::memory_order_relaxed);
                             resetOutput();
                             // Do not erase a concurrently published hotkey edge.
                         } else {
@@ -1360,7 +1367,7 @@ class Engine {
                             }
                         }
                     }
-                    publishControlReport(observationFresh,aim.has_value(),aimClass,aimErrorX,aimErrorY,capturedAt);
+                    publishControlReport(observationFresh&&isObservationFresh(),aim.has_value(),aimClass,aimErrorX,aimErrorY,capturedAt);
                 }
                 requestPreview();
     }
