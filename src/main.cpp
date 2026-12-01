@@ -1920,6 +1920,7 @@ public:
     }
     // Lock-free hotkey state publication. Safe to call from WH_MOUSE_LL /
     // WH_KEYBOARD_LL callbacks: no mutex, logging, waits or serial I/O here.
+    void sampleManualOutputStop()noexcept{if(controlSender)controlSender->sampleManualOutputStop();}
     void setRmbHeldFast(bool held,RmbInputSource source) {
         const bool previous=assistHotkeyDown.exchange(held,std::memory_order_acq_rel);
         if(previous==held)return;
@@ -2373,7 +2374,7 @@ public:
                         <<" | CaptureToMakcuOldestP50/P95/Max="<<timing.captureToWriteOldest.p50<<"/"<<timing.captureToWriteOldest.p95<<"/"<<timing.captureToWriteOldest.maximum<<"ms"
                         <<" | CaptureToMakcuNewestP50/P95/Max="<<timing.captureToWriteNewest.p50<<"/"<<timing.captureToWriteNewest.p95<<"/"<<timing.captureToWriteNewest.maximum<<"ms";
             } else {
-                perfLine<<" | OutputMode=UDP";
+                perfLine<<" | OutputMode=UDP"<<" | ManualOutputStopActive="<<(controlSender&&controlSender->manualOutputStopActive()?1:0);
             }
             if(inferenceFailed)perfLine<<" | ERROR="<<inferenceError;
             if(readbackFailed)perfLine<<" | READBACK_ERROR";
@@ -2762,6 +2763,7 @@ void mouseHotkeyPollerMain() {
     bool lastCrosshairSampleDown=false;
     int lastCrosshairSampleVk=-1,lastCrosshairSampleModifiers=-1;
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
+        if(engine)engine->sampleManualOutputStop();
         if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)&&isMouseHotkey()) {
             const SHORT state=vk?GetAsyncKeyState(vk):0;
             const bool down=(state&0x8000)!=0; // high bit only: current physical down state
