@@ -428,13 +428,19 @@ class Engine {
     std::atomic<uint64_t> assistHotkeyDownAtMs{0};
     std::atomic<bool> assistFirstOutputPending{false};
     std::atomic<double> assistHotkeyToFirstOutputMs{-1.0};
-    std::atomic<bool> assistTargetFound{false};
-    ObservationGap selectedObservationGap; // guarded by controlMtx; diagnostics only
-    std::atomic<unsigned> observationState{0};
-    std::atomic<uint32_t> observationMissingFrames{0};
-    std::atomic<uint64_t> observationEpisodes{0},observationShortRecoveries{0},observationExpired{0};
-    std::atomic<int> assistTargetClass{-1};
-    std::atomic<double> assistErrorX{0.0},assistErrorY{0.0};
+    // Coherent per-result report. The short-lived report mutex never guards I/O.
+    struct ControlReport {
+        bool found=false;
+        int classId=-1,dx=0,dy=0;
+        double errorX=0,errorY=0,rawX=0,rawY=0,enqueueMs=0;
+        double pendingX=0,pendingY=0,futureX=0,futureY=0,leadX=0,leadY=0,velocityX=0,velocityY=0,horizon=0;
+        bool brakeX=false,brakeY=false;
+    };
+    std::mutex observationMtx;
+    ObservationGap selectedObservationGap; // guarded by observationMtx; diagnostics only
+    ControlReport observationReport;
+    Clock::time_point lastControlCapturedAt{};
+    bool haveControlCapture=false; // guarded by controlMtx
     std::atomic<uint64_t> assistUpdates{0},assistZeroPackets{0};
     std::atomic<uint64_t> assistNoTargetPackets{0},assistNoMoveSuppressed{0};
     std::atomic<uint64_t> assistStaleTargetSuppressed{0},assistSendFailures{0};
@@ -560,6 +566,37 @@ class Engine {
         assistPidRawX.store(0.0,std::memory_order_relaxed);
         assistPidRawY.store(0.0,std::memory_order_relaxed);
         assistControlEnqueueMs.store(0.0,std::memory_order_relaxed);
+        assistPredictedLeadX.store(0.0);assistPredictedLeadY.store(0.0);
+        assistTargetVelocityX.store(0.0);assistTargetVelocityY.store(0.0);
+        assistPredictionHorizonMs.store(0.0);assistMotionConfidence.store(0.0);
+        assistV3PendingX.store(0.0);assistV3PendingY.store(0.0);
+        assistV3FutureX.store(0.0);assistV3FutureY.store(0.0);
+        assistV3BrakeX.store(false);assistV3BrakeY.store(false);
+        assistPidAdaptiveAlphaX.store(0.0);assistPidAdaptiveAlphaY.store(0.0);
+        assistPidEffectiveDX.store(0.0);assistPidEffectiveDY.store(0.0);
+        assistPidStableX.store(false);assistPidStableY.store(false);
+        assistPidDLimitedX.store(false);assistPidDLimitedY.store(false);
+    }
+    void publishControlReport(bool fresh,bool found,int cls,double ex,double ey,Clock::time_point capturedAt) {
+        std::lock_guard<std::mutex> reportLock(observationMtx);
+        if(!fresh) {
+            selectedObservationGap.clear();
+            observationReport={};
+            return;
+        }
+        if(!selectedObservationGap.record(found,capturedAt,Clock::now()))return;
+        ControlReport out;
+        out.found=found;out.classId=found?cls:-1;
+        out.errorX=found?ex:0.0;out.errorY=found?ey:0.0;
+        out.dx=assistLastDx.load();out.dy=assistLastDy.load();
+        out.rawX=assistPidRawX.load();out.rawY=assistPidRawY.load();out.enqueueMs=assistControlEnqueueMs.load();
+        out.pendingX=assistV3PendingX.load();out.pendingY=assistV3PendingY.load();
+        out.futureX=assistV3FutureX.load();out.futureY=assistV3FutureY.load();
+        out.leadX=assistPredictedLeadX.load();out.leadY=assistPredictedLeadY.load();
+        out.velocityX=assistTargetVelocityX.load();out.velocityY=assistTargetVelocityY.load();
+        out.horizon=assistPredictionHorizonMs.load();
+        out.brakeX=assistV3BrakeX.load();out.brakeY=assistV3BrakeY.load();
+        observationReport=out;
     }
     void setCrosshairEnabled(bool enabled) {
         {
@@ -577,6 +614,8 @@ class Engine {
             if(controlSender)controlSender->reset();
             hasLastPidTarget=false;
             clearControlOutputTelemetry();
+            std::lock_guard<std::mutex> reportLock(observationMtx);
+            selectedObservationGap.clear();observationReport={};
         }
         {
             std::lock_guard<std::mutex> queueLock(crosshairQueueMtx);
@@ -1205,12 +1244,6 @@ class Engine {
                 // V2.1.0: the original V3 controller owns prediction and control.
                 // The selected measurement is never pre-predicted by the legacy observer.
                 if(isLatest){
-                    assistPredictedLeadX.store(0.0);assistPredictedLeadY.store(0.0);
-                    assistTargetVelocityX.store(0.0);assistTargetVelocityY.store(0.0);
-                    assistPredictionHorizonMs.store(0.0);assistMotionConfidence.store(0.0);
-                    assistV3PendingX.store(0.0);assistV3PendingY.store(0.0);
-                    assistV3FutureX.store(0.0);assistV3FutureY.store(0.0);
-                    assistV3BrakeX.store(false);assistV3BrakeY.store(false);
                     std::lock_guard<std::mutex> lock(mtx);latestPredictedAimPoint.reset();
                 }
 
@@ -1225,25 +1258,26 @@ class Engine {
                 // Fail-closed output: held hotkey + fresh target + non-zero quantized movement are required.
                 // Crosshair tracking is optional; missing observations use ROI center.
                 if(controlSender && isLatest && !stopping.load(std::memory_order_acquire)) {
-                    assistTargetFound.store(aim.has_value(),std::memory_order_relaxed);
-                    assistTargetClass.store(aim?aimClass:-1,std::memory_order_relaxed);
-                    assistErrorX.store(aim?aimErrorX:0.0,std::memory_order_relaxed);
-                    assistErrorY.store(aim?aimErrorY:0.0,std::memory_order_relaxed);
                     std::lock_guard<std::mutex> controlLock(controlMtx);
+                    const auto observationNow=Clock::now();
+                    // Reject duplicate/backwards completions under the same lock as
+                    // output processing; a late worker cannot overwrite a newer report.
+                    if(haveControlCapture&&capturedAt<=lastControlCapturedAt) {
+                        std::lock_guard<std::mutex> reportLock(observationMtx);
+                        selectedObservationGap.noteRejected();
+                        return;
+                    }
+                    if(capturedAt<=observationNow) {
+                        lastControlCapturedAt=capturedAt;haveControlCapture=true;
+                    }
                     controlSender->updateSettings(cfg);
-                    const double observationAgeMs=std::chrono::duration<double,std::milli>(Clock::now()-capturedAt).count();
+                    const double observationAgeMs=std::chrono::duration<double,std::milli>(observationNow-capturedAt).count();
                     const bool observationFresh=std::isfinite(observationAgeMs)&&observationAgeMs>=0.0&&observationAgeMs<=100.0;
-                    // Read-only gap classification; never used to authorize device output.
-                    if(!observationFresh)selectedObservationGap.clear();
-                    else if(aim)selectedObservationGap.observe(capturedAt);
-                    else selectedObservationGap.miss(capturedAt);
-                    observationState.store(static_cast<unsigned>(selectedObservationGap.state()),std::memory_order_relaxed);
-                    observationMissingFrames.store(selectedObservationGap.frames(),std::memory_order_relaxed);
-                    observationEpisodes.store(selectedObservationGap.episodes(),std::memory_order_relaxed);
-                    observationShortRecoveries.store(selectedObservationGap.shortRecoveries(),std::memory_order_relaxed);
-                    observationExpired.store(selectedObservationGap.expired(),std::memory_order_relaxed);
+                    clearControlOutputTelemetry();
                     const auto resetOutput=[&] {
-                        controlSender->reset();
+                        // Only the transition away from a used controller needs reset.
+                        // The already-cleared idle state has no queued PID contribution.
+                        if(hasLastPidTarget)controlSender->reset();
                         hasLastPidTarget=false;
                         clearControlOutputTelemetry();
                     };
@@ -1274,7 +1308,7 @@ class Engine {
                         // Recheck the atomic gate immediately before enqueueing output.
                         if(stopping.load(std::memory_order_acquire)||!assistHotkeyDown.load(std::memory_order_acquire)) {
                             resetOutput();
-                            assistHotkeyResetPending.store(false,std::memory_order_release);
+                            // Do not erase a concurrently published hotkey edge.
                         } else {
                             const double originFrameX=aimOriginX/416.0*frameW;
                             const double originFrameY=aimOriginY/416.0*frameH;
@@ -1326,6 +1360,7 @@ class Engine {
                             }
                         }
                     }
+                    publishControlReport(observationFresh,aim.has_value(),aimClass,aimErrorX,aimErrorY,capturedAt);
                 }
                 requestPreview();
     }
@@ -2003,6 +2038,17 @@ public:
                 }
             }
         }
+        // Refresh diagnostics from the UI timer even if inference has stopped.
+        // Copy the whole observation/output report under one short lock.
+        ObservationGap::Snapshot gapReport;
+        ControlReport controlReport;
+        {
+            std::lock_guard<std::mutex> reportLock(observationMtx);
+            selectedObservationGap.advance(Clock::now());
+            gapReport=selectedObservationGap.snapshot();
+            controlReport=observationReport;
+            if(gapReport.state!=ObservationGap::State::Observed)controlReport={};
+        }
         const bool diag=diagnosticOnly.load();
         const PidSettings pidLogSettings=runtimeSettingsSnapshot();
         std::wstringstream s;
@@ -2221,21 +2267,23 @@ public:
                 <<" | HookRMBDown/Up="<<assistHookDownEvents.load()<<"/"<<assistHookUpEvents.load()
                 <<" | PollRMBDown/Up="<<assistPollDownEvents.load()<<"/"<<assistPollUpEvents.load()
                 <<" | RMBInputSource="<<([&](){const int v=assistLastInputSource.load();return v==1?"RAWINPUT":(v==2?"LLHOOK":(v==3?"ASYNC_POLL":"NONE"));})()
-                <<" | TargetFound="<<(assistTargetFound.load()?1:0)
-                <<" | TargetClass="<<assistTargetClass.load()
-                <<" | SelectedObservationState="<<observationState.load()
-                <<" | SelectedObservationMissingFrames="<<observationMissingFrames.load()
-                <<" | SelectedObservationGapEpisodes="<<observationEpisodes.load()
-                <<" | SelectedObservationShortRecoveries="<<observationShortRecoveries.load()
-                <<" | SelectedObservationExpired="<<observationExpired.load()
-                <<" | TargetErrorXY="<<assistErrorX.load()<<","<<assistErrorY.load()
+                <<" | TargetFound="<<(controlReport.found?1:0)
+                <<" | TargetClass="<<controlReport.classId
+                <<" | SelectedObservationState="<<static_cast<unsigned>(gapReport.state)
+                <<" | SelectedObservationMissingFrames="<<gapReport.frames
+                <<" | SelectedObservationGapEpisodes="<<gapReport.episodes
+                <<" | SelectedObservationShortRecoveries="<<gapReport.shortRecoveries
+                <<" | SelectedObservationExpired="<<gapReport.expired
+                <<" | SelectedObservationStalls="<<gapReport.stalls
+                <<" | SelectedObservationRejected="<<gapReport.rejected
+                <<" | TargetErrorXY="<<controlReport.errorX<<","<<controlReport.errorY
                 <<" | ControlMode=V3-original"
-                <<" | V3PendingFramePxXY="<<assistV3PendingX.load()<<","<<assistV3PendingY.load()
-                <<" | V3FutureErrorFramePxXY="<<assistV3FutureX.load()<<","<<assistV3FutureY.load()
-                <<" | V3BrakeClampedXY="<<assistV3BrakeX.load()<<","<<assistV3BrakeY.load()
-                <<" | PredictedLeadXY="<<assistPredictedLeadX.load()<<","<<assistPredictedLeadY.load()
-                <<" | TargetVelocityXY="<<assistTargetVelocityX.load()<<","<<assistTargetVelocityY.load()
-                <<" | PredictionHorizonMs="<<assistPredictionHorizonMs.load()
+                <<" | V3PendingFramePxXY="<<controlReport.pendingX<<","<<controlReport.pendingY
+                <<" | V3FutureErrorFramePxXY="<<controlReport.futureX<<","<<controlReport.futureY
+                <<" | V3BrakeClampedXY="<<controlReport.brakeX<<","<<controlReport.brakeY
+                <<" | PredictedLeadXY="<<controlReport.leadX<<","<<controlReport.leadY
+                <<" | TargetVelocityXY="<<controlReport.velocityX<<","<<controlReport.velocityY
+                <<" | PredictionHorizonMs="<<controlReport.horizon
                 <<" | PredictionFrameAgeHorizonMs="<<assistPredictionFrameAgeHorizonMs.load()
                 <<" | PredictionOutputDelayHorizonMs="<<assistPredictionOutputDelayHorizonMs.load()
                 <<" | PredictionConfiguredDelayMs="<<assistPredictionConfiguredLatencyMs.load()
@@ -2261,7 +2309,7 @@ public:
                 <<" | PIDDTermLimitedXY="<<(assistPidDLimitedX.load()?1:0)<<","<<(assistPidDLimitedY.load()?1:0)
                 <<" | PIDDTermEffectiveXY="<<assistPidEffectiveDX.load()<<","<<assistPidEffectiveDY.load()
                 <<" | PIDOutputReversals="<<assistPidReversalCount.load()
-                <<" | ControlEnqueueMs="<<assistControlEnqueueMs.load()
+                <<" | ControlEnqueueMs="<<controlReport.enqueueMs
                 <<" | PIDKpXY="<<pidLogSettings.kpX<<","<<pidLogSettings.kpY
                 <<" | PIDKiXY="<<pidLogSettings.kiX<<","<<pidLogSettings.kiY
                 <<" | PIDKdXY="<<pidLogSettings.kdX<<","<<pidLogSettings.kdY
@@ -2279,8 +2327,8 @@ public:
                 <<" | UDPNoTargetSuppressed="<<assistNoTargetPackets.load()
                 <<" | UDPNoMoveSuppressed="<<assistNoMoveSuppressed.load()
                 <<" | UDPStaleTargetSuppressed="<<assistStaleTargetSuppressed.load()
-                <<" | PIDRawXY="<<assistPidRawX.load()<<","<<assistPidRawY.load()
-                <<" | PIDOutXY="<<assistLastDx.load()<<","<<assistLastDy.load()
+                <<" | PIDRawXY="<<controlReport.rawX<<","<<controlReport.rawY
+                <<" | PIDOutXY="<<controlReport.dx<<","<<controlReport.dy
                 <<" | UDPSendErrors="<<assistSendFailures.load();
             if(controlSender && controlSender->isDirectMakcu()) {
                 const auto timing=controlSender->outputTimingSnapshotAndClear();
