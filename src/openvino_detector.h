@@ -26,7 +26,6 @@
 class OpenVinoDetector {
     ov::Core core_;
     ov::CompiledModel compiled_;
-    std::vector<ov::InferRequest> requests_;
     struct WorkerState {
         std::vector<int> xMap;
         std::vector<int> yMap;
@@ -38,6 +37,10 @@ class OpenVinoDetector {
         int mapWidth=0,mapHeight=0;
     };
     std::vector<WorkerState> workers_;
+    // Reverse member destruction order: destroy requests before their associated
+    // host/remote tensor owners, then the compiled model and Core. Engine must
+    // already have drained all workers/callbacks before destroying this object.
+    std::vector<ov::InferRequest> requests_;
     std::string provider_="OpenVINO uninitialized";
     std::string preprocessPath_=preprocessBackendName();
     int activeRequests_=1;
