@@ -1,5 +1,7 @@
 #pragma once
 #include "output_cancel_gate.h"
+#include "dual_button_output_stop.h"
+#include <memory>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -22,11 +24,19 @@
 
 struct WrittenMoveRecord { std::chrono::steady_clock::time_point at; int dx,dy; };
 #ifdef _WIN32
+inline bool sampleDualButtonOutputStop(const std::shared_ptr<DualButtonOutputStop>& guard) noexcept {
+    if(!guard)return false;
+    if(guard->stopped())return true;
+    const bool left=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
+    const bool right=(GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
+    return guard->observe(left,right);
+}
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
     std::wstring portName_;
     uint32_t baud_=0;
     const unsigned pidRateHz_;
+    const std::shared_ptr<DualButtonOutputStop> safetyStop_;
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
@@ -56,12 +66,24 @@ class MakcuSerialSender {
     std::atomic<uint64_t> puzzleBackpressure_{0},puzzleLateWrites_{0};
     std::atomic<double> puzzleQueueWaitEmaMs_{0.0};
     bool puzzleValid(uint64_t gen) const {
-        return puzzleArmed_.load(std::memory_order_acquire)&&
+        return !sampleDualButtonOutputStop(safetyStop_)&&puzzleArmed_.load(std::memory_order_acquire)&&
             gen==puzzleGeneration_.load(std::memory_order_acquire)&&
             (GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000)&&
             !(GetAsyncKeyState(VK_ESCAPE)&0x8000);
     }
     std::atomic<uint64_t> accepted_{0},written_{0},expired_{0},cancelled_{0},writeErrors_{0};
+    // Requires mtx_. On a safety stop discard all pending XY contributions;
+    // no buffered movement may be resumed within this session.
+    bool discardStoppedLocked() {
+        if(!sampleDualButtonOutputStop(safetyStop_))return false;
+        if(pending_)cancelled_.fetch_add(1,std::memory_order_relaxed);
+        pending_=false;pendingX_=pendingY_=0;
+        pendingAt_={};pendingOldestFrameAt_={};pendingNewestFrameAt_={};
+        puzzleCancelled_.fetch_add(puzzleQueue_.size(),std::memory_order_relaxed);
+        puzzleQueue_.clear();puzzleQueueDepth_.store(0,std::memory_order_relaxed);
+        cv_.notify_all();
+        return true;
+    }
 
     static std::wstring widen(const std::string& s) {
         if(s.empty()) return {};
@@ -140,7 +162,9 @@ class MakcuSerialSender {
                 // Sleep until a pending source is eligible. No spin and no catch-up burst.
                 for(;;) {
                     cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
-                    if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
+                    if(stopping_)break;
+                    if(discardStoppedLocked())continue;
+                    if(!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
                     cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty();});
                 }
                 if(stopping_) break;
@@ -192,6 +216,11 @@ class MakcuSerialSender {
                 puzzleCancelled_.fetch_add(1,std::memory_order_relaxed);
                 continue;
             }
+            if(sampleDualButtonOutputStop(safetyStop_)) {
+                if(havePid)cancelled_.fetch_add(1,std::memory_order_relaxed);
+                if(havePuzzle)puzzleCancelled_.fetch_add(1,std::memory_order_relaxed);
+                continue;
+            }
             const auto writeStarted=std::chrono::steady_clock::now();
             if(havePid)pidRate.markWriteStart(writeStarted);
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
@@ -237,8 +266,8 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100)
-        : portName_(widen(portName)),pidRateHz_(pidRateHz) {
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,std::shared_ptr<DualButtonOutputStop> safetyStop={})
+        : portName_(widen(portName)),pidRateHz_(pidRateHz),safetyStop_(std::move(safetyStop)) {
         if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
@@ -281,7 +310,7 @@ public:
     MakcuSerialSender& operator=(const MakcuSerialSender&)=delete;
 
     void setArmed(bool enabled) {
-        outputGate_.setArmed(enabled);
+        outputGate_.setArmed(enabled&&!sampleDualButtonOutputStop(safetyStop_));
     }
     // Invalidate a queued or dequeued PID contribution on control reset.
     // Does not affect the independent trajectory lane or change hotkey state.
@@ -305,6 +334,7 @@ public:
         if(dx==0&&dy==0) return true;
         if(!OutputCancelGate::armed(outputGate_.token()))return false;
         std::lock_guard<std::mutex> lock(mtx_);
+        if(discardStoppedLocked())return false;
         const uint64_t generation=outputGate_.token();
         if(stopping_||failed_.load(std::memory_order_relaxed)||!OutputCancelGate::armed(generation))return false;
         const auto now=std::chrono::steady_clock::now();
@@ -390,7 +420,7 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,std::shared_ptr<DualButtonOutputStop> = {}) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     void cancelPendingPid() {}
     void setPuzzleArmed(bool) {}
