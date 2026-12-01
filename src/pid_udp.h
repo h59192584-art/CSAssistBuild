@@ -424,6 +424,7 @@ class UdpPidSender {
     uint64_t sequence_=0;
     uint64_t packetsSent_=0;
     bool active_=false;
+    const std::shared_ptr<DualButtonOutputStop> safetyStop_;
     std::unique_ptr<MakcuSerialSender> makcu_;
     BoundedPidAxis pidX_,pidY_;
 #ifdef CSASSIST_V3_CONTROL
@@ -452,8 +453,8 @@ class UdpPidSender {
     }
 
 public:
-    UdpPidSender(const std::string& ip,int port,PidSettings settings)
-      : settings_(settings) {
+    UdpPidSender(const std::string& ip,int port,PidSettings settings,bool dualButtonStop=false)
+      : safetyStop_(dualButtonStop?std::make_shared<DualButtonOutputStop>():nullptr), settings_(settings) {
         if(port<=0||port>65535)throw std::runtime_error("Invalid UDP port");
         if(WSAStartup(MAKEWORD(2,2),&wsa_)!=0)
             throw std::runtime_error("Winsock startup failed");
@@ -474,8 +475,8 @@ public:
     }
 
     // Direct USB2/COM output. PID calculation is shared with the UDP backend.
-    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100)
-      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz)) {}
+    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100,bool dualButtonStop=false)
+      : safetyStop_(dualButtonStop?std::make_shared<DualButtonOutputStop>():nullptr), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz,safetyStop_)), settings_(settings) {}
 
     ~UdpPidSender() {
         if(socket_!=INVALID_SOCKET)closesocket(socket_);
@@ -525,6 +526,7 @@ public:
     UdpSendResult send(double targetX,double targetY,double originX,double originY,
                        std::chrono::steady_clock::time_point sourceCapturedAt) {
         using clock=std::chrono::steady_clock;
+        if(sampleDualButtonOutputStop(safetyStop_))return UdpSendResult::NoMovement;
         if(!std::isfinite(targetX)||!std::isfinite(targetY)||
            !std::isfinite(originX)||!std::isfinite(originY)) {
             reset();
@@ -586,7 +588,7 @@ public:
                 ++packetsSent_;
                 return UdpSendResult::Sent; // accepted into bounded serial worker queue
             }
-            return UdpSendResult::Failed;
+            return sampleDualButtonOutputStop(safetyStop_)?UdpSendResult::NoMovement:UdpSendResult::Failed;
         }
 
         const auto unixMs=std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -598,6 +600,7 @@ public:
         if(n<=0||n>=static_cast<int>(sizeof(packet)))
             return UdpSendResult::Failed;
 
+        if(sampleDualButtonOutputStop(safetyStop_))return UdpSendResult::NoMovement;
         const int sent=sendto(socket_,packet,n,0,
             reinterpret_cast<const sockaddr*>(&peer_),sizeof(peer_));
         if(sent==n) {
@@ -635,7 +638,8 @@ public:
         if(pidChanged||classChanged)reset();
     }
 
-    void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}
+    void setOutputArmed(bool enabled){if(sampleDualButtonOutputStop(safetyStop_))enabled=false;if(makcu_)makcu_->setArmed(enabled);}
+    bool manualOutputStopActive()const{return safetyStop_&&safetyStop_->stopped();}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
     void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
     bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}
