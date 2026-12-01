@@ -640,6 +640,7 @@ public:
 
     void setOutputArmed(bool enabled){if(sampleDualButtonOutputStop(safetyStop_))enabled=false;if(makcu_)makcu_->setArmed(enabled);}
     bool manualOutputStopActive()const{return safetyStop_&&safetyStop_->stopped();}
+    void sampleManualOutputStop()noexcept{(void)sampleDualButtonOutputStop(safetyStop_);}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
     void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
     bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}
