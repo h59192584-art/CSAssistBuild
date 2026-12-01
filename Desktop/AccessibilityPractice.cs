@@ -80,29 +80,28 @@ namespace CSAssist.Desktop {
   readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(16)};
   readonly Stopwatch clock=Stopwatch.StartNew();
   readonly Canvas area=new Canvas{Height=300,MinWidth=300,Focusable=true,Background=Brushes.MidnightBlue,ClipToBounds=true};
-  readonly Ellipse target=new Ellipse{Stroke=Brushes.LightGreen,StrokeThickness=2};
+  readonly Rectangle target=new Rectangle{Stroke=Brushes.LightGreen,StrokeThickness=1};
   readonly Ellipse cross=new Ellipse{Width=12,Height=12,Stroke=Brushes.White,StrokeThickness=2,IsHitTestVisible=false};
   readonly TextBlock status=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,8)};
   readonly ComboBox mode=new ComboBox(), origin=new ComboBox(), click=new ComboBox(), key=new ComboBox();
-  readonly TextBox dwell=new TextBox{Text="30"},hold=new TextBox{Text="100"},cool=new TextBox{Text="200"},radius=new TextBox{Text="25"};
+  readonly TextBox dwell=new TextBox{Text="30"},hold=new TextBox{Text="100"},cool=new TextBox{Text="200"};
   readonly Button start=new Button{Content="开始练习"},stop=new Button{Content="停止"};
   PracticeClickGate gate;
   bool active,held;
   int count;
-  double activeRadius;
   long started,lastTick;
   public AccessibilityPracticeWindow() {
    Title="离线无障碍点击练习";Width=760;Height=650;MinWidth=600;MinHeight=570;
    WindowStartupLocation=WindowStartupLocation.CenterOwner;
    var p=new StackPanel{Margin=new Thickness(18)};
    Content=new ScrollViewer{Content=p,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-   p.Children.Add(new TextBlock{Text="仅本窗口内的圆形练习目标。右键按住为强制条件。不会发送系统鼠标事件，也不读取其他应用画面。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)});
+   p.Children.Add(new TextBlock{Text="仅本窗口内自动变化尺寸的矩形练习图形。交互区域与图形边界一致，无需调整半径。右键按住为强制条件。不发送系统鼠标事件，不读取其他应用画面。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)});
    mode.ItemsSource=new[]{"右键 + 辅助热键","仅右键（本窗口自动）"};mode.SelectedIndex=0;
    origin.ItemsSource=new[]{"练习区中心","练习区鼠标位置"};origin.SelectedIndex=0;
    click.ItemsSource=new[]{"单击","长按"};click.SelectedIndex=0;
    key.ItemsSource=new[]{Key.F2,Key.F3,Key.F4,Key.F7,Key.F8,Key.F9,Key.F10,Key.F11,Key.F12,Key.Space};key.SelectedItem=Key.F8;
    Add(p,"授权模式",mode);Add(p,"参考位置",origin);Add(p,"点击模式",click);Add(p,"辅助热键",key);
-   Add(p,"触发等待 (ms)",dwell);Add(p,"长按持续 (ms)",hold);Add(p,"释放后冷却 (ms)",cool);Add(p,"练习区域半径 (DIP)",radius);
+   Add(p,"触发等待 (ms)",dwell);Add(p,"长按持续 (ms)",hold);Add(p,"释放后冷却 (ms)",cool);p.Children.Add(new TextBlock{Text="交互区域：练习图形当前边界（100%，自动随尺寸变化）",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,4)});
    var buttons=new StackPanel{Orientation=Orientation.Horizontal};
    start.Margin=new Thickness(0,8,8,8);stop.Margin=new Thickness(0,8,8,8);stop.IsEnabled=false;
    buttons.Children.Add(start);buttons.Children.Add(stop);p.Children.Add(buttons);
@@ -128,12 +127,12 @@ namespace CSAssist.Desktop {
    return v;
   }
   void SetEdits(bool enabled) {
-   foreach(Control c in new Control[]{mode,origin,click,key,dwell,hold,cool,radius})c.IsEnabled=enabled;
+   foreach(Control c in new Control[]{mode,origin,click,key,dwell,hold,cool})c.IsEnabled=enabled;
    start.IsEnabled=enabled;stop.IsEnabled=!enabled;
   }
   void Begin() {
    try {
-    var d=Read(dwell,0,10000);var h=Read(hold,1,10000);var c=Read(cool,0,60000);activeRadius=Read(radius,5,80);
+    var d=Read(dwell,0,10000);var h=Read(hold,1,10000);var c=Read(cool,0,60000);
     gate=new PracticeClickGate(d,h,c,click.SelectedIndex==1);
     count=0;held=false;active=true;started=lastTick=clock.ElapsedMilliseconds;
     SetEdits(false);Keyboard.Focus(area);timer.Start();Tick();
@@ -161,11 +160,13 @@ namespace CSAssist.Desktop {
    if(!IsActive||now-lastTick>250){End("窗口失焦或计时停顿，已停止");return;}
    lastTick=now;
    double w=area.ActualWidth,h=area.ActualHeight;
-   if(w<=2*activeRadius||h<=2*activeRadius){CancelLocal("练习区未就绪");return;}
    double sec=(now-started)/1000.0;
-   double tx=w/2+(w/2-activeRadius)*0.8*Math.Sin(sec*1.1),ty=h/2+(h/2-activeRadius)*0.7*Math.Sin(sec*0.73);
-   target.Width=target.Height=activeRadius*2;
-   Canvas.SetLeft(target,tx-activeRadius);Canvas.SetTop(target,ty-activeRadius);
+   if(!PracticeGeometry.TryBuild(w,h,sec,out Rect bounds)){
+    target.Visibility=Visibility.Collapsed;CancelLocal("练习区未就绪或边界无效");return;
+   }
+   target.Visibility=Visibility.Visible;
+   target.Width=bounds.Width;target.Height=bounds.Height;
+   Canvas.SetLeft(target,bounds.Left);Canvas.SetTop(target,bounds.Top);
    Point pointer=Mouse.GetPosition(area);
    Point reference=origin.SelectedIndex==0?new Point(w/2,h/2):pointer;
    Canvas.SetLeft(cross,reference.X-6);Canvas.SetTop(cross,reference.Y-6);
@@ -173,11 +174,10 @@ namespace CSAssist.Desktop {
    bool right=Mouse.RightButton==MouseButtonState.Pressed;
    bool extra=mode.SelectedIndex==1||(key.SelectedItem is Key k&&Keyboard.IsKeyDown(k));
    bool authorized=inside&&right&&extra&&IsActive;
-   double dx=reference.X-tx,dy=reference.Y-ty;
-   bool near=dx*dx+dy*dy<=activeRadius*activeRadius;
+   bool near=PracticeGeometry.Contains(bounds,reference);
    var action=gate.Step(now,authorized,near);Apply(action);
    target.Fill=held?Brushes.Orange:action==PracticeClickGate.Action.Click?Brushes.LimeGreen:authorized&&near?Brushes.DarkGreen:Brushes.Transparent;
-   status.Text="右键："+(right?"按住":"松开")+" | 授权："+(authorized?"有效":"无效")+" | 区域："+(near?"进入":"未进入")+" | 本地左键："+(held?"长按中":"释放")+" | 触发次数："+count;
+   status.Text="右键："+(right?"按住":"松开")+" | 授权："+(authorized?"有效":"无效")+" | 区域："+(near?"进入":"未进入")+" | 本地左键："+(held?"长按中":"释放")+" | 触发次数："+count+" | 当前图形："+bounds.Width.ToString("F1",CultureInfo.InvariantCulture)+" × "+bounds.Height.ToString("F1",CultureInfo.InvariantCulture)+" DIP";
   }
  }
 }
