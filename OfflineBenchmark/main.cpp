@@ -39,13 +39,33 @@ static std::shared_ptr<ov::Model> make_model(size_t side){
     auto mean=std::make_shared<op::ReduceMean>(relu,axes,false);
     return std::make_shared<ov::Model>(ov::OutputVector{mean},ov::ParameterVector{p},"synthetic_image_mean");
 }
-static void verify(ov::Tensor t){
+static void verify(ov::Tensor t,float expected=0.25f){
     if(t.get_element_type()!=ov::element::f32||t.get_size()!=3)
         throw std::runtime_error("unexpected synthetic output");
     const float* p=t.data<float>();
     for(size_t i=0;i<3;++i)
-        if(!std::isfinite(p[i])||std::abs(p[i]-0.25f)>0.01f)
+        if(!std::isfinite(p[i])||std::abs(p[i]-expected)>0.01f)
             throw std::runtime_error("synthetic output mismatch");
+}
+// Separate correctness check, outside timed measurements. Ensures new inputs
+// produce new results and request-owned tensor references survive destruction.
+static void lifecycle_test(){
+    ov::Core core;
+    auto compiled=core.compile_model(make_model(32),"CPU");
+    const ov::Shape inShape{1,3,32,32},outShape{1,3};
+    for(int cycle=0;cycle<8;++cycle){
+        ov::Tensor input(ov::element::f32,inShape),output(ov::element::f32,outShape);
+        {
+            auto req=compiled.create_infer_request();
+            req.set_input_tensor(input);req.set_output_tensor(output);
+            for(float value:{0.125f,0.75f,0.5f,0.25f}){
+                std::fill_n(input.data<float>(),input.get_size(),value);
+                req.infer();verify(req.get_output_tensor(),value);
+            }
+        }
+        verify(output,0.25f);
+    }
+    std::cout<<"synthetic tensor lifecycle: 32 fresh-value checks passed\n";
 }
 static void tensor_bench(const std::string& device,size_t side,int n,std::ostream& csv){
     ov::Core core;
@@ -132,6 +152,7 @@ int main(int argc,char** argv){
         std::ofstream csv(path,std::ios::trunc);
         if(!csv)throw std::runtime_error("cannot open CSV");
         csv<<std::setprecision(12)<<"test,block,sample,elapsed_ms\n";
+        if(self)lifecycle_test();
         tensor_bench(device,static_cast<size_t>(side),n,csv);
         handoff_bench(self?100:10000,csv);
         csv.flush();if(!csv)throw std::runtime_error("CSV write failed");
