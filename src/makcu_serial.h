@@ -26,6 +26,7 @@ class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
     std::wstring portName_;
     uint32_t baud_=0;
+    const unsigned pidRateHz_;
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
@@ -128,7 +129,7 @@ class MakcuSerialSender {
     }
     void workerMain() {
         BalancedMotionScheduler fusion;
-        FixedOutputRate100Hz pidRate;
+        FixedOutputRate pidRate(pidRateHz_);
         for(;;) {
             int px=0,py=0;
             bool havePid=false,havePuzzle=false;
@@ -236,8 +237,9 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0)
-        : portName_(widen(portName)) {
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100)
+        : portName_(widen(portName)),pidRateHz_(pidRateHz) {
+        if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
             throw std::runtime_error("MAKCU baud must be auto, 4000000 or 115200");
@@ -371,6 +373,7 @@ public:
     std::deque<WrittenMoveRecord> takeWrittenMoves(){std::lock_guard<std::mutex> lock(writtenMovesMtx_);std::deque<WrittenMoveRecord> out;out.swap(writtenMoves_);return out;}
 #endif
     uint32_t baud() const { return baud_; }
+    unsigned pidRateHz() const {return pidRateHz_;}
     std::string firmwareReply() const { return firmware_; }
     bool failed() const { return failed_.load(std::memory_order_acquire); }
     uint64_t accepted() const { return accepted_.load(std::memory_order_relaxed); }
@@ -387,7 +390,7 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     void cancelPendingPid() {}
     void setPuzzleArmed(bool) {}
@@ -405,6 +408,7 @@ public:
     std::deque<WrittenMoveRecord> takeWrittenMoves(){return {};}
 #endif
     uint32_t baud() const { return 0; }
+    unsigned pidRateHz() const {return 0;}
     std::string firmwareReply() const { return {}; }
     bool failed() const { return true; }
     uint64_t accepted() const { return 0; }
