@@ -1612,22 +1612,27 @@ class Engine {
                     }
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
-                            double readbackMs=-1.0;
-                            const auto copyToValues=ovDetector->copyRemoteInput(id,&readbackMs);
                             double interopReadbackMs=-1.0;
                             const auto interopValues=ovDetector->copyRemoteInputInterop(id,&interopReadbackMs);
                             job.stats.gpuInput.remoteTensor=compareGpuRemoteTensorInput(
                                 interopValues,job.diagnosticGpuTensor,interopReadbackMs);
-                            const auto copyToDiagnostics=compareGpuRemoteTensorInput(
-                                copyToValues,job.diagnosticGpuTensor,readbackMs);
-                            job.stats.gpuInput.remoteTensor.copyToValid=copyToDiagnostics.valid;
-                            job.stats.gpuInput.remoteTensor.copyToHash=copyToDiagnostics.remoteHash;
-                            job.stats.gpuInput.remoteTensor.copyToFinitePairs=copyToDiagnostics.finitePairs;
-                            job.stats.gpuInput.remoteTensor.copyToReadbackMs=readbackMs;
-                            job.stats.gpuInput.remoteTensor.copyToMaxAbsDiff=copyToDiagnostics.maxAbsDiff;
-                            job.stats.gpuInput.remoteTensor.copyToMeanAbsDiff=copyToDiagnostics.meanAbsDiff;
                             if(job.stats.gpuInput.remoteTensor.valid)
                                 gpuDiagRemoteInputSamples.fetch_add(1,std::memory_order_relaxed);
+                            try {
+                                double readbackMs=-1.0;
+                                const auto copyToValues=ovDetector->copyRemoteInput(id,&readbackMs);
+                                const auto copyToDiagnostics=compareGpuRemoteTensorInput(
+                                    copyToValues,job.diagnosticGpuTensor,readbackMs);
+                                job.stats.gpuInput.remoteTensor.copyToValid=copyToDiagnostics.valid;
+                                job.stats.gpuInput.remoteTensor.copyToHash=copyToDiagnostics.remoteHash;
+                                job.stats.gpuInput.remoteTensor.copyToFinitePairs=copyToDiagnostics.finitePairs;
+                                job.stats.gpuInput.remoteTensor.copyToReadbackMs=readbackMs;
+                                job.stats.gpuInput.remoteTensor.copyToMaxAbsDiff=copyToDiagnostics.maxAbsDiff;
+                                job.stats.gpuInput.remoteTensor.copyToMeanAbsDiff=copyToDiagnostics.meanAbsDiff;
+                            } catch(const std::exception& e) {
+                                job.stats.gpuInput.remoteTensor.copyToErrorPresent=true;
+                                std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor::copy_to failed: "<<e.what()<<std::endl;
+                            }
                         } catch(const std::exception& e) {
                             job.stats.gpuInput.remoteTensor.error=e.what();
                             std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor readback failed: "<<e.what()<<std::endl;
@@ -2734,6 +2739,7 @@ public:
                 <<" | GpuRemoteTensorMatchesSource="<<(gpuInputDiagnostics.remoteTensor.matchesSource?1:0)
                 <<" | GpuRemoteTensorReadbackMs="<<gpuInputDiagnostics.remoteTensor.readbackMs
                 <<" | GpuRemoteTensorCopyToValid="<<(gpuInputDiagnostics.remoteTensor.copyToValid?1:0)
+                <<" | GpuRemoteTensorCopyToErrorPresent="<<(gpuInputDiagnostics.remoteTensor.copyToErrorPresent?1:0)
                 <<" | GpuRemoteTensorCopyToReadbackMs="<<gpuInputDiagnostics.remoteTensor.copyToReadbackMs
                 <<" | GpuRemoteTensorCopyToMaxAbsDiff="<<gpuInputDiagnostics.remoteTensor.copyToMaxAbsDiff
                 <<" | GpuRemoteTensorCopyToMeanAbsDiff="<<gpuInputDiagnostics.remoteTensor.copyToMeanAbsDiff
