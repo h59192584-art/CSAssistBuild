@@ -390,7 +390,7 @@ jobs:
           Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
           Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
-          Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.8-Guide.md" $sourceRoot -Force
+          Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.8-Guide.md","V3.1.9-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
           $buildInfo = "version=3.1.9`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
@@ -419,7 +419,7 @@ jobs:
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
       - name: Publish V3.1.9 build and source release assets
-        if: github.ref == 'refs/heads/v3.1.8-remote-tensor-validation' && steps.release_tag_check.outputs.publish_release == 'true'
+        if: github.ref == 'refs/heads/v3.1.9-remote-input-sync-fix' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v3.1.9
@@ -433,15 +433,14 @@ jobs:
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.8-Complete-Build
+          name: CSAssist-V3.1.9-Complete-Build
           path: package/*
           if-no-files-found: error
       - name: Upload V3.1.9 source archive
-        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.8-Source
-          path: CSAssist-V3.1.8-Source.zip
+          name: CSAssist-V3.1.9-Source
+          path: CSAssist-V3.1.9-Source.zip
           if-no-files-found: error
 
   quantization-test:
