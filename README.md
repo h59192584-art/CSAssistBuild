@@ -1,3 +1,7 @@
+# CSAssist V3.1.9 — D3D11/OpenCL remote input synchronization repair
+
+Adds explicit cl_khr_d3d11_sharing acquire/release synchronization before OpenVINO remote inference, verifies that each D3DBufferTensor wraps the exact D3D11 preprocessing buffer and that the imported byte size matches the FP32 NCHW input, and compares direct acquired OpenCL readback with the older RemoteTensor::copy_to() path. The fixed-read-only diagnostic launcher reports resource identity, interop synchronization time/failures, direct-readback hashes and same-frame HOST/GPU output differences. Normal WGC/DXGI/GDI capture and CPU input paths are retained. See V3.1.9-Guide.md. Windows CI validates compilation and portable regression tests; Intel Arc hardware behavior still requires a real-device run.
+
 # CSAssist V3.1.8 — OpenVINO RemoteTensor input validation
 
 Adds sampled ov::RemoteTensor::copy_to() readback after D3D11 preprocessing and before inference. The imported OpenVINO tensor is compared element-by-element with the exact D3D11 NCHW buffer, with hashes, finite-value counts, readback duration and numerical error logged alongside the existing HOST/GPU output comparison. Readback runs only on sampled fixed-read-only diagnostic frames; normal inference is unchanged. See V3.1.8-Guide.md. CI validates the comparison math and Windows build; Intel Arc RemoteTensor behavior still requires a hardware run.
