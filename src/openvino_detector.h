@@ -367,7 +367,8 @@ public:
         if(!remoteReadbackQueue_)initializeD3D11Readback();
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
         w.remoteInput=context.create_tensor(ov::element::f32,w.hostInput.get_shape(),buffer);
-        w.sharedMemory=w.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>().get();
+        auto importedTensor=w.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        w.sharedMemory=importedTensor.get();
         if(!w.sharedMemory)throw std::runtime_error("GPU bridge imported memory empty");
         const size_t bytes=w.hostInput.get_size()*sizeof(float);
         size_t actual=0;
