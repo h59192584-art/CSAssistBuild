@@ -319,6 +319,8 @@ class Engine {
     int gpuDiagEvery=120;
     std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagOutputSamples{0};
     std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
+    std::atomic<double> gpuInteropSyncLastMs{-1.0};
+    std::atomic<uint64_t> gpuInteropSyncFailures{0};
     std::atomic<uint64_t> lastOutputHash{0},outputHashChanges{0};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
     bool callbackPipeline=false;
@@ -1601,12 +1603,29 @@ class Engine {
                         }
                     }
                     ovDetector->prepareRemote(id,now,job.stats);
+                    try {
+                        gpuInteropSyncLastMs.store(ovDetector->synchronizeRemoteInput(id),std::memory_order_relaxed);
+                    } catch(const std::exception& e) {
+                        gpuInteropSyncFailures.fetch_add(1,std::memory_order_relaxed);
+                        std::cerr<<"[GPU-INPUT] D3D11/OpenCL interop synchronization failed: "<<e.what()<<std::endl;
+                        throw;
+                    }
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
-                            const auto remoteValues=ovDetector->copyRemoteInput(id,&readbackMs);
+                            const auto copyToValues=ovDetector->copyRemoteInput(id,&readbackMs);
+                            double interopReadbackMs=-1.0;
+                            const auto interopValues=ovDetector->copyRemoteInputInterop(id,&interopReadbackMs);
                             job.stats.gpuInput.remoteTensor=compareGpuRemoteTensorInput(
-                                remoteValues,job.diagnosticGpuTensor,readbackMs);
+                                interopValues,job.diagnosticGpuTensor,interopReadbackMs);
+                            const auto copyToDiagnostics=compareGpuRemoteTensorInput(
+                                copyToValues,job.diagnosticGpuTensor,readbackMs);
+                            job.stats.gpuInput.remoteTensor.copyToValid=copyToDiagnostics.valid;
+                            job.stats.gpuInput.remoteTensor.copyToHash=copyToDiagnostics.remoteHash;
+                            job.stats.gpuInput.remoteTensor.copyToFinitePairs=copyToDiagnostics.finitePairs;
+                            job.stats.gpuInput.remoteTensor.copyToReadbackMs=readbackMs;
+                            job.stats.gpuInput.remoteTensor.copyToMaxAbsDiff=copyToDiagnostics.maxAbsDiff;
+                            job.stats.gpuInput.remoteTensor.copyToMeanAbsDiff=copyToDiagnostics.meanAbsDiff;
                             if(job.stats.gpuInput.remoteTensor.valid)
                                 gpuDiagRemoteInputSamples.fetch_add(1,std::memory_order_relaxed);
                         } catch(const std::exception& e) {
@@ -2066,7 +2085,10 @@ public:
                     for(int id=0;id<inferenceWorkerCount;++id) {
                         gpuPreprocessor->selfTest(gpuMtx,id);
                         ovDetector->bindRemote(id,gpuPreprocessor->buffer(id));
-                        std::cout<<"[GPU-INPUT] Remote import and inference smoke test passed for slot "<<id<<std::endl;
+                        std::cout<<"[GPU-INPUT] Remote D3D11 resource identity="<<(ovDetector->remoteD3DResourceMatches(id)?"MATCH":"MISMATCH")
+                            <<" | D3D11Bytes="<<ovDetector->remoteD3DBufferBytes(id)
+                            <<" | OpenCLBytes="<<ovDetector->remoteClBufferBytes(id)<<std::endl;
+                        std::cout<<"[GPU-INPUT] Remote import, explicit D3D11/OpenCL acquire-release synchronization and inference smoke test passed for slot "<<id<<std::endl;
                     }
                     preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
                     std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
@@ -2684,6 +2706,8 @@ public:
                 <<" | ScoreMin/Max="<<scoreMin<<"/"<<scoreMax
                 <<" | OutputHashChanges="<<outputHashChanges.load(std::memory_order_relaxed)
                 <<" | GpuRemoteDiagnostics="<<(gpuRemoteDiagnostics?1:0)
+                <<" | GpuInteropSyncLastMs="<<gpuInteropSyncLastMs.load(std::memory_order_relaxed)
+                <<" | GpuInteropSyncFailures="<<gpuInteropSyncFailures.load(std::memory_order_relaxed)
                 <<" | GpuDiagEvery="<<gpuDiagEvery
                 <<" | GpuDiagDispatchSamples="<<gpuDiagDispatchCount.load(std::memory_order_relaxed)
                 <<" | GpuDiagInputSamples="<<gpuDiagInputSamples.load(std::memory_order_relaxed)
@@ -2707,7 +2731,13 @@ public:
                 <<" | GpuInputCpuHash="<<gpuInputDiagnostics.cpuTensorHash<<std::dec
                 <<" | GpuInputDiagError="<<([&](){std::string v=gpuInputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\t'||c=='\r'||c=='\n')c='_';return v.empty()?std::string("NA"):v;})()
                 <<" | GpuRemoteTensorValid="<<(gpuInputDiagnostics.remoteTensor.valid?1:0)
+                <<" | GpuRemoteTensorMatchesSource="<<(gpuInputDiagnostics.remoteTensor.matchesSource?1:0)
                 <<" | GpuRemoteTensorReadbackMs="<<gpuInputDiagnostics.remoteTensor.readbackMs
+                <<" | GpuRemoteTensorCopyToValid="<<(gpuInputDiagnostics.remoteTensor.copyToValid?1:0)
+                <<" | GpuRemoteTensorCopyToReadbackMs="<<gpuInputDiagnostics.remoteTensor.copyToReadbackMs
+                <<" | GpuRemoteTensorCopyToMaxAbsDiff="<<gpuInputDiagnostics.remoteTensor.copyToMaxAbsDiff
+                <<" | GpuRemoteTensorCopyToMeanAbsDiff="<<gpuInputDiagnostics.remoteTensor.copyToMeanAbsDiff
+                <<" | GpuRemoteTensorCopyToHash="<<std::hex<<gpuInputDiagnostics.remoteTensor.copyToHash<<std::dec
                 <<" | GpuRemoteTensorValues="<<gpuInputDiagnostics.remoteTensor.comparedValues
                 <<" | GpuRemoteTensorFinitePairs="<<gpuInputDiagnostics.remoteTensor.finitePairs
                 <<" | GpuRemoteTensorMaxAbsDiff="<<gpuInputDiagnostics.remoteTensor.maxAbsDiff
