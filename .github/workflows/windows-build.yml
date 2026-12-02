@@ -419,6 +419,7 @@ jobs:
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
       - name: Publish V3.1.9 build and source release assets
+        continue-on-error: true
         if: github.ref == 'refs/heads/v3.1.9-remote-input-sync-fix' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
