@@ -11,7 +11,9 @@
 #include <openvino/runtime/remote_tensor.hpp>
 #include <d3d11.h>
 #include <CL/cl_d3d11.h>
+#include <winrt/base.h>
 #include <memory>
+#include <string>
 #include <functional>
 #include <limits>
 #include <iostream>
