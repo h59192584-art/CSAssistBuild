@@ -282,6 +282,29 @@ public:
         return true;
     }
 
+    // Independent second pattern. No D3D11 staging map before inference.
+    std::vector<float> writeAlternateTestPattern(std::mutex& mu,int id) {
+        constexpr UINT w=17,h=19;
+        std::vector<uint8_t> src(w*h*4);
+        for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){
+            const size_t p=(y*w+x)*4;
+            src[p]=static_cast<uint8_t>(255-x*11);
+            src[p+1]=static_cast<uint8_t>(255-y*13);
+            src[p+2]=static_cast<uint8_t>(255-(x*3+y*7)%256);
+            src[p+3]=255;
+        }
+        auto t=makeTexture(w,h);
+        {std::lock_guard<std::mutex> lk(mu);ctx_->UpdateSubresource(t.get(),0,nullptr,src.data(),w*4,0);}
+        auto view=makeView(t.get());run(t.get(),w,h,id,mu,view.get());
+        std::vector<float> expected(static_cast<size_t>(size_)*size_*3);
+        for(int y=0;y<size_;++y)for(int x=0;x<size_;++x){
+            const size_t p=(static_cast<UINT>(y)*h/size_*w+static_cast<UINT>(x)*w/size_)*4;
+            const size_t i=static_cast<size_t>(y)*size_+x;
+            for(int c=0;c<3;++c)expected[static_cast<size_t>(c)*size_*size_+i]=src[p+2-c]/255.0f;
+        }
+        return expected;
+    }
+
     // Startup-only readback tests channel order, nearest-neighbor coordinates,
     // normalization and buffer layout before enabling the GPU path.
     void selfTest(std::mutex& mu,int id,std::vector<float>* expectedTensorOut=nullptr) {

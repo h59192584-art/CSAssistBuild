@@ -37,6 +37,9 @@ class OpenVinoDetector {
         std::vector<float> inputScratch;
         ov::Tensor hostInput;
         ov::RemoteTensor remoteInput;
+        cl::Buffer bridgeBuffer;
+        ov::RemoteTensor bridgeInput;
+        cl_mem sharedMemory=nullptr;
         bool remoteBound=false;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
@@ -93,7 +96,7 @@ class OpenVinoDetector {
             size_t platformExtensionBytes=0;
             error=clGetPlatformInfo(platform,CL_PLATFORM_EXTENSIONS,0,nullptr,&platformExtensionBytes);
             if(error==CL_SUCCESS&&platformExtensionBytes>0) {
-                std::string platformExtensions(platformExtensionBytes,'\\0');
+                std::string platformExtensions(platformExtensionBytes,'\0');
                 error=clGetPlatformInfo(platform,CL_PLATFORM_EXTENSIONS,platformExtensionBytes,
                     platformExtensions.data(),nullptr);
                 hasD3D11Sharing=error==CL_SUCCESS&&
@@ -344,102 +347,80 @@ public:
         }
         worker.inferStart=clock::now();
     }
-    void bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput) {
-        if(!buffer)throw std::runtime_error("Cannot bind an empty D3D11 input buffer");
-        auto& worker=workers_.at(id);
-        auto& request=requests_.at(id);
-        if(expectedInput.size()!=worker.hostInput.get_size())
-            throw std::runtime_error("RemoteTensor startup reference size does not match the model input");
-        // Import the exact D3D11 buffer through the OpenVINO D3DContext.
+    // Explicit GPU-only resource handoff; each request owns its destination.
+    void transferRemoteInput(int id) {
+        auto& w=workers_.at(id);
+        cl_mem src=w.sharedMemory,dst=w.bridgeBuffer();
+        if(!src||!dst||!remoteReadbackQueue_)throw std::runtime_error("GPU bridge not initialized");
+        const size_t bytes=w.hostInput.get_size()*sizeof(float);
+        const cl_int acquired=acquireD3D11Objects_(remoteReadbackQueue_,1,&src,0,nullptr,nullptr);
+        if(acquired!=CL_SUCCESS)throw std::runtime_error("GPU bridge acquire: "+openClErrorText(acquired));
+        const cl_int copied=clEnqueueCopyBuffer(remoteReadbackQueue_,src,dst,0,0,bytes,0,nullptr,nullptr);
+        const cl_int released=releaseD3D11Objects_(remoteReadbackQueue_,1,&src,0,nullptr,nullptr);
+        const cl_int finished=clFinish(remoteReadbackQueue_);
+        if(copied!=CL_SUCCESS||released!=CL_SUCCESS||finished!=CL_SUCCESS)
+            throw std::runtime_error("GPU bridge copy/release/finish: "+std::to_string(copied)+"/"+std::to_string(released)+"/"+std::to_string(finished));
+    }
+    uint64_t bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput) {
+        if(!buffer)throw std::runtime_error("Empty D3D11 input buffer");
+        auto& w=workers_.at(id);
+        if(!remoteReadbackQueue_)initializeD3D11Readback();
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
-        worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),buffer);
-        if(worker.remoteInput.get_element_type()!=ov::element::f32||
-           worker.remoteInput.get_shape()!=worker.hostInput.get_shape()||
-           worker.remoteInput.get_size()!=worker.hostInput.get_size())
-            throw std::runtime_error("Imported RemoteTensor metadata does not match the model input");
-        request.set_input_tensor(worker.remoteInput);
-        worker.remoteBound=true;
+        w.remoteInput=context.create_tensor(ov::element::f32,w.hostInput.get_shape(),buffer);
+        w.sharedMemory=w.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>().get();
+        if(!w.sharedMemory)throw std::runtime_error("GPU bridge imported memory empty");
+        const size_t bytes=w.hostInput.get_size()*sizeof(float);
+        size_t actual=0;
+        cl_int error=clGetMemObjectInfo(w.sharedMemory,CL_MEM_SIZE,sizeof(actual),&actual,nullptr);
+        if(error!=CL_SUCCESS||actual!=bytes)throw std::runtime_error("GPU bridge source size mismatch");
+        ID3D11Resource* imported=nullptr;
+        error=clGetMemObjectInfo(w.sharedMemory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(imported),&imported,nullptr);
+        if(error!=CL_SUCCESS||!sameD3D11Identity(imported,buffer))throw std::runtime_error("GPU bridge resource identity mismatch");
+        cl_mem allocation=clCreateBuffer(sharedClContext_,CL_MEM_READ_WRITE,bytes,nullptr,&error);
+        if(error!=CL_SUCCESS||!allocation)throw std::runtime_error("GPU bridge allocation: "+openClErrorText(error));
+        w.bridgeBuffer=cl::Buffer(allocation,false);
+        auto clContext=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
+        w.bridgeInput=clContext.create_tensor(ov::element::f32,w.hostInput.get_shape(),allocation);
+        return validateRemoteInput(id,expectedInput);
+    }
+    uint64_t validateRemoteInput(int id,const std::vector<float>& expectedInput) {
+        auto& w=workers_.at(id);auto& request=requests_.at(id);
+        if(expectedInput.size()!=w.hostInput.get_size())throw std::runtime_error("GPU bridge reference size mismatch");
         try {
-            double readbackMs=-1.0;
-            const auto importedInput=copyRemoteInput(id,buffer,&readbackMs);
-            const auto inputCheck=compareGpuRemoteTensorInput(importedInput,expectedInput,readbackMs);
-            if(!inputCheck.valid||!inputCheck.matches) {
-                throw std::runtime_error("RemoteTensor startup input validation failed: "+inputCheck.error+
-                    " | max_abs_diff="+std::to_string(inputCheck.maxAbsDiff)+
-                    " | mean_abs_diff="+std::to_string(inputCheck.meanAbsDiff)+
-                    " | remote_hash="+std::to_string(inputCheck.remoteHash)+
-                    " | source_hash="+std::to_string(inputCheck.sourceHash));
-            }
+            YoloRunStats stats;
+            prepareRemote(id,std::chrono::steady_clock::now(),stats);
             request.infer();
             const auto remoteOutput=copyOutput(id);
-            request.set_input_tensor(worker.hostInput);
-            worker.remoteBound=false;
-            std::copy(expectedInput.begin(),expectedInput.end(),worker.hostInput.data<float>());
-            request.infer();
-            const auto hostOutput=copyOutput(id);
-            const auto outputCheck=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
-            if(!outputCheck.valid||!outputCheck.matches) {
-                throw std::runtime_error("RemoteTensor startup inference comparison failed: "+outputCheck.error+
-                    " | max_abs_diff="+std::to_string(outputCheck.maxAbsDiff)+
-                    " | mean_abs_diff="+std::to_string(outputCheck.meanAbsDiff));
-            }
-            std::cout<<"[GPU-INPUT] Remote import and same-input inference validation passed for slot "<<id
-                     <<" | input_max_diff="<<inputCheck.maxAbsDiff
-                     <<" | output_max_diff="<<outputCheck.maxAbsDiff
-                     <<" | readback_ms="<<readbackMs<<std::endl;
-        } catch(...) {
+            double readbackMs=-1.0;
+            const auto input=copyRemoteInput(id,nullptr,&readbackMs);
+            const auto check=compareGpuRemoteTensorInput(input,expectedInput,readbackMs);
+            if(!check.valid||!check.matches)throw std::runtime_error("GPU bridge input mismatch: "+check.error+" max="+std::to_string(check.maxAbsDiff));
             releaseRemoteBinding(id);
-            throw;
-        }
+            std::copy(input.begin(),input.end(),w.hostInput.data<float>());
+            request.infer();
+            const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,copyOutput(id));
+            if(!comparison.valid||!comparison.matches)throw std::runtime_error("GPU bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
+            std::cout<<"[GPU-INPUT] GPU bridge startup pattern passed | slot="<<id<<" | input_hash="<<std::hex<<check.remoteHash<<" | output_hash="<<comparison.remoteHash<<std::dec<<std::endl;
+            return comparison.remoteHash;
+        }catch(...){releaseRemoteBinding(id);throw;}
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
-        auto& worker=workers_.at(id);worker.prepStart=start;
-        // Always explicitly bind on the remote path after D3D11 completion.
-        requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;
-        worker.inferStart=std::chrono::steady_clock::now();
-        stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
+        auto& w=workers_.at(id);w.prepStart=start;
+        transferRemoteInput(id);
+        requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;
+        w.inferStart=std::chrono::steady_clock::now();
+        stats.inputMean=stats.inputMax=-1.0f;
     }
     std::vector<float> copyRemoteInput(int id,ID3D11Buffer* expectedBuffer=nullptr,double* elapsedMs=nullptr) {
-        using clock=std::chrono::steady_clock;
-        const auto started=clock::now();
-        auto& worker=workers_.at(id);
-        const auto& remote=worker.remoteInput;
-        if(remote.get_element_type()!=ov::element::f32||
-           remote.get_shape()!=worker.hostInput.get_shape()||
-           remote.get_size()!=worker.hostInput.get_size())
-            throw std::runtime_error("Remote input tensor type/shape/size does not match the OpenVINO host input");
-        if(!remoteReadbackQueue_)initializeD3D11Readback();
-        if(!remoteReadbackQueue_||!acquireD3D11Objects_||!releaseD3D11Objects_)
-            throw std::runtime_error("Explicit D3D11/OpenCL readback was not initialized");
-        auto d3dBufferTensor=remote.as<ov::intel_gpu::ocl::D3DBufferTensor>();
-        cl_mem memory=d3dBufferTensor.get();
-        if(!memory)throw std::runtime_error("RemoteTensor exposes an empty OpenCL memory handle");
-        size_t actualBytes=0;
-        cl_int error=clGetMemObjectInfo(memory,CL_MEM_SIZE,sizeof(actualBytes),&actualBytes,nullptr);
-        if(error!=CL_SUCCESS)throw std::runtime_error("Cannot query imported OpenCL buffer size: "+openClErrorText(error));
-        const size_t expectedBytes=remote.get_size()*sizeof(float);
-        if(actualBytes!=expectedBytes)
-            throw std::runtime_error("Imported OpenCL buffer byte size does not match the FP32 tensor shape");
-        if(expectedBuffer) {
-            ID3D11Resource* importedResource=nullptr;
-            error=clGetMemObjectInfo(memory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(importedResource),&importedResource,nullptr);
-            if(error!=CL_SUCCESS||!sameD3D11Identity(importedResource,expectedBuffer))
-                throw std::runtime_error("OpenCL RemoteTensor does not reference the exact D3D11 input buffer");
+        using clock=std::chrono::steady_clock;const auto started=clock::now();auto& w=workers_.at(id);
+        if(expectedBuffer){
+            ID3D11Resource* imported=nullptr;
+            const cl_int status=clGetMemObjectInfo(w.sharedMemory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(imported),&imported,nullptr);
+            if(status!=CL_SUCCESS||!sameD3D11Identity(imported,expectedBuffer))throw std::runtime_error("GPU bridge source identity mismatch");
         }
-        std::vector<float> values(remote.get_size());
-        error=acquireD3D11Objects_(remoteReadbackQueue_,1,&memory,0,nullptr,nullptr);
-        if(error!=CL_SUCCESS)
-            throw std::runtime_error("Cannot acquire D3D11 input buffer for OpenCL readback: "+openClErrorText(error));
-        const cl_int readError=clEnqueueReadBuffer(remoteReadbackQueue_,memory,CL_TRUE,0,expectedBytes,
-            values.data(),0,nullptr,nullptr);
-        const cl_int releaseError=releaseD3D11Objects_(remoteReadbackQueue_,1,&memory,0,nullptr,nullptr);
-        const cl_int finishError=clFinish(remoteReadbackQueue_);
-        if(readError!=CL_SUCCESS)
-            throw std::runtime_error("OpenCL readback of imported D3D11 input buffer failed: "+openClErrorText(readError));
-        if(releaseError!=CL_SUCCESS)
-            throw std::runtime_error("Cannot release D3D11 input buffer after OpenCL readback: "+openClErrorText(releaseError));
-        if(finishError!=CL_SUCCESS)
-            throw std::runtime_error("OpenCL readback queue completion failed: "+openClErrorText(finishError));
+        std::vector<float> values(w.hostInput.get_size());
+        const cl_int error=clEnqueueReadBuffer(remoteReadbackQueue_,w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
+        if(error!=CL_SUCCESS)throw std::runtime_error("GPU bridge readback: "+openClErrorText(error));
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;
     }

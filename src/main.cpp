@@ -290,7 +290,8 @@ class Engine {
     std::string gpuSyncPreference="auto";
     bool preferDxgiOutput1=true;
     std::atomic<bool> usingDxgiOutput1{false};
-    std::atomic<double> gpuSyncWaitLastMs{-1.0};
+    std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuBridgeCopyBindLastMs{-1.0};
+    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
@@ -1600,7 +1601,11 @@ class Engine {
                             }
                         }
                     }
-                    ovDetector->prepareRemote(id,now,job.stats);
+                    const auto bridgeStart=Clock::now();
+                    try {ovDetector->prepareRemote(id,now,job.stats);}
+                    catch(...){++gpuBridgeFailures;throw;}
+                    gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bridgeStart).count(),std::memory_order_relaxed);
+                    ++gpuBridgeCopies;
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
@@ -2095,9 +2100,13 @@ public:
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             std::vector<float> expectedInput;
                             gpuPreprocessor->selfTest(gpuMtx,id,&expectedInput);
-                            ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput);
+                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput);
+                            const auto alternate=gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id);
+                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate);
+                            if(firstHash==secondHash)throw std::runtime_error("GPU bridge startup output unchanged across independent patterns");
+                            std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
                         }
-                        preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
+                        preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
                         std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
                         gpuPathEnabled.store(true,std::memory_order_release);
                         std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
@@ -2696,6 +2705,9 @@ public:
                 <<" | GpuSrvCreates="<<gpuSrvCreates.load()
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
+                <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
+                <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
                 <<" | AsyncWakeMode="<<(callbackPipeline?(splitAsyncWake?"SPLIT":"LEGACY"):"OFF")
                 <<" | AsyncDispatchPriority="<<asyncDispatchPriority.load()
                 <<" | AsyncCompletionPriority="<<asyncCompletionPriority.load()
@@ -3754,7 +3766,7 @@ int wmain(int argc,wchar_t** argv) {
                 throw std::runtime_error("GPU diagnostics require --ov-remote, OpenVINO GPU, FP32 input, event dispatch and WGC/DXGI");
             fixedReadOnly=true;
             noPreview=true;
-            std::cout<<"[GPU-DIAG] Enabled sampled D3D11 input readback, OpenVINO RemoteTensor::copy_to validation and same-frame HOST/GPU output comparison; fixed read-only is forced."<<std::endl;
+            std::cout<<"[GPU-DIAG] Deep sampled readback and same-frame HOST comparison; isolated read-only diagnostic session. Normal sessions retain lightweight PERF logs."<<std::endl;
         }
         if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
             throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
@@ -3907,7 +3919,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.6] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.10] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

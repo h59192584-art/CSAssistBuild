@@ -1,3 +1,7 @@
+# CSAssist V3.1.10 — GPU bridge freshness and normal sessions
+
+Each request owns a persistent OpenCL GPU buffer. D3D11 acquire/copy/release is explicit on every frame, with no CPU pixel readback in the regular inference path. This is GPU-to-GPU copying, not literal zero-copy. Startup tests two different patterns, comparing the device input and inference against HOST. Deep diagnostic sessions remain separate. Normal GUI sessions retain the existing device configuration and lightweight PERF logs. See V3.1.10-Guide.md.
+
 # CSAssist V3.1.9 — verified OpenVINO RemoteTensor input and fail-closed fallback
 
 V3.1.9 addresses the false-positive validation in V3.1.8. Startup now preserves the exact non-zero FP32 tensor produced by the D3D11 shader, verifies that the OpenVINO D3D buffer handle refers to the same COM resource, and reads the imported buffer through the shared OpenCL context using explicit D3D11 acquire/read/release synchronization. It compares every element against the D3D11 reference (1e-6 tolerance), then runs the same tensor through RemoteTensor and HOST input paths and compares their outputs (1e-3 tolerance). A failed check disables only the RemoteTensor path and falls back to OpenVINO GPU host input; it does not silently run on unverified remote data or switch to DirectML. Runtime sampled diagnostics use the same explicit interop readback and fail closed on a mismatch. See V3.1.9-Guide.md. Windows CI validates compilation and regression tests; actual Intel Arc B580 driver behavior still requires a hardware run.
