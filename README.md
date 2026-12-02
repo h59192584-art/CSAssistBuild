@@ -1,3 +1,7 @@
+# CSAssist V3.1.8 — OpenVINO RemoteTensor input validation
+
+Adds sampled ov::RemoteTensor::copy_to() readback after D3D11 preprocessing and before inference. The imported OpenVINO tensor is compared element-by-element with the exact D3D11 NCHW buffer, with hashes, finite-value counts, readback duration and numerical error logged alongside the existing HOST/GPU output comparison. Readback runs only on sampled fixed-read-only diagnostic frames; normal inference is unchanged. See V3.1.8-Guide.md. CI validates the comparison math and Windows build; Intel Arc RemoteTensor behavior still requires a hardware run.
+
 # CSAssist V3.1.7 — GPU Remote diagnostic and paired host comparison
 
 Adds opt-in sampled diagnostics for the OpenVINO D3D11 Remote Tensor path. It reads back the exact captured BGRA ROI and GPU-generated NCHW tensor on sampled frames, compares GPU preprocessing with the CPU reference, then runs a same-frame OpenVINO host-input comparison after the remote result completes. The diagnostic mode forces fixed read-only operation and disables preview so it cannot send device output or create the usual CPU preview sidecar. See the V3.1.7 guide. Start it with Host/Run_GPU_Remote_Diagnostic.bat. CI validates the readback/self-comparison path on D3D11 WARP and the output-comparison math; Intel Arc runtime behavior still requires a hardware run.
