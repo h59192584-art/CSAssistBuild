@@ -276,14 +276,17 @@ public:
         // Validate remote import with a completed, initialized GPU buffer.
         requests_.at(id).infer();
         worker.remoteBound=true;
-        if(!reuseBindings_){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}
+        releaseRemoteBinding(id);
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& worker=workers_.at(id);worker.prepStart=start;
-        if(!reuseBindings_||!worker.remoteBound){requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;}
+        // Always explicitly bind on the remote path after D3D11 completion.
+        requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;
         worker.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
     }
+    void runBoundRemote(int id){if(!workers_.at(id).remoteBound)throw std::runtime_error("Remote tensor not bound");requests_.at(id).infer();}
+    void releaseRemoteBinding(int id){auto& worker=workers_.at(id);if(worker.remoteBound){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}}
     void submit(int id,std::function<void(std::exception_ptr)> cb) {
         auto& req=requests_.at(id);req.set_callback(std::move(cb));req.start_async();
     }

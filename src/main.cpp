@@ -300,6 +300,8 @@ class Engine {
     AsyncWakeChannels asyncWake;
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
+    bool remoteCallback=false;
+    std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
     void wakeAsyncDispatch(){asyncWake.notifyDispatch(splitAsyncWake);}
@@ -1552,17 +1554,30 @@ class Engine {
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
                 if(job.gpu){
+                    ++gpuPrepStarted;
                     const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get(),&job.gpuMutexWait,&job.gpuSubmit,&job.gpuShader);
                     job.gpuSyncWait=wait;
                     gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
+                    ++gpuPrepFinished;
                     ovDetector->prepareRemote(id,now,job.stats);
                 }
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
                 const auto submitStart=Clock::now();
+                if(job.gpu&&!remoteCallback){
+                    // Use the same RemoteTensor but do not depend on driver callback delivery.
+                    ++gpuInferStarted;
+                    ovDetector->runBoundRemote(id);
+                    ++gpuInferReturned;
+                    const auto finished=Clock::now();
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.submitCall=-1;j.completed=finished;j.complete=true;j.submitted=true;}
+                    wakeAsyncCompletion();
+                    continue;
+                }
+                if(job.gpu)++gpuInferStarted;
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
                     const auto entered=Clock::now();
-                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.error=error;j.completed=Clock::now();j.callbackLockWait=std::chrono::duration<double,std::milli>(j.completed-entered).count();j.complete=true;}
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];if(j.gpu)++gpuInferReturned;j.error=error;j.completed=Clock::now();j.callbackLockWait=std::chrono::duration<double,std::milli>(j.completed-entered).count();j.complete=true;}
                     wakeAsyncCompletion();
                 });
                 const double callMs=std::chrono::duration<double,std::milli>(Clock::now()-submitStart).count();
@@ -1592,9 +1607,13 @@ class Engine {
             try {
                 const auto completionAwake=Clock::now();
                 // The callback already signaled completion; wait here only drains the callback itself.
-                ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
+                auto& job=asyncJobs[id];
+                if(!job.gpu||remoteCallback)ovDetector->wait(id);
+                if(job.error)std::rethrow_exception(job.error);
                 const double callbackWake=std::chrono::duration<double,std::milli>(completionAwake-job.completed).count();
-                auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
+                auto results=ovDetector->decode(id,job.stats,job.completed);
+                if(!job.gpu||remoteCallback)++callbackCompleted;
+                if(job.gpu){ovDetector->releaseRemoteBinding(id);++gpuCompleted;}
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
                     job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
@@ -1920,6 +1939,7 @@ public:
     void setGpuCaptureOptions(const std::string& sync,bool modernDxgi){gpuSyncPreference=sync;preferDxgiOutput1=modernDxgi;}
     void setAsyncScheduling(bool split,bool aboveNormal){splitAsyncWake=split;asyncAboveNormal=aboveNormal;}
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
+    void setRemoteExecution(bool callback){remoteCallback=callback;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1941,6 +1961,11 @@ public:
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
+        if(ovRemote){
+            auto protection=ctx.try_as<ID3D11Multithread>();
+            if(protection){protection->SetMultithreadProtected(TRUE);std::cout<<"[GPU-INPUT] D3D11 multithread protection="<<(protection->GetMultithreadProtected()?1:0)<<std::endl;}
+            else std::cout<<"[GPU-INPUT] D3D11 multithread protection unavailable"<<std::endl;
+        }
         if(preferOpenVino&&!forceCpu) {
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
@@ -1954,14 +1979,17 @@ public:
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
                 if(ovRemote) {
-                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,gpuSyncPreference,reuseGpuState,gpuTimestampProfile);
+                    // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
+                    const std::string sync=(!remoteCallback&&gpuSyncPreference=="auto")?"query":gpuSyncPreference;
+                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
                     gpuFramePool.reserve(4);
                     for(int id=0;id<inferenceWorkerCount;++id) {
                         gpuPreprocessor->selfTest(gpuMtx,id);
                         ovDetector->bindRemote(id,gpuPreprocessor->buffer(id));
+                        std::cout<<"[GPU-INPUT] Remote import and inference smoke test passed for slot "<<id<<std::endl;
                     }
                     preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
-                    std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | persistent per-texture SRV"<<std::endl;
+                    std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
                     gpuPathEnabled.store(true,std::memory_order_release);
                     std::cout<<"[GPU-INPUT] Ready: remote inference input; CPU preview/reticle copies only when requested"<<std::endl;
                 }
@@ -2526,6 +2554,11 @@ public:
                 <<" | GpuInputReady="<<(gpuPathEnabled.load()?1:0)
                 <<" | GpuInputFrames="<<gpuFrames.load()
                 <<" | GpuInputCompleted="<<gpuCompleted.load()
+                <<" | GpuRemoteExecution="<<(gpuPathEnabled.load()?(remoteCallback?"CALLBACK":"SYNC"):"OFF")
+                <<" | GpuPrepStarted="<<gpuPrepStarted.load()
+                <<" | GpuPrepFinished="<<gpuPrepFinished.load()
+                <<" | GpuInferStarted="<<gpuInferStarted.load()
+                <<" | GpuInferReturned="<<gpuInferReturned.load()
                 <<" | GpuPoolDrops="<<gpuPoolDrops.load()
                 <<" | GpuSrvCreates="<<gpuSrvCreates.load()
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
@@ -3346,7 +3379,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
-        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -3475,6 +3508,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
+            else if(a==L"--remote-execution"&&i+1<argc){auto mode=lowerWide(argv[++i]);if(mode!=L"sync"&&mode!=L"callback")throw std::runtime_error("--remote-execution must be sync or callback");remoteCallback=mode==L"callback";}
             else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
             else if(a==L"--async-wake"&&i+1<argc){asyncWakePreference=lowerWide(argv[++i]);if(asyncWakePreference!=L"split"&&asyncWakePreference!=L"legacy")throw std::runtime_error("--async-wake must be split or legacy");}
@@ -3632,6 +3666,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
         e.setAsyncScheduling(asyncWakePreference==L"split",asyncPriorityPreference==L"above-normal");
         e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
+        e.setRemoteExecution(remoteCallback);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -3665,7 +3700,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.5] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.6] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

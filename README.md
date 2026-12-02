@@ -1,3 +1,7 @@
+# CSAssist V3.1.6 — remote input compatibility
+
+Remote input defaults to explicit per-frame binding and synchronous execution; callback mode remains optional. See V3.1.6-Guide.md. Intel Arc hardware verification pending.
+
 # CSAssist V3.1.5 — GPU state reuse and diagnostic timing
 
 Adds optional D3D11 timestamp and OpenVINO operation profiling, capture lock/Flush and GPU submission timing, and reusable constant/input binding state. Hardware latency has not been established. See [V3.1.5 guide](V3.1.5-Guide.md).
