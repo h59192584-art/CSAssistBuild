@@ -9,10 +9,11 @@
 #include <vector>
 
 struct GpuRemoteTensorInputDiagnostics {
-    bool valid=false;
-    uint64_t comparedValues=0,finitePairs=0,remoteHash=0,sourceHash=0;
+    bool valid=false,matchesSource=false,copyToValid=false;
+    uint64_t comparedValues=0,finitePairs=0,remoteHash=0,sourceHash=0,copyToHash=0,copyToFinitePairs=0;
     uint64_t nonFinitePairs=0,remoteNonFinite=0,sourceNonFinite=0;
-    double readbackMs=-1.0;
+    double readbackMs=-1.0,copyToReadbackMs=-1.0;
+    double copyToMaxAbsDiff=-1.0,copyToMeanAbsDiff=-1.0;
     double remoteMean=-1.0,remoteMin=-1.0,remoteMax=-1.0,remoteStdDev=-1.0;
     double maxAbsDiff=-1.0,meanAbsDiff=-1.0,rmsDiff=-1.0;
     std::string error;
@@ -101,6 +102,7 @@ inline GpuRemoteTensorInputDiagnostics compareGpuRemoteTensorInput(
         result.meanAbsDiff=diffSum/static_cast<double>(result.finitePairs);
         result.rmsDiff=std::sqrt(diffSquares/static_cast<double>(result.finitePairs));
         result.valid=true;
+        result.matchesSource=result.maxAbsDiff<=1.0e-4;
     } else {
         result.error="remote_tensor_has_no_finite_pairs";
     }
