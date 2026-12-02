@@ -42,6 +42,7 @@ struct YoloRunStats {
     double preprocessMs=0;
     double inferenceMs=0;
     double postprocessMs=0;
+    double ovProfileSumMs=-1,ovProfileNodes=-1,ovProfileReadMs=-1;
     float frameAgeMs=0;
     float topScore=0;
     float inputMean=0;

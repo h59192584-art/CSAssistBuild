@@ -24,6 +24,8 @@ class GpuPreprocessor {
     int size_;
     winrt::com_ptr<ID3D11ComputeShader> shader_;
     winrt::com_ptr<ID3D11Buffer> constants_;
+    UINT cachedWidth_=0,cachedHeight_=0;
+    bool cacheConstants_=true,profileGpu_=false;
     winrt::com_ptr<ID3D11DeviceContext4> fenceContext_;
     winrt::com_ptr<ID3D11Fence> fence_;
     UINT64 fenceValue_=0; // protected by immediateMutex
@@ -39,6 +41,7 @@ class GpuPreprocessor {
         winrt::com_ptr<ID3D11UnorderedAccessView> uav;
         winrt::com_ptr<ID3D11Query> query;
         EventHandle ready;
+        winrt::com_ptr<ID3D11Query> disjoint,tsBegin,tsEnd;
     };
     std::array<Slot,2> slots_;
     static constexpr char source_[]=R"HLSL(
@@ -55,7 +58,7 @@ cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unu
 }
 )HLSL";
 public:
-    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto"):dev_(d),ctx_(c),size_(side) {
+    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu) {
         if(!d||!c||requests<1||requests>2)throw std::runtime_error("Invalid GPU preprocessor device or request count");
         winrt::com_ptr<ID3DBlob> code,errors;
         HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
@@ -71,6 +74,7 @@ public:
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=DXGI_FORMAT_R32_FLOAT;ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;ud.Buffer.NumElements=static_cast<UINT>(size_*size_*3);
             winrt::check_hresult(dev_->CreateUnorderedAccessView(s.buffer.get(),&ud,s.uav.put()));
             D3D11_QUERY_DESC q{};q.Query=D3D11_QUERY_EVENT;winrt::check_hresult(dev_->CreateQuery(&q,s.query.put()));
+            if(profileGpu_){q.Query=D3D11_QUERY_TIMESTAMP_DISJOINT;winrt::check_hresult(dev_->CreateQuery(&q,s.disjoint.put()));q.Query=D3D11_QUERY_TIMESTAMP;winrt::check_hresult(dev_->CreateQuery(&q,s.tsBegin.put()));winrt::check_hresult(dev_->CreateQuery(&q,s.tsEnd.put()));}
         }
         if(syncMode!="auto"&&syncMode!="query"&&syncMode!="fence")throw std::invalid_argument("Unknown GPU sync mode");
         if(syncMode!="query") {
@@ -95,29 +99,46 @@ public:
         winrt::check_hresult(dev_->CreateShaderResourceView(texture,nullptr,view.put()));return view;
     }
     // Returns host-observed wait duration after submission, not GPU execution time.
-    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,double* mutexWaitMs=nullptr) {
+    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,double* mutexWaitMs=nullptr,double* submitMs=nullptr,double* shaderMs=nullptr) {
         auto& s=slots_.at(id);UINT64 signalValue=0;
+        if(shaderMs)*shaderMs=-1;
         const auto lockStart=clock::now();
+        clock::time_point submitStart{};
         {
             std::lock_guard<std::mutex> lk(immediateMutex);
-            if(mutexWaitMs)*mutexWaitMs=std::chrono::duration<double,std::milli>(clock::now()-lockStart).count();
+            submitStart=clock::now();
+            if(mutexWaitMs)*mutexWaitMs=std::chrono::duration<double,std::milli>(submitStart-lockStart).count();
             winrt::com_ptr<ID3D11ShaderResourceView> temporary;
             if(!cachedView){temporary=makeView(texture);cachedView=temporary.get();}
             const UINT dims[4]={w,h,static_cast<UINT>(size_),0};
-            ctx_->UpdateSubresource(constants_.get(),0,nullptr,dims,0,0);
+            if(!cacheConstants_||cachedWidth_!=w||cachedHeight_!=h){ctx_->UpdateSubresource(constants_.get(),0,nullptr,dims,0,0);cachedWidth_=w;cachedHeight_=h;}
             ID3D11Buffer* cb=constants_.get();ID3D11ShaderResourceView* srv=cachedView;ID3D11UnorderedAccessView* uav=s.uav.get();
             ctx_->CSSetShader(shader_.get(),nullptr,0);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+            if(profileGpu_){ctx_->Begin(s.disjoint.get());ctx_->End(s.tsBegin.get());}
             ctx_->Dispatch((size_+7)/8,(size_+7)/8,1);
+            if(profileGpu_){ctx_->End(s.tsEnd.get());ctx_->End(s.disjoint.get());}
             srv=nullptr;uav=nullptr;cb=nullptr;ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShader(nullptr,nullptr,0);
             if(fence_){signalValue=++fenceValue_;winrt::check_hresult(fenceContext_->Signal(fence_.get(),signalValue));}
             else ctx_->End(s.query.get());
             // Keep explicit submission: remote OpenCL import must see completed writes.
             ctx_->Flush();
+            if(submitMs)*submitMs=std::chrono::duration<double,std::milli>(clock::now()-submitStart).count();
         }
         // Explicit GPU completion before handing the shared buffer to OpenCL.
         // No CPU pixel map or upload on the inference path.
         const auto waitStart=clock::now();
-        const auto elapsed=[&]{return std::chrono::duration<double,std::milli>(clock::now()-waitStart).count();};
+        const auto elapsed=[&]{
+            const double wait=std::chrono::duration<double,std::milli>(clock::now()-waitStart).count();
+            if(profileGpu_&&shaderMs){
+                std::lock_guard<std::mutex> lk(immediateMutex);
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};UINT64 b=0,e=0;
+                if(ctx_->GetData(s.disjoint.get(),&d,sizeof(d),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&!d.Disjoint&&d.Frequency&&
+                   ctx_->GetData(s.tsBegin.get(),&b,sizeof(b),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&
+                   ctx_->GetData(s.tsEnd.get(),&e,sizeof(e),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&e>=b)
+                    *shaderMs=1000.0*static_cast<double>(e-b)/static_cast<double>(d.Frequency);
+            }
+            return wait;
+        };
         if(fence_) {
             auto completed=fence_->GetCompletedValue();
             if(completed==UINT64_MAX)throw std::runtime_error("D3D11 fence device removed");

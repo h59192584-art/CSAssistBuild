@@ -274,6 +274,7 @@ class Engine {
         double dispatchWaitMs;
         double resultAgeMs;
         double gpuMutexWaitMs=-1,gpuSyncWaitMs=-1,callbackWakeMs=-1,callbackLockMs=-1,submitCallMs=-1;
+        double captureLockMs=-1,captureFlushMs=-1,gpuSubmitMs=-1,gpuShaderMs=-1,ovProfileSumMs=-1,ovProfileNodes=-1,ovProfileReadMs=-1;
     };
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
@@ -298,6 +299,7 @@ class Engine {
     std::mutex inferenceMtx;
     AsyncWakeChannels asyncWake;
     bool splitAsyncWake=true,asyncAboveNormal=false;
+    bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
     void wakeAsyncDispatch(){asyncWake.notifyDispatch(splitAsyncWake);}
@@ -306,7 +308,7 @@ class Engine {
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
-    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;};
+    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;double captureLockMs=-1,captureFlushMs=-1;};
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
@@ -321,7 +323,7 @@ class Engine {
         Clock::time_point captured{},dispatched{},completed{};
         YoloRunStats stats{};
         double dispatchWait=0;
-        double gpuMutexWait=-1,gpuSyncWait=-1,callbackLockWait=-1,submitCall=-1;
+        double gpuMutexWait=-1,gpuSyncWait=-1,callbackLockWait=-1,submitCall=-1,gpuSubmit=-1,gpuShader=-1;
         std::exception_ptr error;
     };
     std::array<AsyncJob,2> asyncJobs{};
@@ -1170,7 +1172,8 @@ class Engine {
     void publishResult(std::vector<YoloDetection> results,const YoloRunStats& stats,
         const std::shared_ptr<const std::vector<uint8_t>>& framePixels,int frameW,int frameH,
         Clock::time_point capturedAt,Clock::time_point done,double dispatchWaitMs,
-        double gpuMutexWaitMs=-1,double gpuSyncWaitMs=-1,double callbackWakeMs=-1,double callbackLockMs=-1,double submitCallMs=-1) {
+        double gpuMutexWaitMs=-1,double gpuSyncWaitMs=-1,double callbackWakeMs=-1,double callbackLockMs=-1,double submitCallMs=-1,
+        double captureLockMs=-1,double captureFlushMs=-1,double gpuSubmitMs=-1,double gpuShaderMs=-1) {
         using clock=Clock;
         std::lock_guard<std::mutex> publishLock(resultMtx);
         if(stopping.load(std::memory_order_acquire))return;
@@ -1261,7 +1264,7 @@ class Engine {
                     }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
-                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge,gpuMutexWaitMs,gpuSyncWaitMs,callbackWakeMs,callbackLockMs,submitCallMs});
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge,gpuMutexWaitMs,gpuSyncWaitMs,callbackWakeMs,callbackLockMs,submitCallMs,captureLockMs,captureFlushMs,gpuSubmitMs,gpuShaderMs,stats.ovProfileSumMs,stats.ovProfileNodes,stats.ovProfileReadMs});
                     if(reportSamples.size()<4096)reportSamples.push_back(inferenceRunSamples.back());else reportOverflow=true;
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
@@ -1483,8 +1486,10 @@ class Engine {
     bool enqueueGpuFrame(ID3D11Texture2D* src,UINT w,UINT h,int x,int y,Clock::time_point captured) {
         if(stopping.load()||!allowInferenceDispatch())return true;
         std::shared_ptr<GpuFrame> out;
+        const auto captureLockStart=Clock::now();
         {
             std::lock_guard<std::mutex> lock(gpuMtx);
+            const double captureLock=std::chrono::duration<double,std::milli>(Clock::now()-captureLockStart).count();
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
@@ -1495,7 +1500,8 @@ class Engine {
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
             ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
             // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
-            ctx->Flush();
+            const auto flushStart=Clock::now();ctx->Flush();
+            out->captureLockMs=captureLock;out->captureFlushMs=std::chrono::duration<double,std::milli>(Clock::now()-flushStart).count();
         }
         const auto now=Clock::now();
         {
@@ -1546,7 +1552,7 @@ class Engine {
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
                 if(job.gpu){
-                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get(),&job.gpuMutexWait);
+                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get(),&job.gpuMutexWait,&job.gpuSubmit,&job.gpuShader);
                     job.gpuSyncWait=wait;
                     gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
                     ovDetector->prepareRemote(id,now,job.stats);
@@ -1589,7 +1595,8 @@ class Engine {
                 ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
                 const double callbackWake=std::chrono::duration<double,std::milli>(completionAwake-job.completed).count();
                 auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
-                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall);
+                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
+                    job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
             wakeAsyncDispatch();
@@ -1912,6 +1919,7 @@ public:
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
     void setGpuCaptureOptions(const std::string& sync,bool modernDxgi){gpuSyncPreference=sync;preferDxgiOutput1=modernDxgi;}
     void setAsyncScheduling(bool split,bool aboveNormal){splitAsyncWake=split;asyncAboveNormal=aboveNormal;}
+    void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1939,14 +1947,14 @@ public:
                 auto native=std::make_unique<OpenVinoDetector>();
                 // The legacy host input path is the default; GPU input is explicit.
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,ovRemote?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,ovRemote?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
                 if(ovRemote) {
-                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,gpuSyncPreference);
+                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,gpuSyncPreference,reuseGpuState,gpuTimestampProfile);
                     gpuFramePool.reserve(4);
                     for(int id=0;id<inferenceWorkerCount;++id) {
                         gpuPreprocessor->selfTest(gpuMtx,id);
@@ -2382,6 +2390,7 @@ public:
             const double windowFps=windowMs&&!overflow?1000.0*recentSamples.size()/windowMs:0.0;
             std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
             std::vector<double> gpuMutexTimes,gpuSyncTimes,callbackWakeTimes,callbackLockTimes,submitCallTimes;
+            std::vector<double> captureLockTimes,captureFlushTimes,gpuSubmitTimes,gpuShaderTimes,ovProfileSumTimes,ovProfileReadTimes,ovProfileNodeCounts;
             prepTimes.reserve(recentSamples.size());
             runTimes.reserve(recentSamples.size());
             postTimes.reserve(recentSamples.size());
@@ -2397,6 +2406,13 @@ public:
                 if(sample.callbackWakeMs>=0)callbackWakeTimes.push_back(sample.callbackWakeMs);
                 if(sample.callbackLockMs>=0)callbackLockTimes.push_back(sample.callbackLockMs);
                 if(sample.submitCallMs>=0)submitCallTimes.push_back(sample.submitCallMs);
+                if(sample.captureLockMs>=0)captureLockTimes.push_back(sample.captureLockMs);
+                if(sample.captureFlushMs>=0)captureFlushTimes.push_back(sample.captureFlushMs);
+                if(sample.gpuSubmitMs>=0)gpuSubmitTimes.push_back(sample.gpuSubmitMs);
+                if(sample.gpuShaderMs>=0)gpuShaderTimes.push_back(sample.gpuShaderMs);
+                if(sample.ovProfileSumMs>=0)ovProfileSumTimes.push_back(sample.ovProfileSumMs);
+                if(sample.ovProfileReadMs>=0)ovProfileReadTimes.push_back(sample.ovProfileReadMs);
+                if(sample.ovProfileNodes>=0)ovProfileNodeCounts.push_back(sample.ovProfileNodes);
             }
             auto percentile=[](std::vector<double> values,double q) {
                 if(values.empty())return 0.0;
@@ -2524,6 +2540,18 @@ public:
                 <<" | CallbackWakeP50/P95/Max="<<diagnosticTriplet(callbackWakeTimes)
                 <<" | CallbackLockP50/P95/Max="<<diagnosticTriplet(callbackLockTimes)
                 <<" | SubmitCallP50/P95/Max="<<diagnosticTriplet(submitCallTimes)
+                <<" | GpuStateReuse="<<(reuseGpuState?1:0)
+                <<" | CaptureLockP50/P95/Max="<<diagnosticTriplet(captureLockTimes)
+                <<" | CaptureFlushP50/P95/Max="<<diagnosticTriplet(captureFlushTimes)
+                <<" | GpuSubmitP50/P95/Max="<<diagnosticTriplet(gpuSubmitTimes)
+                <<" | GpuTimestampProfile="<<(gpuTimestampProfile?1:0)
+                <<" | GpuShaderSamples="<<gpuShaderTimes.size()
+                <<" | GpuShaderP50/P95/Max="<<diagnosticTriplet(gpuShaderTimes)
+                <<" | OVOpProfile="<<(ovOpProfile?1:0)
+                <<" | OVProfileSamples="<<ovProfileSumTimes.size()
+                <<" | OVOpSumP50/P95/Max="<<diagnosticTriplet(ovProfileSumTimes)
+                <<" | OVProfileReadP50/P95/Max="<<diagnosticTriplet(ovProfileReadTimes)
+                <<" | OVProfileNodesAvg="<<(ovProfileNodeCounts.empty()?-1:mean(ovProfileNodeCounts))
                 <<" | DxgiApi="<<(captureBackend=="DXGI"?(usingDxgiOutput1.load()?"DuplicateOutput1":"DuplicateOutput"):"NA")
                 <<" | PreprocessBackend="<<preprocessPathName
                 <<" | InputMean="<<inputMean
@@ -3318,6 +3346,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -3450,6 +3479,9 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
             else if(a==L"--async-wake"&&i+1<argc){asyncWakePreference=lowerWide(argv[++i]);if(asyncWakePreference!=L"split"&&asyncWakePreference!=L"legacy")throw std::runtime_error("--async-wake must be split or legacy");}
             else if(a==L"--async-priority"&&i+1<argc){asyncPriorityPreference=lowerWide(argv[++i]);if(asyncPriorityPreference!=L"normal"&&asyncPriorityPreference!=L"above-normal")throw std::runtime_error("--async-priority must be normal or above-normal");}
+            else if(a==L"--legacy-gpu-state")reuseGpuState=false;
+            else if(a==L"--gpu-timestamp-profile")gpuTimestampProfile=true;
+            else if(a==L"--ov-op-profile")ovOpProfile=true;
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
@@ -3599,6 +3631,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setReadbackWakeMode(readbackWake);
         e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
         e.setAsyncScheduling(asyncWakePreference==L"split",asyncPriorityPreference==L"above-normal");
+        e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -3632,7 +3665,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.4] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.5] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

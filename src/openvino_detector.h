@@ -34,6 +34,7 @@ class OpenVinoDetector {
         std::vector<float> inputScratch;
         ov::Tensor hostInput;
         ov::Tensor remoteInput;
+        bool remoteBound=false;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
     };
@@ -45,6 +46,7 @@ class OpenVinoDetector {
     int inputSize_=416;
     ov::element::Type inputType_=ov::element::f32;
     bool nativeInput_=false;
+    bool reuseBindings_=true,profileOps_=false;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -52,7 +54,8 @@ class OpenVinoDetector {
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
+        reuseBindings_=reuseBindings;profileOps_=profileOps;
         nativeInput_=nativeInput;
         if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
@@ -155,6 +158,7 @@ public:
         auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
             ov::AnyMap properties;
             properties.insert(ov::hint::performance_mode(mode));
+            if(profileOps_)properties.insert(ov::enable_profiling(true));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
             if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
             if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
@@ -251,7 +255,7 @@ public:
             worker.mapWidth=width;worker.mapHeight=height;
         }
         worker.prepStart=clock::now();
-        if(!nativeInput_)request.set_input_tensor(worker.hostInput);
+        if(!nativeInput_&&(!reuseBindings_||worker.remoteBound)){request.set_input_tensor(worker.hostInput);worker.remoteBound=false;}
         auto input=worker.hostInput;
         float* dst=inputType_==ov::element::f16?worker.inputScratch.data():input.data<float>();
         preprocessBgraToNchw(
@@ -271,11 +275,13 @@ public:
         requests_.at(id).set_input_tensor(worker.remoteInput);
         // Validate remote import with a completed, initialized GPU buffer.
         requests_.at(id).infer();
-        requests_.at(id).set_input_tensor(worker.hostInput);
+        worker.remoteBound=true;
+        if(!reuseBindings_){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& worker=workers_.at(id);worker.prepStart=start;
-        requests_.at(id).set_input_tensor(worker.remoteInput);worker.inferStart=std::chrono::steady_clock::now();
+        if(!reuseBindings_||!worker.remoteBound){requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;}
+        worker.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
     }
     void submit(int id,std::function<void(std::exception_ptr)> cb) {
@@ -362,6 +368,13 @@ public:
         if(!std::isfinite(topScore))topScore=0.0f;
 
         const auto t3=clock::now();
+        if(profileOps_){
+            try{const auto profilingStart=clock::now();const auto info=request.get_profiling_info();double sum=0;size_t n=0;
+                for(const auto& op:info)if(op.status==ov::ProfilingInfo::Status::EXECUTED){sum+=std::chrono::duration<double,std::milli>(op.real_time).count();++n;}
+                if(n){stats.ovProfileSumMs=sum;stats.ovProfileNodes=static_cast<double>(n);}
+                stats.ovProfileReadMs=std::chrono::duration<double,std::milli>(clock::now()-profilingStart).count();
+            }catch(const std::exception&){/* unavailable profiling is reported as NA */}
+        }
         stats.preprocessMs=std::chrono::duration<double,std::milli>(t1-t0).count();
         stats.inferenceMs=std::chrono::duration<double,std::milli>(t2-t1).count();
         stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-decodeStart).count();

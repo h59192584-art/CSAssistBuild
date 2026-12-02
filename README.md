@@ -1,3 +1,7 @@
+# CSAssist V3.1.5 — GPU state reuse and diagnostic timing
+
+Adds optional D3D11 timestamp and OpenVINO operation profiling, capture lock/Flush and GPU submission timing, and reusable constant/input binding state. Hardware latency has not been established. See [V3.1.5 guide](V3.1.5-Guide.md).
+
 # CSAssist V3.1.4 — scheduling diagnostics and notification isolation
 
 Adds split async notification channels, optional above-normal thread priority and per-window host-side timing distributions. Original request ownership, GPU synchronization and device-output code remain unchanged. See [V3.1.4 guide](V3.1.4-Guide.md). CI does not establish hardware latency.
