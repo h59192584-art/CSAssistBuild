@@ -317,7 +317,7 @@ class Engine {
     std::atomic<bool> gpuPathEnabled{false};
     bool gpuRemoteDiagnostics=false;
     int gpuDiagEvery=120;
-    std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagOutputSamples{0};
+    std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagOutputSamples{0};
     std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
     std::atomic<uint64_t> lastOutputHash{0},outputHashChanges{0};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
@@ -327,6 +327,7 @@ class Engine {
         std::shared_ptr<const std::vector<uint8_t>> pixels;
         std::shared_ptr<GpuFrame> gpu;
         std::vector<uint8_t> diagnosticBgra;
+        std::vector<float> diagnosticGpuTensor;
         int width=0,height=0;
         Clock::time_point captured{},dispatched{},completed{};
         YoloRunStats stats{};
@@ -1585,7 +1586,7 @@ class Engine {
                         if(sequence%static_cast<uint64_t>(gpuDiagEvery)==0){
                             try{
                                 gpuPreprocessor->diagnose(job.gpu->texture.get(),job.gpu->width,job.gpu->height,
-                                    id,gpuMtx,job.diagnosticBgra,job.stats.gpuInput);
+                                    id,gpuMtx,job.diagnosticBgra,job.stats.gpuInput,&job.diagnosticGpuTensor);
                                 if(job.stats.gpuInput.valid){
                                     gpuDiagInputSamples.fetch_add(1,std::memory_order_relaxed);
                                     const uint64_t previous=gpuDiagLastSourceHash.exchange(
@@ -1600,6 +1601,19 @@ class Engine {
                         }
                     }
                     ovDetector->prepareRemote(id,now,job.stats);
+                    if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
+                        try {
+                            double readbackMs=-1.0;
+                            const auto remoteValues=ovDetector->copyRemoteInput(id,&readbackMs);
+                            job.stats.gpuInput.remoteTensor=compareGpuRemoteTensorInput(
+                                remoteValues,job.diagnosticGpuTensor,readbackMs);
+                            if(job.stats.gpuInput.remoteTensor.valid)
+                                gpuDiagRemoteInputSamples.fetch_add(1,std::memory_order_relaxed);
+                        } catch(const std::exception& e) {
+                            job.stats.gpuInput.remoteTensor.error=e.what();
+                            std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor readback failed: "<<e.what()<<std::endl;
+                        }
+                    }
                 }
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
@@ -2673,6 +2687,7 @@ public:
                 <<" | GpuDiagEvery="<<gpuDiagEvery
                 <<" | GpuDiagDispatchSamples="<<gpuDiagDispatchCount.load(std::memory_order_relaxed)
                 <<" | GpuDiagInputSamples="<<gpuDiagInputSamples.load(std::memory_order_relaxed)
+                <<" | GpuDiagRemoteInputSamples="<<gpuDiagRemoteInputSamples.load(std::memory_order_relaxed)
                 <<" | GpuDiagOutputSamples="<<gpuDiagOutputSamples.load(std::memory_order_relaxed)
                 <<" | GpuDiagSourceHashChanges="<<gpuDiagSourceHashChanges.load(std::memory_order_relaxed)
                 <<" | GpuInputDiagValid="<<(gpuInputDiagnostics.valid?1:0)
@@ -2691,6 +2706,21 @@ public:
                 <<" | GpuInputGpuHash="<<gpuInputDiagnostics.gpuTensorHash
                 <<" | GpuInputCpuHash="<<gpuInputDiagnostics.cpuTensorHash<<std::dec
                 <<" | GpuInputDiagError="<<([&](){std::string v=gpuInputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\t'||c=='\r'||c=='\n')c='_';return v.empty()?std::string("NA"):v;})()
+                <<" | GpuRemoteTensorValid="<<(gpuInputDiagnostics.remoteTensor.valid?1:0)
+                <<" | GpuRemoteTensorReadbackMs="<<gpuInputDiagnostics.remoteTensor.readbackMs
+                <<" | GpuRemoteTensorValues="<<gpuInputDiagnostics.remoteTensor.comparedValues
+                <<" | GpuRemoteTensorFinitePairs="<<gpuInputDiagnostics.remoteTensor.finitePairs
+                <<" | GpuRemoteTensorMaxAbsDiff="<<gpuInputDiagnostics.remoteTensor.maxAbsDiff
+                <<" | GpuRemoteTensorMeanAbsDiff="<<gpuInputDiagnostics.remoteTensor.meanAbsDiff
+                <<" | GpuRemoteTensorRmsDiff="<<gpuInputDiagnostics.remoteTensor.rmsDiff
+                <<" | GpuRemoteTensorMean="<<gpuInputDiagnostics.remoteTensor.remoteMean
+                <<" | GpuRemoteTensorMinMax="<<gpuInputDiagnostics.remoteTensor.remoteMin<<"/"<<gpuInputDiagnostics.remoteTensor.remoteMax
+                <<" | GpuRemoteTensorNonFinite="<<gpuInputDiagnostics.remoteTensor.remoteNonFinite
+                <<" | GpuRemoteTensorSourceNonFinite="<<gpuInputDiagnostics.remoteTensor.sourceNonFinite
+                <<" | GpuRemoteTensorNonFinitePairs="<<gpuInputDiagnostics.remoteTensor.nonFinitePairs
+                <<" | GpuRemoteTensorSourceHash="<<std::hex<<gpuInputDiagnostics.remoteTensor.sourceHash
+                <<" | GpuRemoteTensorHash="<<gpuInputDiagnostics.remoteTensor.remoteHash<<std::dec
+                <<" | GpuRemoteTensorErrorPresent="<<(gpuInputDiagnostics.remoteTensor.error.empty()?0:1)
                 <<" | GpuHostCompareValid="<<(gpuOutputDiagnostics.valid?1:0)
                 <<" | GpuHostCompareMaxAbsDiff="<<gpuOutputDiagnostics.maxAbsDiff
                 <<" | GpuHostCompareMeanAbsDiff="<<gpuOutputDiagnostics.meanAbsDiff
@@ -3674,7 +3704,7 @@ int wmain(int argc,wchar_t** argv) {
                 throw std::runtime_error("GPU diagnostics require --ov-remote, OpenVINO GPU, FP32 input, event dispatch and WGC/DXGI");
             fixedReadOnly=true;
             noPreview=true;
-            std::cout<<"[GPU-DIAG] Enabled sampled input readback and same-frame OpenVINO host comparison; fixed read-only is forced."<<std::endl;
+            std::cout<<"[GPU-DIAG] Enabled sampled D3D11 input readback, OpenVINO RemoteTensor::copy_to validation and same-frame HOST/GPU output comparison; fixed read-only is forced."<<std::endl;
         }
         if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
             throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
