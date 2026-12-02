@@ -84,7 +84,7 @@ class OpenVinoDetector {
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes);
         if(error!=CL_SUCCESS||extensionBytes==0)
             throw std::runtime_error("Cannot query OpenCL device extensions: "+openClErrorText(error));
-        std::string extensions(extensionBytes,'\\0');
+        std::string extensions(extensionBytes,'\0');
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,extensionBytes,extensions.data(),nullptr);
         if(error!=CL_SUCCESS)
             throw std::runtime_error("Cannot read OpenCL device extensions: "+openClErrorText(error));
