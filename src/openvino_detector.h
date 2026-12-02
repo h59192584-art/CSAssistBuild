@@ -108,7 +108,7 @@ class OpenVinoDetector {
             clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueReleaseD3D11ObjectsKHR"));
         if(!acquireD3D11Objects_||!releaseD3D11Objects_)
             throw std::runtime_error("OpenCL D3D11 acquire/release entry points are unavailable");
-        remoteReadbackQueue_=clCreateCommandQueueWithProperties(sharedClContext_,sharedClDevice_,nullptr,&error);
+        remoteReadbackQueue_=clCreateCommandQueue(sharedClContext_,sharedClDevice_,0,&error);
         if(error!=CL_SUCCESS||!remoteReadbackQueue_)
             throw std::runtime_error("Cannot create a diagnostic queue in the OpenVINO shared context: "+openClErrorText(error));
         char deviceName[256]{};
