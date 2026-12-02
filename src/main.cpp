@@ -248,6 +248,10 @@ class Engine {
     std::mutex mtx;
     std::shared_ptr<const std::vector<uint8_t>> pixels;
     int pw=0,ph=0,fw=0,fh=0;
+    // Remote inference and CPU-only preview/reticle consumers have separate mailboxes.
+    int cpuSidecarW=0,cpuSidecarH=0;
+    std::chrono::steady_clock::time_point cpuSidecarCapturedAt{};
+    std::atomic<int64_t> lastGpuPreviewCopyNs{0};
     double fps=0,ms=0,callbackWorkMs=0;
     struct TimingSample {
         std::chrono::steady_clock::time_point callback;
@@ -502,6 +506,7 @@ class Engine {
         bool configured=false,found=false;
         double x=0.0,y=0.0,score=0.0;
         int pixels=0,hue=0,saturation=0,value=0;
+        int frameW=0,frameH=0;
     };
     std::thread crosshairThread;
     std::mutex crosshairQueueMtx;
@@ -833,6 +838,7 @@ class Engine {
             if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty()||width<=0||height<=0)continue;
             CrosshairSnapshot snapshot;
             snapshot.capturedAt=capturedAt;
+            snapshot.frameW=width;snapshot.frameH=height;
             {
                 std::lock_guard<std::mutex> lock(crosshairMtx);
                 if(!crosshairTracker||capturedAt<=crosshairLastCapturedAt)continue;
@@ -884,6 +890,7 @@ class Engine {
             }
         }
         if(!haveSnapshot||!snapshot.found||capturedAt-snapshot.capturedAt>std::chrono::milliseconds(50))return false;
+        if(gpuPathEnabled.load(std::memory_order_acquire)&&(snapshot.frameW!=frameW||snapshot.frameH!=frameH))return false;
         originX=snapshot.x*416.0/static_cast<double>(frameW);
         originY=snapshot.y*416.0/static_cast<double>(frameH);
         return true;
@@ -908,6 +915,26 @@ class Engine {
             completedAt-capturedAt).count();
         auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
         bool published=false;
+        // A sidecar must never replace the GPU inference mailbox or schedule host inference.
+        if(gpuPathEnabled.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                if(capturedAt>=cpuSidecarCapturedAt) {
+                    pixels=frameData;
+                    cpuSidecarW=static_cast<int>(completedWidth);
+                    cpuSidecarH=static_cast<int>(completedHeight);
+                    cpuSidecarCapturedAt=capturedAt;
+                    readbackSamples.push_back(completedAt);
+                    while(!readbackSamples.empty()&&completedAt-readbackSamples.front()>std::chrono::seconds(2))readbackSamples.pop_front();
+                    readbackAgeMs=age;published=true;
+                }
+            }
+            if(published) {
+                enqueueCrosshairFrame(frameData,static_cast<int>(completedWidth),static_cast<int>(completedHeight),capturedAt);
+                requestPreview();
+            }
+            return;
+        }
         {
             std::lock_guard<std::mutex> lock(mtx);
             if(capturedAt>=latestFrameTime) {
@@ -941,10 +968,11 @@ class Engine {
     }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
+        const bool wakeQueries=readbackWakeMode||gpuPathEnabled.load(std::memory_order_acquire);
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         while(!stopping.load()) {
             uint64_t wakeGeneration=0;
-            if(readbackWakeMode) {
+            if(wakeQueries) {
                 std::lock_guard<std::mutex> lock(readbackWakeMtx);
                 wakeGeneration=readbackWakeGeneration;
             }
@@ -1001,7 +1029,7 @@ class Engine {
                         slots[newest].pending=false;
                         gotFrame=true;
                     }
-                    if(readbackWakeMode)
+                    if(wakeQueries)
                         for(const auto& slot:slots)hasPendingCopy=hasPendingCopy||slot.pending;
                 }
 
@@ -1027,8 +1055,8 @@ class Engine {
                 requestWorkerStop();
                 break;
             }
-            if(readbackWakeMode) {
-                // Experimental read-only path. Sleep until a new submission;
+            if(wakeQueries) {
+                // Wake-driven path for optional CPU sidecar or explicit readback experiment. Sleep until a new submission;
                 // pending copies still use nonblocking GetData checks. Windows
                 // may round the timeout; do not assume a 250 us wake guarantee.
                 std::unique_lock<std::mutex> lock(readbackWakeMtx);
@@ -1536,6 +1564,16 @@ class Engine {
         }
     }
 
+    bool needsGpuCpuSidecar() const noexcept {
+        return previewEnabled||crosshairEnabled.load(std::memory_order_acquire);
+    }
+    bool shouldCopyGpuCpuSidecar() noexcept {
+        if(crosshairEnabled.load(std::memory_order_acquire))return true;
+        if(!previewEnabled)return false;
+        const int64_t nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+        int64_t last=lastGpuPreviewCopyNs.load(std::memory_order_relaxed);
+        return (last==0||nowNs-last>=previewIntervalNs)&&lastGpuPreviewCopyNs.compare_exchange_strong(last,nowNs,std::memory_order_relaxed);
+    }
     void submitDesktopTexture(ID3D11Texture2D* src, Clock::time_point capturedAt, Clock::time_point callbackWorkStart) {
         D3D11_TEXTURE2D_DESC d{};
         src->GetDesc(&d);
@@ -1544,20 +1582,23 @@ class Engine {
         const auto region=captureRegion(static_cast<int>(d.Width),static_cast<int>(d.Height),size.load(),offx,offy);
         const UINT w=static_cast<UINT>(region.width),h=static_cast<UINT>(region.height);
         const int x=region.x,y=region.y;
-        // Explicitly selected read-only remote input: no staging texture, Map,
-        // CPU pixel vector, or host input upload on the steady-state frame path.
+        // GPU inference stays on device. Preview and CPU reticle tracking can
+        // independently request a staging copy; they never feed inference.
         if(gpuPathEnabled.load(std::memory_order_acquire)) {
             if(d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)throw std::runtime_error("Remote capture requires BGRA8 UNORM");
             const auto start=Clock::now();
             enqueueGpuFrame(src,w,h,x,y,capturedAt);
             const auto end=Clock::now();
-            std::lock_guard<std::mutex> lock(mtx);
-            fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
-            const double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
-            ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
-            const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
-            callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
-            return;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
+                const double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
+                ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
+                const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
+                callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
+            }
+            if(!shouldCopyGpuCpuSidecar())return;
+            // CPU consumers only. The GPU inference dispatch above is independent.
         }
         // Submit the ROI GPU copy quickly. A separate worker polls and maps
         // completed staging slots, so WGC's callback never performs CPU readback.
@@ -1588,7 +1629,7 @@ class Engine {
             ++readbackSkipped;
             return;
         }
-        if(readbackWakeMode) {
+        if(readbackWakeMode||gpuPathEnabled.load(std::memory_order_acquire)) {
             {std::lock_guard<std::mutex> lock(readbackWakeMtx);++readbackWakeGeneration;}
             readbackWakeCv.notify_one();
         }
@@ -1850,7 +1891,7 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                // The host input path stays unchanged unless the read-only remote experiment is requested.
+                // The legacy host input path is the default; GPU input is explicit.
                 callbackPipeline=ovAsync;
                 native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,ovRemote?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput);
                 providerName=native->provider();
@@ -1866,7 +1907,7 @@ public:
                     }
                     preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
                     gpuPathEnabled.store(true,std::memory_order_release);
-                    std::cout<<"[GPU-INPUT] Ready: startup shader self-test and remote tensor import completed; steady-state pixel readback disabled"<<std::endl;
+                    std::cout<<"[GPU-INPUT] Ready: remote inference input; CPU preview/reticle copies only when requested"<<std::endl;
                 }
             } catch(const std::exception& e) {
                 std::cerr<<"[BACKEND] OpenVINO GPU initialization failed: "<<e.what()<<std::endl;
@@ -1959,10 +2000,10 @@ public:
             if(captureBackend=="DXGI")setupDuplication(monitor.h);
             std::cout<<"[CAPTURE] Backend="<<captureBackend<<" | Target="<<captureTargetName<<" | PollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)<<std::endl;
         }
-        if(captureBackend!="GDI"&&!gpuPathEnabled.load())readbackThread=std::thread([this]{readbackLoop();});
+        if(captureBackend!="GDI")readbackThread=std::thread([this]{readbackLoop();});
         if(captureBackend=="DXGI")desktopCaptureThread=std::thread([this,m=monitor.h]{dxgiCaptureLoop(m);});
         if(captureBackend=="GDI")desktopCaptureThread=std::thread([this,m=monitor.h]{gdiCaptureLoop(m);});
-        if(!gpuPathEnabled.load())crosshairThread=std::thread([this]{crosshairLoop();});
+        crosshairThread=std::thread([this]{crosshairLoop();});
         if(callbackPipeline){
             completionThread=std::thread([this]{asyncCompletionLoop();});
             inferenceThreads.emplace_back([this]{asyncDispatchLoop();});
@@ -2376,7 +2417,8 @@ public:
                 <<" | CapturePipeline="<<(captureBackend=="WGC"?"LEGACY_1271":captureBackend=="DXGI"?"DXGI_DUPLICATION":"GDI_BITBLT")
                 <<" | CaptureTimestamp="<<(captureBackend=="GDI"?"POLL_START":"PRESENT_QPC")
                 <<" | PixelInput="<<(gpuPathEnabled.load()?"GPU_REMOTE":"HOST")
-                <<" | ReadbackWaitMode="<<(gpuPathEnabled.load()?"DISABLED_GPU_REMOTE":captureBackend=="GDI"?"DIRECT_CPU":readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
+                <<" | ReadbackWaitMode="<<(gpuPathEnabled.load()?(needsGpuCpuSidecar()?"GPU_REMOTE_SIDECAR":"DISABLED_GPU_REMOTE"):captureBackend=="GDI"?"DIRECT_CPU":readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
+                <<" | GpuCpuSidecar="<<(gpuPathEnabled.load()&&needsGpuCpuSidecar()?1:0)
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2611,7 +2653,7 @@ public:
                 framePredictedAim.reset();
                 frameAimClass=-1;
             }
-            imageW=pw;imageH=ph;
+            imageW=gpuPathEnabled.load()?cpuSidecarW:pw;imageH=gpuPathEnabled.load()?cpuSidecarH:ph;
         }
         if(!framePixels||framePixels->empty()||imageW<=0||imageH<=0) {
             SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
@@ -2703,7 +2745,7 @@ public:
         {
             std::lock_guard<std::mutex> l(mtx);
             framePixels=pixels;
-            imageW=pw;imageH=ph;
+            imageW=gpuPathEnabled.load()?cpuSidecarW:pw;imageH=gpuPathEnabled.load()?cpuSidecarH:ph;
         }
         if(!framePixels||framePixels->empty())return false;
         std::filesystem::create_directories(L"captures");
@@ -3365,8 +3407,9 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
-        if(ovRemote&&(!fixedReadOnly||!preferOpenVino||cpu||!ovAsync||!noPreview||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
-            throw std::runtime_error("Remote experiment requires --fixed-read-only --backend openvino --ov-async --no-preview --dispatch event --ov-input fp32; WGC/DXGI only; no native host input or readback wake");
+        if(ovRemote)ovAsync=true; // Remote tensor uses the existing callback pipeline.
+        if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
+            throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
         if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
         if(fixedReadOnly) {
@@ -3511,7 +3554,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.2] WGC / DXGI / GDI capture; optional read-only GPU remote experiment; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.2] WGC / DXGI / GDI capture; selectable GPU remote input; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

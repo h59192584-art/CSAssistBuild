@@ -1,6 +1,6 @@
-# CSAssist V3.1.2 — integrated capture and opt-in physical motion mask
+# CSAssist V3.1.2 — integrated capture and input options
 
-Based on V3.1.1 and V2.5.1. See [V3.1.2 guide](V3.1.2-Guide.md). GPU input experiments remain read-only; physical motion mask is disabled by default and requires compatible firmware. Windows build and real-device testing are separate.
+Based on V3.1.1 and V2.5.1. GPU remote input is selectable from the desktop console, and physical motion masking remains an opt-in device feature with firmware lease checks. See [V3.1.2 guide](V3.1.2-Guide.md).
 
 # CSAssist V3.1.1 — read-only GPU input experiment
 
