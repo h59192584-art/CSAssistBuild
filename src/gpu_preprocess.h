@@ -17,6 +17,7 @@
 #include <string>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include "gpu_remote_diagnostics.h"
 
 class GpuPreprocessor {
@@ -164,7 +165,7 @@ public:
     // never used for normal inference, and intentionally pays a CPU readback cost.
     bool diagnose(ID3D11Texture2D* texture,UINT w,UINT h,int id,
         std::mutex& immediateMutex,std::vector<uint8_t>& bgraOut,
-        GpuInputDiagnostics& diagnostics) {
+        GpuInputDiagnostics& diagnostics,std::vector<float>* gpuTensorOut=nullptr) {
         using clock=std::chrono::steady_clock;
         diagnostics=GpuInputDiagnostics{};
         if(!texture||!w||!h)throw std::runtime_error("GPU diagnostic received an empty ROI texture");
@@ -277,6 +278,7 @@ public:
         diagnostics.gpuTensorHash=gpuDiagnosticHashFloats(gpuValues);
         diagnostics.cpuTensorHash=gpuDiagnosticHashFloats(cpuValues);
         diagnostics.readbackMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
+        if(gpuTensorOut)*gpuTensorOut=std::move(gpuValues);
         return true;
     }
 
