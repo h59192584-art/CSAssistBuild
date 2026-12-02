@@ -7,6 +7,7 @@
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
 #include <openvino/op/fake_quantize.hpp>
 #include <openvino/runtime/intel_gpu/ocl/dx.hpp>
+#include <openvino/runtime/remote_tensor.hpp>
 #include <d3d11.h>
 #include <memory>
 #include <functional>
@@ -33,7 +34,7 @@ class OpenVinoDetector {
         std::vector<float> outputFloat;
         std::vector<float> inputScratch;
         ov::Tensor hostInput;
-        ov::Tensor remoteInput;
+        ov::RemoteTensor remoteInput;
         bool remoteBound=false;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
@@ -284,6 +285,24 @@ public:
         requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;
         worker.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
+    }
+    std::vector<float> copyRemoteInput(int id,double* elapsedMs=nullptr) {
+        using clock=std::chrono::steady_clock;
+        const auto started=clock::now();
+        auto& worker=workers_.at(id);
+        const auto& remote=worker.remoteInput;
+        if(remote.get_element_type()!=ov::element::f32||
+           remote.get_shape()!=worker.hostInput.get_shape()||
+           remote.get_size()!=worker.hostInput.get_size())
+            throw std::runtime_error("Remote input tensor type/shape/size does not match the OpenVINO host input");
+        ov::Tensor host(ov::element::f32,remote.get_shape());
+        // RemoteTensor::copy_to is the supported device-to-host readback API.
+        // This is called only for sampled diagnostics, never on normal frames.
+        remote.copy_to(host);
+        const auto* src=host.data<const float>();
+        std::vector<float> values(src,src+host.get_size());
+        if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
+        return values;
     }
     void runBoundRemote(int id){if(!workers_.at(id).remoteBound)throw std::runtime_error("Remote tensor not bound");requests_.at(id).infer();}
     void releaseRemoteBinding(int id){auto& worker=workers_.at(id);if(worker.remoteBound){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}}
