@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "preprocess.h"
+#include "gpu_remote_diagnostics.h"
 
 extern "C" {
 ORT_API_STATUS(OrtSessionOptionsAppendExecutionProvider_DML, _In_ OrtSessionOptions* options, int device_id);
@@ -57,6 +58,11 @@ struct YoloRunStats {
     int bestCandidateIndex=-1;
     std::array<float,6> bestCandidate{};
     int modelInputSize=416;
+    uint64_t outputHash=0;
+    int outputNonFiniteValues=0,scoreNonZeroRows=0;
+    float scoreMin=0.0f,scoreMax=0.0f;
+    GpuInputDiagnostics gpuInput;
+    GpuOutputDiagnostics gpuOutput;
 };
 
 class YoloDetector {

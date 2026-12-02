@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 3.1.6 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 3.1.7 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -39,6 +39,7 @@ add_executable(WGCMonitorROI
   src/capture_geometry.h
   src/openvino_detector.h
   src/gpu_preprocess.h
+  src/gpu_remote_diagnostics.h
   src/crosshair_detector.h
   src/pid_udp.h
   src/runtime_config.h
@@ -104,6 +105,9 @@ add_test(NAME preprocess_scalar_simd_equivalence COMMAND preprocess_tests)
 
 # WARP checks D3D shader output without requiring an Intel physical GPU.
 add_executable(gpu_preprocess_tests tests/gpu_preprocess_tests.cpp src/gpu_preprocess.h)
+add_executable(gpu_remote_diagnostics_tests tests/gpu_remote_diagnostics_tests.cpp src/gpu_remote_diagnostics.h)
+target_compile_features(gpu_remote_diagnostics_tests PRIVATE cxx_std_20)
+add_test(NAME gpu_remote_diagnostics_math COMMAND gpu_remote_diagnostics_tests)
 target_compile_features(gpu_preprocess_tests PRIVATE cxx_std_20)
 target_compile_definitions(gpu_preprocess_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(gpu_preprocess_tests PRIVATE /W4 /EHsc /utf-8)

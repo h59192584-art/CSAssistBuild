@@ -16,6 +16,8 @@
 #include <cstring>
 #include <string>
 #include <cstdint>
+#include <limits>
+#include "gpu_remote_diagnostics.h"
 
 class GpuPreprocessor {
     using clock=std::chrono::steady_clock;
@@ -157,6 +159,127 @@ public:
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
+    // Diagnostic-only paired readback: snapshots the exact BGRA ROI and the
+    // D3D11 NCHW buffer after the preprocessing fence. This path is sampled,
+    // never used for normal inference, and intentionally pays a CPU readback cost.
+    bool diagnose(ID3D11Texture2D* texture,UINT w,UINT h,int id,
+        std::mutex& immediateMutex,std::vector<uint8_t>& bgraOut,
+        GpuInputDiagnostics& diagnostics) {
+        using clock=std::chrono::steady_clock;
+        diagnostics=GpuInputDiagnostics{};
+        if(!texture||!w||!h)throw std::runtime_error("GPU diagnostic received an empty ROI texture");
+        D3D11_TEXTURE2D_DESC sourceDesc{};texture->GetDesc(&sourceDesc);
+        if(sourceDesc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||sourceDesc.Width!=w||sourceDesc.Height!=h)
+            throw std::runtime_error("GPU diagnostic expected the same BGRA8 ROI used by inference");
+        const auto started=clock::now();
+        D3D11_TEXTURE2D_DESC stagingTextureDesc=sourceDesc;
+        stagingTextureDesc.Usage=D3D11_USAGE_STAGING;
+        stagingTextureDesc.BindFlags=0;
+        stagingTextureDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        stagingTextureDesc.MiscFlags=0;
+        winrt::com_ptr<ID3D11Texture2D> stagingTexture;
+        winrt::check_hresult(dev_->CreateTexture2D(&stagingTextureDesc,nullptr,stagingTexture.put()));
+
+        D3D11_BUFFER_DESC stagingBufferDesc{};
+        buffer(id)->GetDesc(&stagingBufferDesc);
+        stagingBufferDesc.Usage=D3D11_USAGE_STAGING;
+        stagingBufferDesc.BindFlags=0;
+        stagingBufferDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        stagingBufferDesc.MiscFlags=0;
+        stagingBufferDesc.StructureByteStride=0;
+        winrt::com_ptr<ID3D11Buffer> stagingBuffer;
+        winrt::check_hresult(dev_->CreateBuffer(&stagingBufferDesc,nullptr,stagingBuffer.put()));
+
+        const size_t sourceBytes=static_cast<size_t>(w)*h*4;
+        const size_t plane=static_cast<size_t>(size_)*size_;
+        std::vector<float> gpuValues(plane*3);
+        bgraOut.resize(sourceBytes);
+        {
+            std::lock_guard<std::mutex> lock(immediateMutex);
+            ctx_->CopyResource(stagingTexture.get(),texture);
+            ctx_->CopyResource(stagingBuffer.get(),buffer(id));
+            ctx_->Flush();
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            winrt::check_hresult(ctx_->Map(stagingTexture.get(),0,D3D11_MAP_READ,0,&mapped));
+            for(UINT y=0;y<h;++y)
+                std::memcpy(bgraOut.data()+static_cast<size_t>(y)*w*4,
+                    static_cast<const uint8_t*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch,
+                    static_cast<size_t>(w)*4);
+            ctx_->Unmap(stagingTexture.get(),0);
+            winrt::check_hresult(ctx_->Map(stagingBuffer.get(),0,D3D11_MAP_READ,0,&mapped));
+            std::memcpy(gpuValues.data(),mapped.pData,gpuValues.size()*sizeof(float));
+            ctx_->Unmap(stagingBuffer.get(),0);
+        }
+
+        std::vector<float> cpuValues(plane*3);
+        std::vector<int> xMap(static_cast<size_t>(size_)),yMap(static_cast<size_t>(size_));
+        for(int x=0;x<size_;++x)xMap[static_cast<size_t>(x)]=std::min(static_cast<int>(w)-1,
+            static_cast<int>(static_cast<int64_t>(x)*w/size_));
+        for(int y=0;y<size_;++y)yMap[static_cast<size_t>(y)]=std::min(static_cast<int>(h)-1,
+            static_cast<int>(static_cast<int64_t>(y)*h/size_));
+        constexpr float scale=1.0f/255.0f;
+        uint64_t sourceSum=0;
+        for(size_t p=0;p<sourceBytes;p+=4)
+            sourceSum+=static_cast<uint64_t>(bgraOut[p])+bgraOut[p+1]+bgraOut[p+2];
+        for(int y=0;y<size_;++y){
+            const size_t row=static_cast<size_t>(yMap[static_cast<size_t>(y)])*w*4;
+            for(int x=0;x<size_;++x){
+                const size_t dst=static_cast<size_t>(y)*size_+x;
+                const size_t src=row+static_cast<size_t>(xMap[static_cast<size_t>(x)])*4;
+                cpuValues[dst]=static_cast<float>(bgraOut[src+2])*scale;
+                cpuValues[plane+dst]=static_cast<float>(bgraOut[src+1])*scale;
+                cpuValues[2*plane+dst]=static_cast<float>(bgraOut[src])*scale;
+            }
+        }
+
+        double gpuSum=0.0,cpuSum=0.0,gpuSquares=0.0,cpuSquares=0.0;
+        double gpuMin=std::numeric_limits<double>::infinity(),gpuMax=-gpuMin;
+        double cpuMin=std::numeric_limits<double>::infinity(),cpuMax=-cpuMin;
+        double diffSum=0.0,diffSquares=0.0,maxDiff=0.0;
+        uint64_t finitePairs=0;
+        for(size_t i=0;i<gpuValues.size();++i){
+            const float gv=gpuValues[i],cv=cpuValues[i];
+            if(std::isfinite(gv)){
+                gpuSum+=gv;gpuSquares+=static_cast<double>(gv)*gv;
+                gpuMin=(std::min)(gpuMin,static_cast<double>(gv));
+                gpuMax=(std::max)(gpuMax,static_cast<double>(gv));
+            }else ++diagnostics.gpuNonFinite;
+            if(std::isfinite(cv)){
+                cpuSum+=cv;cpuSquares+=static_cast<double>(cv)*cv;
+                cpuMin=(std::min)(cpuMin,static_cast<double>(cv));
+                cpuMax=(std::max)(cpuMax,static_cast<double>(cv));
+            }else ++diagnostics.cpuNonFinite;
+            if(std::isfinite(gv)&&std::isfinite(cv)){
+                const double diff=std::abs(static_cast<double>(gv)-cv);
+                diffSum+=diff;diffSquares+=diff*diff;
+                maxDiff=(std::max)(maxDiff,diff);++finitePairs;
+            }
+        }
+        const double total=static_cast<double>(gpuValues.size());
+        diagnostics.valid=true;diagnostics.width=static_cast<int>(w);diagnostics.height=static_cast<int>(h);
+        diagnostics.sourceRgbMean=sourceBytes?static_cast<double>(sourceSum)/(static_cast<double>(w)*h*3.0):-1.0;
+        diagnostics.gpuMean=gpuSum/total;diagnostics.cpuMean=cpuSum/total;
+        diagnostics.gpuMin=std::isfinite(gpuMin)?gpuMin:-1.0;
+        diagnostics.gpuMax=std::isfinite(gpuMax)?gpuMax:-1.0;
+        diagnostics.cpuMin=std::isfinite(cpuMin)?cpuMin:-1.0;
+        diagnostics.cpuMax=std::isfinite(cpuMax)?cpuMax:-1.0;
+        diagnostics.gpuStdDev=std::sqrt((std::max)(0.0,gpuSquares/total-diagnostics.gpuMean*diagnostics.gpuMean));
+        diagnostics.cpuStdDev=std::sqrt((std::max)(0.0,cpuSquares/total-diagnostics.cpuMean*diagnostics.cpuMean));
+        diagnostics.comparedValues=finitePairs;
+        if(finitePairs){
+            diagnostics.maxAbsDiff=maxDiff;
+            diagnostics.meanAbsDiff=diffSum/static_cast<double>(finitePairs);
+            diagnostics.rmsDiff=std::sqrt(diffSquares/static_cast<double>(finitePairs));
+        }else{
+            diagnostics.maxAbsDiff=0.0;diagnostics.meanAbsDiff=0.0;diagnostics.rmsDiff=0.0;
+        }
+        diagnostics.sourceHash=gpuDiagnosticHashBytes(bgraOut.data(),bgraOut.size());
+        diagnostics.gpuTensorHash=gpuDiagnosticHashFloats(gpuValues);
+        diagnostics.cpuTensorHash=gpuDiagnosticHashFloats(cpuValues);
+        diagnostics.readbackMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
+        return true;
+    }
+
     // Startup-only readback tests channel order, nearest-neighbor coordinates,
     // normalization and buffer layout before enabling the GPU path.
     void selfTest(std::mutex& mu,int id) {
@@ -170,5 +293,9 @@ public:
         std::vector<float> result(size_*size_*3);
         {std::lock_guard<std::mutex> lk(mu);ctx_->CopyResource(staging.get(),buffer(id));D3D11_MAPPED_SUBRESOURCE m{};winrt::check_hresult(ctx_->Map(staging.get(),0,D3D11_MAP_READ,0,&m));std::memcpy(result.data(),m.pData,result.size()*sizeof(float));ctx_->Unmap(staging.get(),0);}
         for(int y=0;y<size_;++y)for(int x=0;x<size_;++x){size_t p=(static_cast<UINT>(y)*h/size_*w+static_cast<UINT>(x)*w/size_)*4,i=y*size_+x;for(int c=0;c<3;++c)if(std::abs(result[c*size_*size_+i]-src[p+2-c]/255.0f)>0.00001f)throw std::runtime_error("GPU preprocess self-test failed");}
+        std::vector<uint8_t> diagnosticBgra;GpuInputDiagnostics diagnostic;
+        if(!diagnose(t.get(),w,h,id,mu,diagnosticBgra,diagnostic)||
+           !diagnostic.valid||diagnostic.maxAbsDiff>0.00001||diagnostic.sourceHash==0)
+            throw std::runtime_error("GPU preprocess diagnostic readback/self-comparison failed");
     }
 };

@@ -1,3 +1,7 @@
+# CSAssist V3.1.7 — GPU Remote diagnostic and paired host comparison
+
+Adds opt-in sampled diagnostics for the OpenVINO D3D11 Remote Tensor path. It reads back the exact captured BGRA ROI and GPU-generated NCHW tensor on sampled frames, compares GPU preprocessing with the CPU reference, then runs a same-frame OpenVINO host-input comparison after the remote result completes. The diagnostic mode forces fixed read-only operation and disables preview so it cannot send device output or create the usual CPU preview sidecar. See the V3.1.7 guide. Start it with Host/Run_GPU_Remote_Diagnostic.bat. CI validates the readback/self-comparison path on D3D11 WARP and the output-comparison math; Intel Arc runtime behavior still requires a hardware run.
+
 # CSAssist V3.1.6 — remote input compatibility
 
 Remote input defaults to explicit per-frame binding and synchronous execution; callback mode remains optional. See V3.1.6-Guide.md. Intel Arc hardware verification pending.

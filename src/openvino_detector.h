@@ -291,6 +291,25 @@ public:
         auto& req=requests_.at(id);req.set_callback(std::move(cb));req.start_async();
     }
     void wait(int id){requests_.at(id).wait();}
+    std::vector<float> copyOutput(int id) {
+        auto out=requests_.at(id).get_output_tensor();
+        const auto shape=out.get_shape();
+        if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
+            throw std::runtime_error("OpenVINO output snapshot expected [1,N,6]");
+        const size_t count=shape[1]*shape[2];
+        std::vector<float> values(count);
+        const auto type=out.get_element_type();
+        if(type==ov::element::f32){
+            const auto* src=out.data<const float>();
+            std::copy_n(src,count,values.data());
+        }else if(type==ov::element::f16){
+            const auto* src=out.data<const ov::float16>();
+            for(size_t i=0;i<count;++i)values[i]=static_cast<float>(src[i]);
+        }else{
+            throw std::runtime_error("Unsupported OpenVINO output snapshot type");
+        }
+        return values;
+    }
     std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int id=0) {
         prepareCpu(bgra,width,height,stats,id);requests_.at(id).infer();return decode(id,stats,std::chrono::steady_clock::now());
     }
@@ -322,9 +341,15 @@ public:
         detections.reserve(32);
         float maxAbs=0.0f;
         float outputAbsMax=0.0f;
+        stats.outputNonFiniteValues=0;
+        stats.scoreNonZeroRows=0;
+        stats.scoreMin=std::numeric_limits<float>::infinity();
+        stats.scoreMax=-std::numeric_limits<float>::infinity();
+        stats.outputHash=gpuDiagnosticHashFloats(std::vector<float>(values,values+static_cast<size_t>(count)*6));
         for(int i=0;i<count*6;++i) {
             const float v=values[i];
             if(std::isfinite(v))outputAbsMax=std::max(outputAbsMax,std::abs(v));
+            else ++stats.outputNonFiniteValues;
         }
         for(int i=0;i<count;++i) {
             for(int j=0;j<4;++j) {
@@ -348,6 +373,9 @@ public:
             const float score=row[4];
             if(!std::isfinite(score))continue;
             ++stats.finiteScoreRows;
+            stats.scoreMin=(std::min)(stats.scoreMin,score);
+            stats.scoreMax=(std::max)(stats.scoreMax,score);
+            if(std::abs(score)>1.0e-7f)++stats.scoreNonZeroRows;
             if(score>topScore) {
                 topScore=score;stats.bestCandidateIndex=i;
                 std::copy_n(row,6,stats.bestCandidate.begin());
@@ -369,6 +397,8 @@ public:
             detections.push_back({x1,y1,x2,y2,score,cls});
         }
         if(!std::isfinite(topScore))topScore=0.0f;
+        if(!std::isfinite(stats.scoreMin))stats.scoreMin=0.0f;
+        if(!std::isfinite(stats.scoreMax))stats.scoreMax=0.0f;
 
         const auto t3=clock::now();
         if(profileOps_){

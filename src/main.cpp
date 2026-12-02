@@ -315,12 +315,18 @@ class Engine {
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
     std::atomic<bool> gpuPathEnabled{false};
+    bool gpuRemoteDiagnostics=false;
+    int gpuDiagEvery=120;
+    std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagOutputSamples{0};
+    std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
+    std::atomic<uint64_t> lastOutputHash{0},outputHashChanges{0};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
     bool callbackPipeline=false;
     struct AsyncJob {
         bool busy=false,submitted=false,complete=false;
         std::shared_ptr<const std::vector<uint8_t>> pixels;
         std::shared_ptr<GpuFrame> gpu;
+        std::vector<uint8_t> diagnosticBgra;
         int width=0,height=0;
         Clock::time_point captured{},dispatched{},completed{};
         YoloRunStats stats{};
@@ -566,6 +572,11 @@ class Engine {
     int latestDetectionCount=0;
     int latestFiniteScoreRows=0,latestAboveThresholdRows=0;
     int latestValidClassRows=0,latestValidBoxRows=0,latestBestCandidateIndex=-1;
+    uint64_t latestOutputHash=0;
+    int latestOutputNonFiniteValues=0,latestScoreNonZeroRows=0;
+    float latestScoreMin=0.0f,latestScoreMax=0.0f;
+    GpuInputDiagnostics latestGpuInputDiagnostics{};
+    GpuOutputDiagnostics latestGpuOutputDiagnostics{};
     std::atomic<bool> inferenceFailed{false};
     std::string inferenceError;
     std::vector<YoloDetection> detections;
@@ -1179,6 +1190,10 @@ class Engine {
         using clock=Clock;
         std::lock_guard<std::mutex> publishLock(resultMtx);
         if(stopping.load(std::memory_order_acquire))return;
+        if(stats.outputHash){
+            const uint64_t previous=lastOutputHash.exchange(stats.outputHash,std::memory_order_relaxed);
+            if(previous&&previous!=stats.outputHash)outputHashChanges.fetch_add(1,std::memory_order_relaxed);
+        }
         done=clock::now();
                 const double endAge=std::chrono::duration<double,std::milli>(
                     done-capturedAt).count();
@@ -1290,6 +1305,12 @@ class Engine {
                         latestRawRow0=stats.rawRow0;
                         latestBestCandidate=stats.bestCandidate;
                         latestBestCandidateIndex=stats.bestCandidateIndex;
+                        latestOutputHash=stats.outputHash;
+                        latestOutputNonFiniteValues=stats.outputNonFiniteValues;
+                        latestScoreNonZeroRows=stats.scoreNonZeroRows;
+                        latestScoreMin=stats.scoreMin;latestScoreMax=stats.scoreMax;
+                        if(stats.gpuInput.valid||!stats.gpuInput.error.empty())latestGpuInputDiagnostics=stats.gpuInput;
+                        if(stats.gpuOutput.valid||!stats.gpuOutput.error.empty())latestGpuOutputDiagnostics=stats.gpuOutput;
                         latestFiniteScoreRows=stats.finiteScoreRows;
                         latestAboveThresholdRows=stats.aboveThresholdRows;
                         latestValidClassRows=stats.validClassRows;
@@ -1559,6 +1580,25 @@ class Engine {
                     job.gpuSyncWait=wait;
                     gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
                     ++gpuPrepFinished;
+                    if(gpuRemoteDiagnostics){
+                        const uint64_t sequence=gpuDiagDispatchCount.fetch_add(1,std::memory_order_relaxed)+1;
+                        if(sequence%static_cast<uint64_t>(gpuDiagEvery)==0){
+                            try{
+                                gpuPreprocessor->diagnose(job.gpu->texture.get(),job.gpu->width,job.gpu->height,
+                                    id,gpuMtx,job.diagnosticBgra,job.stats.gpuInput);
+                                if(job.stats.gpuInput.valid){
+                                    gpuDiagInputSamples.fetch_add(1,std::memory_order_relaxed);
+                                    const uint64_t previous=gpuDiagLastSourceHash.exchange(
+                                        job.stats.gpuInput.sourceHash,std::memory_order_relaxed);
+                                    if(previous&&previous!=job.stats.gpuInput.sourceHash)
+                                        gpuDiagSourceHashChanges.fetch_add(1,std::memory_order_relaxed);
+                                }
+                            }catch(const std::exception& e){
+                                job.stats.gpuInput.error=e.what();
+                                std::cerr<<"[GPU-DIAG] Input readback failed: "<<e.what()<<std::endl;
+                            }
+                        }
+                    }
                     ovDetector->prepareRemote(id,now,job.stats);
                 }
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
@@ -1611,9 +1651,34 @@ class Engine {
                 if(!job.gpu||remoteCallback)ovDetector->wait(id);
                 if(job.error)std::rethrow_exception(job.error);
                 const double callbackWake=std::chrono::duration<double,std::milli>(completionAwake-job.completed).count();
+                std::vector<float> remoteOutput;
+                if(job.gpu&&!job.diagnosticBgra.empty()){
+                    try{remoteOutput=ovDetector->copyOutput(id);}
+                    catch(const std::exception& e){job.stats.gpuOutput.error=e.what();}
+                }
                 auto results=ovDetector->decode(id,job.stats,job.completed);
                 if(!job.gpu||remoteCallback)++callbackCompleted;
-                if(job.gpu){ovDetector->releaseRemoteBinding(id);++gpuCompleted;}
+                if(job.gpu){
+                    ovDetector->releaseRemoteBinding(id);++gpuCompleted;
+                    if(!job.diagnosticBgra.empty()&&!remoteOutput.empty()){
+                        try{
+                            YoloRunStats hostStats;
+                            (void)ovDetector->infer(job.diagnosticBgra,job.width,job.height,hostStats,id);
+                            const auto hostOutput=ovDetector->copyOutput(id);
+                            job.stats.gpuOutput=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
+                            job.stats.gpuOutput.remoteTopScore=job.stats.topScore;
+                            job.stats.gpuOutput.hostTopScore=hostStats.topScore;
+                            job.stats.gpuOutput.remoteDetections=job.stats.detectionCount;
+                            job.stats.gpuOutput.hostDetections=hostStats.detectionCount;
+                            job.stats.gpuOutput.hostInferenceMs=hostStats.inferenceMs;
+                            if(job.stats.gpuOutput.valid)
+                                gpuDiagOutputSamples.fetch_add(1,std::memory_order_relaxed);
+                        }catch(const std::exception& e){
+                            job.stats.gpuOutput.error=e.what();
+                            std::cerr<<"[GPU-DIAG] Host comparison failed: "<<e.what()<<std::endl;
+                        }
+                    }
+                }
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
                     job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
@@ -1940,6 +2005,7 @@ public:
     void setAsyncScheduling(bool split,bool aboveNormal){splitAsyncWake=split;asyncAboveNormal=aboveNormal;}
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void setRemoteExecution(bool callback){remoteCallback=callback;}
+    void setGpuRemoteDiagnostics(bool enabled,int every){gpuRemoteDiagnostics=enabled;gpuDiagEvery=std::clamp(every,1,100000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -2278,6 +2344,11 @@ public:
         float topScore=0;
         std::array<float,6> rawRow0{},bestCandidate{};
         int finiteScoreRows=0,aboveThresholdRows=0,validClassRows=0,validBoxRows=0,bestCandidateIndex=-1;
+        uint64_t outputHash=0;
+        int outputNonFiniteValues=0,scoreNonZeroRows=0;
+        float scoreMin=0.0f,scoreMax=0.0f;
+        GpuInputDiagnostics gpuInputDiagnostics;
+        GpuOutputDiagnostics gpuOutputDiagnostics;
         const auto now=std::chrono::steady_clock::now();
         static auto integritySampleAt=std::chrono::steady_clock::time_point{};
         static DWORD foregroundPidCache=0,foregroundIntegrityCache=0xFFFFFFFFu,hostIntegrityCache=0xFFFFFFFFu;
@@ -2309,6 +2380,9 @@ public:
             finiteScoreRows=latestFiniteScoreRows;aboveThresholdRows=latestAboveThresholdRows;
             validClassRows=latestValidClassRows;validBoxRows=latestValidBoxRows;
             bestCandidateIndex=latestBestCandidateIndex;
+            outputHash=latestOutputHash;outputNonFiniteValues=latestOutputNonFiniteValues;
+            scoreNonZeroRows=latestScoreNonZeroRows;scoreMin=latestScoreMin;scoreMax=latestScoreMax;
+            gpuInputDiagnostics=latestGpuInputDiagnostics;gpuOutputDiagnostics=latestGpuOutputDiagnostics;
             cbmax=0;detCount=latestDetectionCount;topScore=latestTopScore;
             for(const auto& t:callbackSamples)if(t>=cutoff)++callbackCount;
             for(const auto& t:newFrameSamples)if(t>=cutoff)++frameCount;
@@ -2590,6 +2664,46 @@ public:
                 <<" | InputMean="<<inputMean
                 <<" | InputMax="<<inputMax
                 <<" | OutputAbsMax="<<outputAbsMax
+                <<" | OutputHash="<<std::hex<<outputHash<<std::dec
+                <<" | OutputNonFinite="<<outputNonFiniteValues
+                <<" | ScoreNonZeroRows="<<scoreNonZeroRows
+                <<" | ScoreMin/Max="<<scoreMin<<"/"<<scoreMax
+                <<" | OutputHashChanges="<<outputHashChanges.load(std::memory_order_relaxed)
+                <<" | GpuRemoteDiagnostics="<<(gpuRemoteDiagnostics?1:0)
+                <<" | GpuDiagEvery="<<gpuDiagEvery
+                <<" | GpuDiagDispatchSamples="<<gpuDiagDispatchCount.load(std::memory_order_relaxed)
+                <<" | GpuDiagInputSamples="<<gpuDiagInputSamples.load(std::memory_order_relaxed)
+                <<" | GpuDiagOutputSamples="<<gpuDiagOutputSamples.load(std::memory_order_relaxed)
+                <<" | GpuDiagSourceHashChanges="<<gpuDiagSourceHashChanges.load(std::memory_order_relaxed)
+                <<" | GpuInputDiagValid="<<(gpuInputDiagnostics.valid?1:0)
+                <<" | GpuInputDiagReadbackMs="<<gpuInputDiagnostics.readbackMs
+                <<" | GpuInputSourceMean="<<gpuInputDiagnostics.sourceRgbMean
+                <<" | GpuInputGpuMean="<<gpuInputDiagnostics.gpuMean
+                <<" | GpuInputCpuMean="<<gpuInputDiagnostics.cpuMean
+                <<" | GpuInputGpuMinMax="<<gpuInputDiagnostics.gpuMin<<"/"<<gpuInputDiagnostics.gpuMax
+                <<" | GpuInputCpuMinMax="<<gpuInputDiagnostics.cpuMin<<"/"<<gpuInputDiagnostics.cpuMax
+                <<" | GpuInputMaxAbsDiff="<<gpuInputDiagnostics.maxAbsDiff
+                <<" | GpuInputMeanAbsDiff="<<gpuInputDiagnostics.meanAbsDiff
+                <<" | GpuInputRmsDiff="<<gpuInputDiagnostics.rmsDiff
+                <<" | GpuInputGpuNonFinite="<<gpuInputDiagnostics.gpuNonFinite
+                <<" | GpuInputCpuNonFinite="<<gpuInputDiagnostics.cpuNonFinite
+                <<" | GpuInputSourceHash="<<std::hex<<gpuInputDiagnostics.sourceHash
+                <<" | GpuInputGpuHash="<<gpuInputDiagnostics.gpuTensorHash
+                <<" | GpuInputCpuHash="<<gpuInputDiagnostics.cpuTensorHash<<std::dec
+                <<" | GpuInputDiagError="<<([&](){std::string v=gpuInputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\t'||c=='\r'||c=='\n')c='_';return v.empty()?std::string("NA"):v;})()
+                <<" | GpuHostCompareValid="<<(gpuOutputDiagnostics.valid?1:0)
+                <<" | GpuHostCompareMaxAbsDiff="<<gpuOutputDiagnostics.maxAbsDiff
+                <<" | GpuHostCompareMeanAbsDiff="<<gpuOutputDiagnostics.meanAbsDiff
+                <<" | GpuHostCompareRmsDiff="<<gpuOutputDiagnostics.rmsDiff
+                <<" | GpuHostCompareNonFinite="<<gpuOutputDiagnostics.nonFinitePairs
+                <<" | GpuHostCompareRemoteHash="<<std::hex<<gpuOutputDiagnostics.remoteHash
+                <<" | GpuHostCompareHostHash="<<gpuOutputDiagnostics.hostHash<<std::dec
+                <<" | GpuHostCompareRemoteDetections="<<gpuOutputDiagnostics.remoteDetections
+                <<" | GpuHostCompareHostDetections="<<gpuOutputDiagnostics.hostDetections
+                <<" | GpuHostCompareRemoteTopScore="<<gpuOutputDiagnostics.remoteTopScore
+                <<" | GpuHostCompareHostTopScore="<<gpuOutputDiagnostics.hostTopScore
+                <<" | GpuHostCompareHostInferenceMs="<<gpuOutputDiagnostics.hostInferenceMs
+                <<" | GpuHostCompareError="<<([&](){std::string v=gpuOutputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\\t'||c=='\\r'||c=='\\n')c='_';return v.empty()?std::string("NA"):v;})()
                 <<" | Detections="<<detCount
                 <<" | TopScore="<<std::setprecision(5)<<topScore
                 <<" | ScoreRowsFinite/AboveThr="<<finiteScoreRows<<"/"<<aboveThresholdRows
@@ -3380,6 +3494,8 @@ int wmain(int argc,wchar_t** argv) {
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
         bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false;
+        bool gpuRemoteDiagnostics=false;
+        int gpuDiagEvery=120;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -3515,6 +3631,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--async-priority"&&i+1<argc){asyncPriorityPreference=lowerWide(argv[++i]);if(asyncPriorityPreference!=L"normal"&&asyncPriorityPreference!=L"above-normal")throw std::runtime_error("--async-priority must be normal or above-normal");}
             else if(a==L"--legacy-gpu-state")reuseGpuState=false;
             else if(a==L"--gpu-timestamp-profile")gpuTimestampProfile=true;
+            else if(a==L"--gpu-diag")gpuRemoteDiagnostics=true;
+            else if(a==L"--gpu-diag-every"&&i+1<argc){gpuDiagEvery=std::stoi(argv[++i]);if(gpuDiagEvery<1||gpuDiagEvery>100000)throw std::runtime_error("--gpu-diag-every must be 1..100000");}
             else if(a==L"--ov-op-profile")ovOpProfile=true;
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
@@ -3550,6 +3668,14 @@ int wmain(int argc,wchar_t** argv) {
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
         if(ovRemote)ovAsync=true; // Remote tensor uses the existing callback pipeline.
+        if(gpuRemoteDiagnostics){
+            if(!ovRemote||!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||
+               ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake)
+                throw std::runtime_error("GPU diagnostics require --ov-remote, OpenVINO GPU, FP32 input, event dispatch and WGC/DXGI");
+            fixedReadOnly=true;
+            noPreview=true;
+            std::cout<<"[GPU-DIAG] Enabled sampled input readback and same-frame OpenVINO host comparison; fixed read-only is forced."<<std::endl;
+        }
         if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
             throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
@@ -3667,6 +3793,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setAsyncScheduling(asyncWakePreference==L"split",asyncPriorityPreference==L"above-normal");
         e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
         e.setRemoteExecution(remoteCallback);
+        e.setGpuRemoteDiagnostics(gpuRemoteDiagnostics,gpuDiagEvery);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
