@@ -1,6 +1,6 @@
-# CSAssist V2.5.1 — opt-in physical XY motion mask
+# CSAssist V2.5.2 — customizable physical XY mask hotkey
 
-Based on V2.1.14. See [V2.5.1 guide](V2.5.1-Guide.md).
+Based on V2.5.1. See [V2.5.2 guide](V2.5.2-Guide.md) and [V2.5.1 guide](V2.5.1-Guide.md).
 
 # CSAssist V2.1.14 — selectable host output cap
 

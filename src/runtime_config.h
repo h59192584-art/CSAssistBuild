@@ -23,6 +23,7 @@ struct RuntimeSettingsFile {
     std::array<RuntimeClassHotkey,7> classHotkeys{};
     RuntimeClassHotkey crosshairSampleHotkey{0x77,0}; // default F8
     RuntimeClassHotkey deviceOutputHotkey{}; // startup-only; populated from --assist-hotkey
+    RuntimeClassHotkey physicalMaskHotkey{}; // startup-only binding
     int revision=0;
     int roi=416;
     bool crosshairEnabled=false;
@@ -254,6 +255,11 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
                 return false;
             }
         }
+    }
+    if(candidate.physicalMaskHotkey.virtualKey){
+        const auto maskKey=candidate.physicalMaskHotkey.virtualKey;
+        if(maskKey==candidate.deviceOutputHotkey.virtualKey||maskKey==candidate.crosshairSampleHotkey.virtualKey){error="Physical mask hotkey main-key conflict";return false;}
+        for(const auto& key:candidate.classHotkeys)if(key.virtualKey==maskKey){error="Physical mask hotkey conflicts with class hotkey";return false;}
     }
     result=std::move(candidate);
     error.clear();

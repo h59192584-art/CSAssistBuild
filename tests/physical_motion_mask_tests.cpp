@@ -6,6 +6,19 @@
 #include <iostream>
 int main(){
     using G=PhysicalMotionGate;using namespace std::chrono_literals;
+    MaskHotkeyToggle toggle;
+    assert(!toggle.sample(true,true)); // held at startup
+    assert(!toggle.enabled());
+    assert(!toggle.sample(false,true));
+    assert(toggle.sample(true,true)&&toggle.enabled());
+    assert(!toggle.sample(true,true)&&toggle.enabled());
+    assert(!toggle.sample(true,false)&&toggle.enabled());
+    assert(!toggle.sample(false,false));
+    assert(!toggle.sample(true,false)&&toggle.enabled());
+    assert(!toggle.sample(true,true)&&toggle.enabled());
+    assert(!toggle.sample(false,true));
+    assert(toggle.sample(true,true)&&!toggle.enabled());
+    MaskHotkeyToggle initial(true);assert(initial.enabled());
     G g;const auto t=G::Clock::time_point(1s);
     assert(!g.desired(t,true,true,false,false));
     g.publish(true,t);

@@ -519,7 +519,7 @@ class Engine {
     std::thread runtimeConfigThread;
     std::filesystem::path runtimeConfigPath;
     CrosshairSettings runtimeCrosshairSettings{};
-    RuntimeClassHotkey runtimeDeviceOutputHotkey{};
+    RuntimeClassHotkey runtimeDeviceOutputHotkey{},runtimePhysicalMaskHotkey{};
     std::atomic<int> modelInputSize{416};
     int lastPidTargetClass=-1;
     double lastPidTargetX=0.0,lastPidTargetY=0.0;
@@ -648,6 +648,7 @@ class Engine {
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
                         base.crosshairSampleHotkey={crosshairSampleHotkeyVk.load(std::memory_order_acquire),crosshairSampleHotkeyModifiers.load(std::memory_order_acquire)};
                         base.deviceOutputHotkey=runtimeDeviceOutputHotkey;
+                        base.physicalMaskHotkey=runtimePhysicalMaskHotkey;
                         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
@@ -1813,12 +1814,12 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
-    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool maskEnabled=false) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool maskEnabled=false,RuntimeClassHotkey maskHotkey={}) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled);
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled,maskHotkey.virtualKey,maskHotkey.modifiers);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
@@ -1835,6 +1836,7 @@ public:
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
         runtimeDeviceOutputHotkey=settings.deviceOutputHotkey;
+        runtimePhysicalMaskHotkey=settings.physicalMaskHotkey;
         resourceGovernor.configure(settings.resource);
     }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
@@ -3010,6 +3012,7 @@ int wmain(int argc,wchar_t** argv) {
         uint32_t makcuBaud=0;
         unsigned makcuPidRateHz=100;
         bool physicalMotionMask=false;
+        RuntimeClassHotkey physicalMaskHotkey{};
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
@@ -3089,6 +3092,10 @@ int wmain(int argc,wchar_t** argv) {
                 else throw std::runtime_error("--makcu-pid-rate-hz must be 100 or 1000");
             }
             else if(a==L"--physical-motion-mask")physicalMotionMask=true;
+            else if(a==L"--physical-motion-mask-hotkey"){
+                if(i+1>=argc||!runtime_config_detail::parseClassHotkey(wideToUtf8(argv[++i]),physicalMaskHotkey))
+                    throw std::runtime_error("Invalid physical motion mask hotkey");
+            }
             else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
@@ -3178,7 +3185,7 @@ int wmain(int argc,wchar_t** argv) {
             throw std::runtime_error("Startup configuration rejected: "+runtimeConfigError);
         }
         if(benchmarkFps&&(assistArm||makcuTest))throw std::runtime_error("Benchmark must run without device output");
-        if(physicalMotionMask&&(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest))
+        if((physicalMotionMask||physicalMaskHotkey.virtualKey)&&(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest))
             throw std::runtime_error("Physical motion mask requires explicitly armed direct MAKCU and normal session");
         std::optional<PuzzleTrajectory> puzzleData;
         if(!puzzlePath.empty()){
@@ -3198,6 +3205,14 @@ int wmain(int argc,wchar_t** argv) {
                 if(key.virtualKey==gAssistHotkey.vk)
                     throw std::runtime_error("Class "+std::to_string(i)+" hotkey uses the same main key as the device-output hotkey");
             }
+        }
+        startupSettings.physicalMaskHotkey=physicalMaskHotkey;
+        if(physicalMaskHotkey.virtualKey){
+            const int key=physicalMaskHotkey.virtualKey;
+            if(key==startupSettings.deviceOutputHotkey.virtualKey||key==startupSettings.crosshairSampleHotkey.virtualKey)
+                throw std::runtime_error("Physical mask hotkey main-key conflict");
+            for(const auto& c:startupSettings.classHotkeys)if(c.virtualKey==key)
+                throw std::runtime_error("Physical mask hotkey conflicts with class hotkey");
         }
         if(assistHotkeyMode==L"hold")gAssistHotkey.toggle=false;
         else if(assistHotkeyMode==L"toggle")gAssistHotkey.toggle=true;
@@ -3280,7 +3295,7 @@ int wmain(int argc,wchar_t** argv) {
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
             if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask);
+                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask,physicalMaskHotkey);
             else
                 e.configureUdp(udpIp,udpPort,pidSettings);
             const bool hookReady=startGlobalRmbFallback();

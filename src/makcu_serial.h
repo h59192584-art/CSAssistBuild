@@ -32,6 +32,8 @@ class MakcuSerialSender {
     uint32_t baud_=0;
     const unsigned pidRateHz_;
     const bool maskEnabled_;
+    const int maskKey_,maskModifiers_;
+    MaskHotkeyToggle maskToggle_;
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
     bool maskActive_=false,maskChordWasBoth_=false;
@@ -171,7 +173,13 @@ class MakcuSerialSender {
         if(both&&!maskChordWasBoth_)maskChordWindow_=fg;
         maskChordWasBoth_=both;
         const bool emergency=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
-        const bool desired=maskGate_.desired(now,!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_);
+        if(maskKey_){
+            const int modifiers=((GetAsyncKeyState(VK_CONTROL)&0x8000)?1:0)|
+                ((GetAsyncKeyState(VK_SHIFT)&0x8000)?2:0)|((GetAsyncKeyState(VK_MENU)&0x8000)?4:0);
+            if(maskToggle_.sample((GetAsyncKeyState(maskKey_)&0x8000)!=0,modifiers==maskModifiers_))
+                std::cout<<"[INPUT MASK] toggle "<<(maskToggle_.enabled()?"ON":"OFF")<<std::endl;
+        }
+        const bool desired=maskGate_.desired(now,maskToggle_.enabled()&&!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_);
         // If a masked worker stalled for a complete lease, do not re-arm.
         if(maskActive_&&now-lastLeaseWrite_>=std::chrono::milliseconds(maskLeaseMs_))return false;
         if(desired!=maskActive_&&!writeMask(desired))return false;
@@ -336,8 +344,8 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false)
-        : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskEnabled) {
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false,int maskKey=0,int maskModifiers=0)
+        : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskEnabled||maskKey!=0),maskKey_(maskKey),maskModifiers_(maskModifiers),maskToggle_(maskEnabled) {
         if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
@@ -368,6 +376,7 @@ public:
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
             throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
         }
+        if(maskEnabled_)std::cout<<"[INPUT MASK] initial "<<(maskToggle_.enabled()?"ON":"OFF")<<" | toggle VK="<<maskKey_<<" modifiers="<<maskModifiers_<<std::endl;
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
         catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
     }
@@ -499,7 +508,7 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false,int=0,int=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     void shutdownPhysicalMask() noexcept {}
     void publishPhysicalObservation(bool,std::chrono::steady_clock::time_point) noexcept {}

@@ -3,6 +3,21 @@
 #include <chrono>
 #include <cstdint>
 
+// Edge-triggered toggle: ignore a key already held at startup and repeat
+// events until the main key is released. Only a new matching press toggles.
+class MaskHotkeyToggle {
+public:
+    explicit MaskHotkeyToggle(bool enabled=false): enabled_(enabled) {}
+    bool sample(bool mainDown,bool modifiersMatch) noexcept {
+        const bool changed=seen_&&!lastDown_&&mainDown&&modifiersMatch;
+        if(changed)enabled_=!enabled_;
+        lastDown_=mainDown;seen_=true;return changed;
+    }
+    bool enabled() const noexcept {return enabled_;}
+private:
+    bool enabled_,seen_=false,lastDown_=false;
+};
+
 // No device I/O here. Inference publishes the capture timestamp of the latest
 // accepted selected observation; the single serial worker owns the mask state.
 class PhysicalMotionGate {
