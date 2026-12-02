@@ -95,10 +95,12 @@ public:
         winrt::check_hresult(dev_->CreateShaderResourceView(texture,nullptr,view.put()));return view;
     }
     // Returns host-observed wait duration after submission, not GPU execution time.
-    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr) {
+    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,double* mutexWaitMs=nullptr) {
         auto& s=slots_.at(id);UINT64 signalValue=0;
+        const auto lockStart=clock::now();
         {
             std::lock_guard<std::mutex> lk(immediateMutex);
+            if(mutexWaitMs)*mutexWaitMs=std::chrono::duration<double,std::milli>(clock::now()-lockStart).count();
             winrt::com_ptr<ID3D11ShaderResourceView> temporary;
             if(!cachedView){temporary=makeView(texture);cachedView=temporary.get();}
             const UINT dims[4]={w,h,static_cast<UINT>(size_),0};

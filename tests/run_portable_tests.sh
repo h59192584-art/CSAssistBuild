@@ -22,3 +22,6 @@ fi
 
 "$CXX" -std=c++20 -O2 "$ROOT/tests/physical_motion_mask_tests.cpp" -o "$OUT/physical_motion_mask_tests"
 "$OUT/physical_motion_mask_tests"
+
+"$CXX" -std=c++20 -O2 -pthread "$ROOT/tests/async_wake_channels_tests.cpp" -o "$OUT/async_wake_channels_tests"
+"$OUT/async_wake_channels_tests"

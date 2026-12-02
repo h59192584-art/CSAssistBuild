@@ -1,3 +1,7 @@
+# CSAssist V3.1.4 — scheduling diagnostics and notification isolation
+
+Adds split async notification channels, optional above-normal thread priority and per-window host-side timing distributions. Original request ownership, GPU synchronization and device-output code remain unchanged. See [V3.1.4 guide](V3.1.4-Guide.md). CI does not establish hardware latency.
+
 # CSAssist V3.1.3 — capture performance
 
 Adds optional D3D11 Fence event synchronization, persistent per-texture SRV reuse and DuplicateOutput1 BGRA8 probing. Existing CPU paths, control modules and device safety behavior remain intact. See [V3.1.3 guide](V3.1.3-Guide.md). Hardware performance is not established by CI.

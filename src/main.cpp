@@ -9,6 +9,7 @@
 #include "yolo_detector.h"
 #include "openvino_detector.h"
 #include "gpu_preprocess.h"
+#include "async_wake_channels.h"
 #include <d3d11_4.h>
 #include "crosshair_detector.h"
 #include "runtime_config.h"
@@ -272,6 +273,7 @@ class Engine {
         double postprocessMs;
         double dispatchWaitMs;
         double resultAgeMs;
+        double gpuMutexWaitMs=-1,gpuSyncWaitMs=-1,callbackWakeMs=-1,callbackLockMs=-1,submitCallMs=-1;
     };
     std::deque<ConsumerSample> consumerSamples;
     std::chrono::steady_clock::time_point latestFrameTime{};
@@ -294,7 +296,13 @@ class Engine {
     std::condition_variable readbackWakeCv;
     uint64_t readbackWakeGeneration=0;
     std::mutex inferenceMtx;
-    std::condition_variable inferenceCv;
+    AsyncWakeChannels asyncWake;
+    bool splitAsyncWake=true,asyncAboveNormal=false;
+    std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
+    std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
+    void wakeAsyncDispatch(){asyncWake.notifyDispatch(splitAsyncWake);}
+    void wakeAsyncCompletion(){asyncWake.notifyCompletion(splitAsyncWake);}
+    void wakeAllInference(){asyncWake.notifyAll();}
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
@@ -313,6 +321,7 @@ class Engine {
         Clock::time_point captured{},dispatched{},completed{};
         YoloRunStats stats{};
         double dispatchWait=0;
+        double gpuMutexWait=-1,gpuSyncWait=-1,callbackLockWait=-1,submitCall=-1;
         std::exception_ptr error;
     };
     std::array<AsyncJob,2> asyncJobs{};
@@ -907,7 +916,7 @@ class Engine {
         stopping.store(true,std::memory_order_release);
         if(controlSender)controlSender->shutdownPhysicalMask();
         {std::lock_guard<std::mutex> lock(inferenceMtx);}
-        inferenceCv.notify_all();
+        wakeAllInference();
         crosshairCv.notify_all();
         {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
         readbackWakeCv.notify_all();
@@ -1106,7 +1115,7 @@ class Engine {
             inferenceDispatchedAt=dispatchedAt;
             pendingInference=true;
         }
-        if(callbackPipeline)inferenceCv.notify_all();else inferenceCv.notify_one();
+        if(callbackPipeline)wakeAsyncDispatch();else asyncWake.dispatch.notify_one();
     }
 
     void schedulerLoop() {
@@ -1160,7 +1169,8 @@ class Engine {
 
     void publishResult(std::vector<YoloDetection> results,const YoloRunStats& stats,
         const std::shared_ptr<const std::vector<uint8_t>>& framePixels,int frameW,int frameH,
-        Clock::time_point capturedAt,Clock::time_point done,double dispatchWaitMs) {
+        Clock::time_point capturedAt,Clock::time_point done,double dispatchWaitMs,
+        double gpuMutexWaitMs=-1,double gpuSyncWaitMs=-1,double callbackWakeMs=-1,double callbackLockMs=-1,double submitCallMs=-1) {
         using clock=Clock;
         std::lock_guard<std::mutex> publishLock(resultMtx);
         if(stopping.load(std::memory_order_acquire))return;
@@ -1251,7 +1261,7 @@ class Engine {
                     }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
-                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge});
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge,gpuMutexWaitMs,gpuSyncWaitMs,callbackWakeMs,callbackLockMs,submitCallMs});
                     if(reportSamples.size()<4096)reportSamples.push_back(inferenceRunSamples.back());else reportOverflow=true;
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
@@ -1430,7 +1440,7 @@ class Engine {
             clock::time_point dispatchedAt{};
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                inferenceCv.wait(lock,[this] {
+                asyncWake.dispatch.wait(lock,[this] {
                     return stopping.load() || pendingInference;
                 });
                 if(stopping.load())break;
@@ -1500,7 +1510,7 @@ class Engine {
         {std::lock_guard<std::mutex> lock(mtx);
             if(captured>=latestFrameTime){latestFrameTime=captured;++latestFrameSeq;pw=static_cast<int>(w);ph=static_cast<int>(h);}
             consumerSamples.push_back({now,true});while(!consumerSamples.empty()&&now-consumerSamples.front().when>std::chrono::seconds(2))consumerSamples.pop_front();}
-        ++gpuFrames;inferenceCv.notify_all();return true;
+        ++gpuFrames;wakeAsyncDispatch();return true;
     }
     int freeAsyncSlot() const {
         for(int i=0;i<inferenceWorkerCount;++i)if(!asyncJobs[i].busy)return i;
@@ -1519,11 +1529,13 @@ class Engine {
     // Exactly one dispatcher. GPU completion callbacks only publish a fixed-slot
     // record; they do not run PID, decode, GUI, or capture operations.
     void asyncDispatchLoop() {
+        if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Dispatcher priority request failed"<<std::endl;
+        asyncDispatchPriority.store(GetThreadPriority(GetCurrentThread()));
         while(!stopping.load()) {
             int id=-1;
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                inferenceCv.wait(lock,[&]{return stopping.load()||(pendingInference&&freeAsyncSlot()>=0);});
+                asyncWake.dispatch.wait(lock,[&]{return stopping.load()||(pendingInference&&freeAsyncSlot()>=0);});
                 if(stopping.load())break;
                 id=freeAsyncSlot();auto& job=asyncJobs[id];job=AsyncJob{};job.busy=true;
                 job.pixels=std::move(inferencePixels);job.gpu=std::move(inferenceGpuFrame);
@@ -1534,45 +1546,53 @@ class Engine {
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
                 if(job.gpu){
-                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get());
+                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get(),&job.gpuMutexWait);
+                    job.gpuSyncWait=wait;
                     gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
                     ovDetector->prepareRemote(id,now,job.stats);
                 }
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
+                const auto submitStart=Clock::now();
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
-                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.error=error;j.completed=Clock::now();j.complete=true;}
-                    inferenceCv.notify_all();
+                    const auto entered=Clock::now();
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.error=error;j.completed=Clock::now();j.callbackLockWait=std::chrono::duration<double,std::milli>(j.completed-entered).count();j.complete=true;}
+                    wakeAsyncCompletion();
                 });
-                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id].submitted=true;}
-                inferenceCv.notify_all();
+                const double callMs=std::chrono::duration<double,std::milli>(Clock::now()-submitStart).count();
+                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id].submitCall=callMs;asyncJobs[id].submitted=true;}
+                wakeAsyncCompletion();
             } catch(...) {
                 std::string message="Unknown async dispatch failure";
                 try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
                 // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
                 try{ovDetector->wait(id);}catch(...){}
                 {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
-                inferenceCv.notify_all();std::runtime_error e(message);asyncFailure("dispatch",e);break;
+                wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
         }
-        inferenceCv.notify_all();
+        wakeAllInference();
     }
     void asyncCompletionLoop() {
+        if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Completion priority request failed"<<std::endl;
+        asyncCompletionPriority.store(GetThreadPriority(GetCurrentThread()));
         for(;;){
             int id=-1;
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                inferenceCv.wait(lock,[&]{return completedAsyncSlot()>=0||(stopping.load()&&std::none_of(asyncJobs.begin(),asyncJobs.end(),[](const auto& j){return j.busy;}));});
+                completionWaitCv().wait(lock,[&]{return completedAsyncSlot()>=0||(stopping.load()&&std::none_of(asyncJobs.begin(),asyncJobs.end(),[](const auto& j){return j.busy;}));});
                 id=completedAsyncSlot();if(id<0)break;
             }
             try {
+                const auto completionAwake=Clock::now();
                 // The callback already signaled completion; wait here only drains the callback itself.
                 ovDetector->wait(id);auto& job=asyncJobs[id];if(job.error)std::rethrow_exception(job.error);
+                const double callbackWake=std::chrono::duration<double,std::milli>(completionAwake-job.completed).count();
                 auto results=ovDetector->decode(id,job.stats,job.completed);++callbackCompleted;if(job.gpu)++gpuCompleted;
-                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait);
+                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall);
             }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
-            inferenceCv.notify_all();
+            wakeAsyncDispatch();
         }
     }
 
@@ -1891,6 +1911,7 @@ public:
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
     void setGpuCaptureOptions(const std::string& sync,bool modernDxgi){gpuSyncPreference=sync;preferDxgiOutput1=modernDxgi;}
+    void setAsyncScheduling(bool split,bool aboveNormal){splitAsyncWake=split;asyncAboveNormal=aboveNormal;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -2045,7 +2066,7 @@ public:
         if(controlSender&&controlSender->isDirectMakcu())controlSender->setPuzzleArmed(false);
         if(puzzleThread.joinable())puzzleThread.join();
         if(runtimeConfigThread.joinable())runtimeConfigThread.join();
-        inferenceCv.notify_all();
+        wakeAllInference();
         if(schedulerThread.joinable())schedulerThread.join();
         for(auto& thread:inferenceThreads)
             if(thread.joinable())thread.join();
@@ -2360,6 +2381,7 @@ public:
             previousWindowTick=windowTick;
             const double windowFps=windowMs&&!overflow?1000.0*recentSamples.size()/windowMs:0.0;
             std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
+            std::vector<double> gpuMutexTimes,gpuSyncTimes,callbackWakeTimes,callbackLockTimes,submitCallTimes;
             prepTimes.reserve(recentSamples.size());
             runTimes.reserve(recentSamples.size());
             postTimes.reserve(recentSamples.size());
@@ -2370,6 +2392,11 @@ public:
                 postTimes.push_back(sample.postprocessMs);
                 dispatchWaitTimes.push_back(sample.dispatchWaitMs);
                 resultAgeTimes.push_back(sample.resultAgeMs);
+                if(sample.gpuMutexWaitMs>=0)gpuMutexTimes.push_back(sample.gpuMutexWaitMs);
+                if(sample.gpuSyncWaitMs>=0)gpuSyncTimes.push_back(sample.gpuSyncWaitMs);
+                if(sample.callbackWakeMs>=0)callbackWakeTimes.push_back(sample.callbackWakeMs);
+                if(sample.callbackLockMs>=0)callbackLockTimes.push_back(sample.callbackLockMs);
+                if(sample.submitCallMs>=0)submitCallTimes.push_back(sample.submitCallMs);
             }
             auto percentile=[](std::vector<double> values,double q) {
                 if(values.empty())return 0.0;
@@ -2398,6 +2425,10 @@ public:
             const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
             const double dispatchWaitP95=percentile(dispatchWaitTimes,0.95);
             const double dispatchWaitMax=maximum(dispatchWaitTimes);
+            const auto diagnosticTriplet=[&](const std::vector<double>& v){
+                if(v.empty())return std::string("NA");
+                std::ostringstream os;os<<std::fixed<<std::setprecision(3)<<percentile(v,0.5)<<"/"<<percentile(v,0.95)<<"/"<<maximum(v)<<"ms";return os.str();
+            };
             static bool logInitialized=false;
             static std::ofstream perfLog;
             if(!logInitialized) {
@@ -2483,6 +2514,16 @@ public:
                 <<" | GpuSrvCreates="<<gpuSrvCreates.load()
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
+                <<" | AsyncWakeMode="<<(callbackPipeline?(splitAsyncWake?"SPLIT":"LEGACY"):"OFF")
+                <<" | AsyncDispatchPriority="<<asyncDispatchPriority.load()
+                <<" | AsyncCompletionPriority="<<asyncCompletionPriority.load()
+                <<" | AsyncScheduleSamples="<<callbackWakeTimes.size()
+                <<" | GpuScheduleSamples="<<gpuMutexTimes.size()
+                <<" | GpuMutexWaitP50/P95/Max="<<diagnosticTriplet(gpuMutexTimes)
+                <<" | GpuSyncWaitP50/P95/Max="<<diagnosticTriplet(gpuSyncTimes)
+                <<" | CallbackWakeP50/P95/Max="<<diagnosticTriplet(callbackWakeTimes)
+                <<" | CallbackLockP50/P95/Max="<<diagnosticTriplet(callbackLockTimes)
+                <<" | SubmitCallP50/P95/Max="<<diagnosticTriplet(submitCallTimes)
                 <<" | DxgiApi="<<(captureBackend=="DXGI"?(usingDxgiOutput1.load()?"DuplicateOutput1":"DuplicateOutput"):"NA")
                 <<" | PreprocessBackend="<<preprocessPathName
                 <<" | InputMean="<<inputMean
@@ -3276,7 +3317,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
-        std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto";
+        std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -3407,6 +3448,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
+            else if(a==L"--async-wake"&&i+1<argc){asyncWakePreference=lowerWide(argv[++i]);if(asyncWakePreference!=L"split"&&asyncWakePreference!=L"legacy")throw std::runtime_error("--async-wake must be split or legacy");}
+            else if(a==L"--async-priority"&&i+1<argc){asyncPriorityPreference=lowerWide(argv[++i]);if(asyncPriorityPreference!=L"normal"&&asyncPriorityPreference!=L"above-normal")throw std::runtime_error("--async-priority must be normal or above-normal");}
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
@@ -3555,6 +3598,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
         e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
+        e.setAsyncScheduling(asyncWakePreference==L"split",asyncPriorityPreference==L"above-normal");
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -3588,7 +3632,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.3] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.4] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
