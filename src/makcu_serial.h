@@ -1,5 +1,9 @@
 #pragma once
 #include "output_cancel_gate.h"
+#include "physical_motion_mask.h"
+#include <vector>
+#include <initializer_list>
+#include <iostream>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -27,6 +31,13 @@ class MakcuSerialSender {
     std::wstring portName_;
     uint32_t baud_=0;
     const unsigned pidRateHz_;
+    const bool maskEnabled_;
+    PhysicalMotionGate maskGate_;
+    std::atomic<bool> maskShuttingDown_{false};
+    bool maskActive_=false,maskChordWasBoth_=false;
+    HWND maskChordWindow_=nullptr;
+    std::chrono::steady_clock::time_point lastLeaseWrite_{};
+    static constexpr uint32_t maskLeaseMs_=250;
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
@@ -104,6 +115,84 @@ class MakcuSerialSender {
         if(!WriteFile(port_,data,length,&sent,nullptr)) return false;
         return sent==length;
     }
+    // Only used during opted-in startup or by the serial worker. Read the exact
+    // frame size, not a large buffer that waits out the COM read timeout.
+    bool readExact(unsigned char* out,DWORD n) {
+        DWORD total=0;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+        while(total<n&&std::chrono::steady_clock::now()<deadline){
+            DWORD got=0;
+            if(!ReadFile(port_,out+total,n-total,&got,nullptr)||!got)return false;
+            total+=got;
+        }
+        return total==n;
+    }
+    std::vector<unsigned char> binaryQuery(unsigned char opcode,std::initializer_list<unsigned char> payload) {
+        std::vector<unsigned char> frame{0xde,0xad,static_cast<unsigned char>(payload.size()),0,opcode};
+        frame.insert(frame.end(),payload.begin(),payload.end());
+        PurgeComm(port_,PURGE_RXCLEAR);
+        if(!writeAll(reinterpret_cast<const char*>(frame.data()),static_cast<DWORD>(frame.size())))return {};
+        unsigned char h[5]{};
+        if(!readExact(h,5)||h[0]!=0xde||h[1]!=0xad||h[4]!=opcode||h[3]!=0||h[2]>64||h[2]==0)return {};
+        std::vector<unsigned char> reply(h[2]);
+        if(!readExact(reply.data(),static_cast<DWORD>(reply.size())))return {};
+        return reply;
+    }
+    bool verifyMask(bool enabled) {
+        const auto reply=binaryQuery(0x56,{});
+        if(reply.size()!=40)return false;
+        const auto locks=static_cast<uint16_t>(reply[1]|(static_cast<uint16_t>(reply[2])<<8));
+        return enabled?PhysicalMotionGate::axesMasked(locks):PhysicalMotionGate::axesClear(locks);
+    }
+    bool writeMask(bool enabled) {
+        static constexpr char on[]="km.move_mask(1,1,1,1)\r\n";
+        static constexpr char off[]="km.move_mask(0,0,0,0)\r\n";
+        if(!writeAll(enabled?on:off,static_cast<DWORD>(enabled?sizeof(on)-1:sizeof(off)-1)))return false;
+        lastLeaseWrite_=std::chrono::steady_clock::now();
+        if(!verifyMask(enabled))return false;
+        maskActive_=enabled;
+        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")<<" (device snapshot confirmed)"<<std::endl;
+        return true;
+    }
+    bool setupMaskLease() {
+        // Require a firmware that explicitly confirms full-scope expiry clears
+        // physical masks. Older button-only auto-release is insufficient.
+        const auto before=binaryQuery(0x6e,{1});
+        if(before.size()!=5||before[0]||before[1]||before[2]||before[3]||before[4]||!verifyMask(false))return false;
+        const auto reply=binaryQuery(0x6e,{static_cast<unsigned char>(maskLeaseMs_),0,0,0,1});
+        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1)return false;
+        lastLeaseWrite_=std::chrono::steady_clock::now();
+        return writeMask(false);
+    }
+    bool serviceMask() {
+        const auto now=std::chrono::steady_clock::now();
+        const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000);
+        HWND fg=GetForegroundWindow();
+        if(both&&!maskChordWasBoth_)maskChordWindow_=fg;
+        maskChordWasBoth_=both;
+        const bool emergency=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
+        const bool desired=maskGate_.desired(now,!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_);
+        // If a masked worker stalled for a complete lease, do not re-arm.
+        if(maskActive_&&now-lastLeaseWrite_>=std::chrono::milliseconds(maskLeaseMs_))return false;
+        if(desired!=maskActive_&&!writeMask(desired))return false;
+        if(now-lastLeaseWrite_>=std::chrono::milliseconds(80)){
+            static constexpr char beat[]="km.heartbeat()\r\n";
+            if(!writeAll(beat,static_cast<DWORD>(sizeof(beat)-1)))return false;
+            lastLeaseWrite_=std::chrono::steady_clock::now();
+        }
+        return true;
+    }
+    void finishMask() {
+        // If verification fails, stop sending commands and leave the device
+        // lease enabled. It will expire rather than being renewed by moves.
+        if(!writeMask(false)){
+            std::cerr<<"[INPUT MASK] release unconfirmed; stopping serial writes for firmware lease expiry"<<std::endl;
+            return;
+        }
+        const auto reply=binaryQuery(0x6e,{0,0,0,0,1});
+        if(reply.size()!=5||reply[0]||reply[1]||reply[2]||reply[3])
+            std::cerr<<"[INPUT MASK] lease disable unconfirmed; physical XY already released"<<std::endl;
+    }
     std::string queryVersion() {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         static constexpr char query[]="km.version()\r\n";
@@ -138,7 +227,9 @@ class MakcuSerialSender {
             {
                 std::unique_lock<std::mutex> lock(mtx_);
                 // Sleep until a pending source is eligible. No spin and no catch-up burst.
-                for(;;) {
+                if(maskEnabled_){
+                    cv_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stopping_||!puzzleQueue_.empty()||(pending_&&pidRate.ready(std::chrono::steady_clock::now()));});
+                }else for(;;) {
                     cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
                     if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
                     cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty();});
@@ -164,6 +255,12 @@ class MakcuSerialSender {
                     else havePuzzle=true;
                     cv_.notify_all();
                 }
+            }
+            // Service even when no movement is pending: a lost target, released
+            // button, focus change or stopped inference must release the mouse.
+            if(maskEnabled_&&!serviceMask()){
+                failed_.store(true,std::memory_order_release);writeErrors_.fetch_add(1,std::memory_order_relaxed);
+                cv_.notify_all();break;
             }
             // Recheck each source independently immediately before its own write.
             // The two vectors are never summed, so opposite directions cannot
@@ -201,6 +298,7 @@ class MakcuSerialSender {
                 break;
             }
             const auto writeCompleted=std::chrono::steady_clock::now();
+            if(maskEnabled_)lastLeaseWrite_=writeCompleted;
 #ifdef CSASSIST_V3_CONTROL
             // A successful host write is not a physical device acknowledgement.
             {std::lock_guard<std::mutex> lock(writtenMovesMtx_);
@@ -233,12 +331,13 @@ class MakcuSerialSender {
                 written_.fetch_add(1,std::memory_order_relaxed);
             }
         }
+        if(maskEnabled_)finishMask();
     }
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100)
-        : portName_(widen(portName)),pidRateHz_(pidRateHz) {
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false)
+        : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskEnabled) {
         if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
@@ -265,7 +364,12 @@ public:
             throw std::runtime_error("MAKCU identified but could not configure command echo");
         }
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
-        worker_=std::thread(&MakcuSerialSender::workerMain,this);
+        if(maskEnabled_&&!setupMaskLease()){
+            CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
+            throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
+        }
+        try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
+        catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
     }
     ~MakcuSerialSender() {
         outputGate_.setArmed(false);
@@ -282,6 +386,11 @@ public:
 
     void setArmed(bool enabled) {
         outputGate_.setArmed(enabled);
+        if(maskEnabled_&&!enabled)maskGate_.publish(false,{});
+    }
+    void shutdownPhysicalMask() noexcept {if(maskEnabled_)maskShuttingDown_.store(true,std::memory_order_release);}
+    void publishPhysicalObservation(bool found,std::chrono::steady_clock::time_point captured) noexcept {
+        if(maskEnabled_)maskGate_.publish(found,captured);
     }
     // Invalidate a queued or dequeued PID contribution on control reset.
     // Does not affect the independent trajectory lane or change hotkey state.
@@ -390,8 +499,10 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
+    void shutdownPhysicalMask() noexcept {}
+    void publishPhysicalObservation(bool,std::chrono::steady_clock::time_point) noexcept {}
     void cancelPendingPid() {}
     void setPuzzleArmed(bool) {}
     bool sendPuzzleMove(int,int){return false;}

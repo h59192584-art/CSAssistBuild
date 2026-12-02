@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 3.1.1 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 3.1.2 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -128,3 +128,8 @@ set_tests_properties(observation_gap_diagnostics PROPERTIES TIMEOUT 20)
 add_executable(capture_geometry_tests tests/capture_geometry_tests.cpp)
 target_compile_features(capture_geometry_tests PRIVATE cxx_std_20)
 add_test(NAME capture_geometry COMMAND capture_geometry_tests)
+
+# Device-free physical motion state-machine regression.
+add_executable(physical_motion_mask_tests tests/physical_motion_mask_tests.cpp)
+target_compile_features(physical_motion_mask_tests PRIVATE cxx_std_20)
+add_test(NAME physical_motion_mask_gate COMMAND physical_motion_mask_tests)

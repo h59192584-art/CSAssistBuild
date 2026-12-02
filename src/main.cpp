@@ -893,6 +893,7 @@ class Engine {
     // This also wakes workers when no new desktop frames are arriving.
     void requestWorkerStop() {
         stopping.store(true,std::memory_order_release);
+        if(controlSender)controlSender->shutdownPhysicalMask();
         {std::lock_guard<std::mutex> lock(inferenceMtx);}
         inferenceCv.notify_all();
         crosshairCv.notify_all();
@@ -1295,6 +1296,7 @@ class Engine {
                     };
                     if(assistHotkeyResetPending.exchange(false,std::memory_order_acq_rel))resetOutput();
                     observationFresh=isObservationFresh();
+                    controlSender->publishPhysicalObservation(observationFresh&&aim.has_value(),capturedAt);
                     const bool keyHeld=assistHotkeyDown.load(std::memory_order_acquire);
                     if(!keyHeld) {
                         resetOutput();
@@ -2008,12 +2010,12 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
-    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool maskEnabled=false) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz);
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
@@ -3209,6 +3211,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring puzzleProcess;
         uint32_t makcuBaud=0;
         unsigned makcuPidRateHz=100;
+        bool physicalMotionMask=false;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
@@ -3287,6 +3290,7 @@ int wmain(int argc,wchar_t** argv) {
                 else if(v==L"1000")makcuPidRateHz=1000;
                 else throw std::runtime_error("--makcu-pid-rate-hz must be 100 or 1000");
             }
+            else if(a==L"--physical-motion-mask")physicalMotionMask=true;
             else if(a==L"--makcu-test")makcuTest=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
@@ -3378,6 +3382,8 @@ int wmain(int argc,wchar_t** argv) {
             throw std::runtime_error("Startup configuration rejected: "+runtimeConfigError);
         }
         if(benchmarkFps&&(assistArm||makcuTest))throw std::runtime_error("Benchmark must run without device output");
+        if(physicalMotionMask&&(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest))
+            throw std::runtime_error("Physical motion mask requires explicitly armed direct MAKCU and normal session");
         std::optional<PuzzleTrajectory> puzzleData;
         if(!puzzlePath.empty()){
             if(!assistArm||outputMode!=L"makcu"||fixedReadOnly||benchmarkFps||makcuTest||puzzleProcess.empty())
@@ -3478,7 +3484,7 @@ int wmain(int argc,wchar_t** argv) {
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
             if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz);
+                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask);
             else
                 e.configureUdp(udpIp,udpPort,pidSettings);
             const bool hookReady=startGlobalRmbFallback();
@@ -3505,7 +3511,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.1] WGC / DXGI / GDI capture; optional read-only GPU remote experiment; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.2] WGC / DXGI / GDI capture; optional read-only GPU remote experiment; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

@@ -19,3 +19,6 @@ fi
 
 "$CXX" -std=c++20 -O2 "$ROOT/tests/capture_geometry_tests.cpp" -o "$OUT/capture_geometry_tests"
 "$OUT/capture_geometry_tests"
+
+"$CXX" -std=c++20 -O2 "$ROOT/tests/physical_motion_mask_tests.cpp" -o "$OUT/physical_motion_mask_tests"
+"$OUT/physical_motion_mask_tests"
