@@ -9,7 +9,7 @@
 #include <vector>
 
 struct GpuRemoteTensorInputDiagnostics {
-    bool valid=false,matchesSource=false,copyToValid=false;
+    bool valid=false,matchesSource=false,copyToValid=false,copyToErrorPresent=false;
     uint64_t comparedValues=0,finitePairs=0,remoteHash=0,sourceHash=0,copyToHash=0,copyToFinitePairs=0;
     uint64_t nonFinitePairs=0,remoteNonFinite=0,sourceNonFinite=0;
     double readbackMs=-1.0,copyToReadbackMs=-1.0;
