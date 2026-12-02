@@ -60,7 +60,7 @@ inline uint64_t gpuDiagnosticHashFloats(const std::vector<float>& values) noexce
 }
 
 inline GpuRemoteTensorInputDiagnostics compareGpuRemoteTensorInput(
-    const std::vector<float>& remote,const std::vector<float>& source,double readbackMs) noexcept {
+    const std::vector<float>& remote,const std::vector<float>& source,double readbackMs) {
     GpuRemoteTensorInputDiagnostics result;
     result.readbackMs=readbackMs;
     result.remoteHash=gpuDiagnosticHashFloats(remote);
