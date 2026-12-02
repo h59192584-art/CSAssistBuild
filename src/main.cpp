@@ -13,7 +13,7 @@
 #include "crosshair_detector.h"
 #include "runtime_config.h"
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include "capture_geometry.h"
 #include <windows.graphics.capture.interop.h>
 #include <Windows.Graphics.DirectX.Direct3D11.interop.h>
@@ -284,6 +284,11 @@ class Engine {
     std::thread desktopCaptureThread;
     std::string captureBackend="WGC";
     winrt::com_ptr<IDXGIOutputDuplication> duplication;
+    std::string gpuSyncPreference="auto";
+    bool preferDxgiOutput1=true;
+    std::atomic<bool> usingDxgiOutput1{false};
+    std::atomic<double> gpuSyncWaitLastMs{-1.0};
+    std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
     std::condition_variable readbackWakeCv;
@@ -293,7 +298,7 @@ class Engine {
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
-    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;UINT width=0,height=0;};
+    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;};
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
@@ -1473,7 +1478,10 @@ class Engine {
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
-            if(!out->texture||out->width!=w||out->height!=h){out->texture=gpuPreprocessor->makeTexture(w,h);out->width=w;out->height=h;}
+            if(!out->texture||out->width!=w||out->height!=h){
+                auto texture=gpuPreprocessor->makeTexture(w,h);auto view=gpuPreprocessor->makeView(texture.get());
+                out->view=std::move(view);out->texture=std::move(texture);out->width=w;out->height=h;++gpuSrvCreates;
+            }
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
             ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
             // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
@@ -1525,7 +1533,11 @@ class Engine {
                 auto& job=asyncJobs[id];const auto now=Clock::now();
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
-                if(job.gpu){gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx);ovDetector->prepareRemote(id,now,job.stats);}
+                if(job.gpu){
+                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get());
+                    gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
+                    ovDetector->prepareRemote(id,now,job.stats);
+                }
                 else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
@@ -1662,6 +1674,7 @@ class Engine {
     }
     void setupDuplication(HMONITOR monitor) {
         duplication=nullptr;
+        usingDxgiOutput1.store(false,std::memory_order_relaxed);
         winrt::com_ptr<IDXGIAdapter> adapter;
         check_hresult(dev.as<IDXGIDevice>()->GetAdapter(adapter.put()));
         for(UINT i=0;;++i) {
@@ -1674,6 +1687,17 @@ class Engine {
             if(desc.Monitor!=monitor)continue;
             if(desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY&&desc.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
                 throw std::runtime_error("DXGI rotated display is not supported; select WGC or GDI.");
+            // Keep the existing BGRA8 format contract in both modes.
+            if(preferDxgiOutput1) {
+                auto output5=output.try_as<IDXGIOutput5>();
+                if(output5){
+                    const DXGI_FORMAT formats[]={DXGI_FORMAT_B8G8R8A8_UNORM};
+                    const HRESULT modern=output5->DuplicateOutput1(dev.get(),0,1,formats,duplication.put());
+                    if(SUCCEEDED(modern)){usingDxgiOutput1.store(true,std::memory_order_relaxed);return;}
+                    duplication=nullptr;
+                    std::cout<<"[DXGI] DuplicateOutput1 unavailable, trying legacy BGRA8 path; HRESULT="<<std::hex<<modern<<std::dec<<std::endl;
+                }
+            }
             auto output1=output.as<IDXGIOutput1>();
             check_hresult(output1->DuplicateOutput(dev.get(),duplication.put()));
             return;
@@ -1866,6 +1890,7 @@ public:
     }
     void setBenchmarkFps(int fps){benchmarkFps=fps;}
     void setReadbackWakeMode(bool enabled){readbackWakeMode=enabled;}
+    void setGpuCaptureOptions(const std::string& sync,bool modernDxgi){gpuSyncPreference=sync;preferDxgiOutput1=modernDxgi;}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
@@ -1900,12 +1925,14 @@ public:
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
                 if(ovRemote) {
-                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount);
+                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,gpuSyncPreference);
+                    gpuFramePool.reserve(4);
                     for(int id=0;id<inferenceWorkerCount;++id) {
                         gpuPreprocessor->selfTest(gpuMtx,id);
                         ovDetector->bindRemote(id,gpuPreprocessor->buffer(id));
                     }
                     preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
+                    std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | persistent per-texture SRV"<<std::endl;
                     gpuPathEnabled.store(true,std::memory_order_release);
                     std::cout<<"[GPU-INPUT] Ready: remote inference input; CPU preview/reticle copies only when requested"<<std::endl;
                 }
@@ -2453,6 +2480,10 @@ public:
                 <<" | GpuInputFrames="<<gpuFrames.load()
                 <<" | GpuInputCompleted="<<gpuCompleted.load()
                 <<" | GpuPoolDrops="<<gpuPoolDrops.load()
+                <<" | GpuSrvCreates="<<gpuSrvCreates.load()
+                <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
+                <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
+                <<" | DxgiApi="<<(captureBackend=="DXGI"?(usingDxgiOutput1.load()?"DuplicateOutput1":"DuplicateOutput"):"NA")
                 <<" | PreprocessBackend="<<preprocessPathName
                 <<" | InputMean="<<inputMean
                 <<" | InputMax="<<inputMax
@@ -3245,7 +3276,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
-        std::wstring ovInputPrecision=L"fp32";
+        std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto";
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
@@ -3374,6 +3405,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
+            else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
+            else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
@@ -3521,6 +3554,7 @@ int wmain(int argc,wchar_t** argv) {
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
+        e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
@@ -3554,7 +3588,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.2] WGC / DXGI / GDI capture; selectable GPU remote input; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.3] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")

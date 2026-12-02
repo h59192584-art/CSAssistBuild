@@ -2,6 +2,8 @@
 // D3D11 GPU-only BGRA crop -> RGB NCHW float. A per-request shared input
 // buffer is never reused before OpenVINO completes its request.
 #include <d3d11.h>
+#include <d3d11_4.h>
+#include <windows.h>
 #include <d3dcompiler.h>
 #include <winrt/base.h>
 #include <chrono>
@@ -22,10 +24,21 @@ class GpuPreprocessor {
     int size_;
     winrt::com_ptr<ID3D11ComputeShader> shader_;
     winrt::com_ptr<ID3D11Buffer> constants_;
+    winrt::com_ptr<ID3D11DeviceContext4> fenceContext_;
+    winrt::com_ptr<ID3D11Fence> fence_;
+    UINT64 fenceValue_=0; // protected by immediateMutex
+    struct EventHandle {
+        HANDLE value=nullptr;
+        ~EventHandle(){if(value)CloseHandle(value);}
+        EventHandle()=default;
+        EventHandle(const EventHandle&)=delete;
+        EventHandle& operator=(const EventHandle&)=delete;
+    };
     struct Slot {
         winrt::com_ptr<ID3D11Buffer> buffer;
         winrt::com_ptr<ID3D11UnorderedAccessView> uav;
         winrt::com_ptr<ID3D11Query> query;
+        EventHandle ready;
     };
     std::array<Slot,2> slots_;
     static constexpr char source_[]=R"HLSL(
@@ -42,7 +55,7 @@ cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unu
 }
 )HLSL";
 public:
-    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests):dev_(d),ctx_(c),size_(side) {
+    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto"):dev_(d),ctx_(c),size_(side) {
         if(!d||!c||requests<1||requests>2)throw std::runtime_error("Invalid GPU preprocessor device or request count");
         winrt::com_ptr<ID3DBlob> code,errors;
         HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
@@ -59,7 +72,17 @@ public:
             winrt::check_hresult(dev_->CreateUnorderedAccessView(s.buffer.get(),&ud,s.uav.put()));
             D3D11_QUERY_DESC q{};q.Query=D3D11_QUERY_EVENT;winrt::check_hresult(dev_->CreateQuery(&q,s.query.put()));
         }
+        if(syncMode!="auto"&&syncMode!="query"&&syncMode!="fence")throw std::invalid_argument("Unknown GPU sync mode");
+        if(syncMode!="query") {
+            winrt::com_ptr<ID3D11Device5> device5;
+            bool ok=SUCCEEDED(dev_->QueryInterface(__uuidof(ID3D11Device5),device5.put_void()))&&
+                SUCCEEDED(ctx_->QueryInterface(__uuidof(ID3D11DeviceContext4),fenceContext_.put_void()))&&
+                SUCCEEDED(device5->CreateFence(0,D3D11_FENCE_FLAG_NONE,__uuidof(ID3D11Fence),fence_.put_void()));
+            if(ok)for(int i=0;i<requests;++i){slots_[i].ready.value=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!slots_[i].ready.value)ok=false;}
+            if(!ok){fence_=nullptr;fenceContext_=nullptr;if(syncMode=="fence")throw std::runtime_error("D3D11 fence unavailable; select query or auto");}
+        }
     }
+    const char* syncMode() const noexcept {return fence_?"FENCE_EVENT":"QUERY_POLL";}
     ID3D11Buffer* buffer(int i) const {return slots_.at(i).buffer.get();}
     // GPU crop texture, owned by the caller until commands complete.
     winrt::com_ptr<ID3D11Texture2D> makeTexture(UINT w,UINT h) {
@@ -67,25 +90,46 @@ public:
         td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_SHADER_RESOURCE;
         winrt::com_ptr<ID3D11Texture2D> t;winrt::check_hresult(dev_->CreateTexture2D(&td,nullptr,t.put()));return t;
     }
-    void run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex) {
-        auto& s=slots_.at(id);
+    winrt::com_ptr<ID3D11ShaderResourceView> makeView(ID3D11Texture2D* texture) {
+        winrt::com_ptr<ID3D11ShaderResourceView> view;
+        winrt::check_hresult(dev_->CreateShaderResourceView(texture,nullptr,view.put()));return view;
+    }
+    // Returns host-observed wait duration after submission, not GPU execution time.
+    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr) {
+        auto& s=slots_.at(id);UINT64 signalValue=0;
         {
             std::lock_guard<std::mutex> lk(immediateMutex);
-            winrt::com_ptr<ID3D11ShaderResourceView> view;
-            winrt::check_hresult(dev_->CreateShaderResourceView(texture,nullptr,view.put()));
+            winrt::com_ptr<ID3D11ShaderResourceView> temporary;
+            if(!cachedView){temporary=makeView(texture);cachedView=temporary.get();}
             const UINT dims[4]={w,h,static_cast<UINT>(size_),0};
             ctx_->UpdateSubresource(constants_.get(),0,nullptr,dims,0,0);
-            ID3D11Buffer* cb=constants_.get();ID3D11ShaderResourceView* srv=view.get();ID3D11UnorderedAccessView* uav=s.uav.get();
+            ID3D11Buffer* cb=constants_.get();ID3D11ShaderResourceView* srv=cachedView;ID3D11UnorderedAccessView* uav=s.uav.get();
             ctx_->CSSetShader(shader_.get(),nullptr,0);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
             ctx_->Dispatch((size_+7)/8,(size_+7)/8,1);
             srv=nullptr;uav=nullptr;cb=nullptr;ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShader(nullptr,nullptr,0);
-            ctx_->End(s.query.get());ctx_->Flush();
+            if(fence_){signalValue=++fenceValue_;winrt::check_hresult(fenceContext_->Signal(fence_.get(),signalValue));}
+            else ctx_->End(s.query.get());
+            // Keep explicit submission: remote OpenCL import must see completed writes.
+            ctx_->Flush();
         }
         // Explicit GPU completion before handing the shared buffer to OpenCL.
         // No CPU pixel map or upload on the inference path.
-        const auto deadline=clock::now()+std::chrono::seconds(2);
+        const auto waitStart=clock::now();
+        const auto elapsed=[&]{return std::chrono::duration<double,std::milli>(clock::now()-waitStart).count();};
+        if(fence_) {
+            auto completed=fence_->GetCompletedValue();
+            if(completed==UINT64_MAX)throw std::runtime_error("D3D11 fence device removed");
+            if(completed<signalValue){
+                winrt::check_hresult(fence_->SetEventOnCompletion(signalValue,s.ready.value));
+                if(WaitForSingleObject(s.ready.value,2000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU preprocess fence event timeout/failure");
+                completed=fence_->GetCompletedValue();
+                if(completed==UINT64_MAX||completed<signalValue)throw std::runtime_error("GPU fence completion invalid");
+            }
+            return elapsed();
+        }
+        const auto deadline=waitStart+std::chrono::seconds(2);
         for(;;){BOOL done=FALSE;HRESULT hr;{std::lock_guard<std::mutex> lk(immediateMutex);hr=ctx_->GetData(s.query.get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);}
-            winrt::check_hresult(hr);if(hr==S_OK&&done)return;
+            winrt::check_hresult(hr);if(hr==S_OK&&done)return elapsed();
             if(clock::now()>=deadline)throw std::runtime_error("GPU preprocess fence timeout");
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
@@ -96,7 +140,8 @@ public:
         constexpr UINT w=17,h=19;std::vector<uint8_t> src(w*h*4);
         for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){auto p=(y*w+x)*4;src[p]=static_cast<uint8_t>(x*11);src[p+1]=static_cast<uint8_t>(y*13);src[p+2]=static_cast<uint8_t>((x*3+y*7)%256);src[p+3]=255;}
         auto t=makeTexture(w,h);{std::lock_guard<std::mutex> lk(mu);ctx_->UpdateSubresource(t.get(),0,nullptr,src.data(),w*4,0);}
-        run(t.get(),w,h,id,mu);
+        auto view=makeView(t.get());
+        run(t.get(),w,h,id,mu,view.get());
         D3D11_BUFFER_DESC bd{};buffer(id)->GetDesc(&bd);bd.Usage=D3D11_USAGE_STAGING;bd.BindFlags=0;bd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         winrt::com_ptr<ID3D11Buffer> staging;winrt::check_hresult(dev_->CreateBuffer(&bd,nullptr,staging.put()));
         std::vector<float> result(size_*size_*3);

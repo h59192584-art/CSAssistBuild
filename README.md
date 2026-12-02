@@ -1,3 +1,7 @@
+# CSAssist V3.1.3 — capture performance
+
+Adds optional D3D11 Fence event synchronization, persistent per-texture SRV reuse and DuplicateOutput1 BGRA8 probing. Existing CPU paths, control modules and device safety behavior remain intact. See [V3.1.3 guide](V3.1.3-Guide.md). Hardware performance is not established by CI.
+
 # CSAssist V3.1.2 — integrated capture and input options
 
 Based on V3.1.1 and V2.5.1. GPU remote input is selectable from the desktop console, and physical motion masking remains an opt-in device feature with firmware lease checks. See [V3.1.2 guide](V3.1.2-Guide.md).
