@@ -1,5 +1,7 @@
 #pragma once
 #include "output_cancel_gate.h"
+#include "physical_mouse_lock.h"
+#include <iostream>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -36,6 +38,11 @@ class MakcuSerialSender {
 #endif
     std::condition_variable cv_;
     bool stopping_=false;
+    PhysicalMouseLockConfig physicalLockConfig_{}; // protected by mtx_
+    bool physicalLockReset_=false,physicalLockConfigured_=false;
+    // 0 = no lock requested / unlock written, 1 = lock written, 2 = unknown (I/O error).
+    // This is host write status, not a firmware ACK.
+    std::atomic<int> physicalLockWriteState_{0};
     bool pending_=false;
     int pendingX_=0,pendingY_=0;
     std::chrono::steady_clock::time_point pendingAt_{};
@@ -127,23 +134,53 @@ class MakcuSerialSender {
            s.find("V29")!=std::string::npos) return true;
         return false;
     }
+    bool writePhysicalLock(bool enabled) {
+        const char* x=enabled?"km.lock_mx(1)\r\n":"km.lock_mx(0)\r\n";
+        const char* y=enabled?"km.lock_my(1)\r\n":"km.lock_my(0)\r\n";
+        const bool xok=writeAll(x,static_cast<DWORD>(std::char_traits<char>::length(x)));
+        const bool yok=writeAll(y,static_cast<DWORD>(std::char_traits<char>::length(y)));
+        physicalLockWriteState_.store(xok&&yok?(enabled?1:0):2,std::memory_order_release);
+        if(!xok||!yok)writeErrors_.fetch_add(1,std::memory_order_relaxed);
+        return xok&&yok;
+    }
     void workerMain() {
         BalancedMotionScheduler fusion;
         FixedOutputRate pidRate(pidRateHz_);
+        PhysicalMouseLockChord physicalChord;
+        bool lockMayBeActive=false;
         for(;;) {
             int px=0,py=0;
             bool havePid=false,havePuzzle=false;
+            int lockAction=-1;
             uint64_t generation=0,puzzleGen=0;
             std::chrono::steady_clock::time_point queuedAt{},oldestFrameAt{},newestFrameAt{};
             {
                 std::unique_lock<std::mutex> lock(mtx_);
-                // Sleep until a pending source is eligible. No spin and no catch-up burst.
+                // The same serial owner handles lock transitions before motion.
+                // Poll only while enabled; otherwise preserve the idle sleep path.
                 for(;;) {
-                    cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
-                    if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
-                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty();});
+                    if(stopping_)break;
+                    const auto now=std::chrono::steady_clock::now();
+                    const auto c=physicalLockConfig_;
+                    bool a=false,b=false,esc=false;
+                    if(c.enabled){
+                        a=(GetAsyncKeyState(c.key1)&0x8000)!=0;
+                        b=(GetAsyncKeyState(c.key2)&0x8000)!=0;
+                        esc=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
+                    }
+                    const bool want=physicalChord.update(c,a,b,esc);
+                    if(physicalLockReset_){physicalLockReset_=false;lockAction=0;break;}
+                    if(want!=lockMayBeActive){lockAction=want?1:0;break;}
+                    if(!puzzleQueue_.empty()||(pending_&&pidRate.ready(now)))break;
+                    if(c.enabled){
+                        auto wake=now+std::chrono::milliseconds(4);
+                        if(pending_&&pidRate.nextAllowed()<wake)wake=pidRate.nextAllowed();
+                        cv_.wait_until(lock,wake);
+                    }else if(pending_)cv_.wait_until(lock,pidRate.nextAllowed());
+                    else cv_.wait(lock);
                 }
                 if(stopping_) break;
+                if(lockAction<0){
                 const auto now=std::chrono::steady_clock::now();
                 const bool hasPid=pending_&&pidRate.ready(now);
                 const bool hasPuzzle=!puzzleQueue_.empty();
@@ -164,6 +201,16 @@ class MakcuSerialSender {
                     else havePuzzle=true;
                     cv_.notify_all();
                 }
+                }
+            }
+            if(lockAction>=0){
+                if(lockAction==1)lockMayBeActive=true; // even a partial write may lock an axis
+                if(!writePhysicalLock(lockAction==1)){
+                    failed_.store(true,std::memory_order_release);
+                    cv_.notify_all();break;
+                }
+                lockMayBeActive=(lockAction==1);
+                continue;
             }
             // Recheck each source independently immediately before its own write.
             // The two vectors are never summed, so opposite directions cannot
@@ -233,6 +280,13 @@ class MakcuSerialSender {
                 written_.fetch_add(1,std::memory_order_relaxed);
             }
         }
+        // Normal stop and serial failure both attempt to restore both axes.
+        if(lockMayBeActive||physicalLockWriteState_.load()==2){
+            if(!writePhysicalLock(false)){
+                failed_.store(true,std::memory_order_release);
+                std::cerr<<"[MAKCU] XY restore write failed; power-cycle the box if the physical mouse is stuck."<<std::endl;
+            }
+        }
     }
 
 public:
@@ -275,6 +329,7 @@ public:
         }
         cv_.notify_all();
         if(worker_.joinable()) worker_.join();
+        if(physicalLockWriteState_.load()==2&&port_!=INVALID_HANDLE_VALUE)writePhysicalLock(false);
         if(port_!=INVALID_HANDLE_VALUE) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE; }
     }
     MakcuSerialSender(const MakcuSerialSender&)=delete;
@@ -283,6 +338,20 @@ public:
     void setArmed(bool enabled) {
         outputGate_.setArmed(enabled);
     }
+    void configurePhysicalMouseLock(PhysicalMouseLockConfig c){
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if(stopping_)return;
+            if(!physicalLockConfigured_){
+                physicalLockConfigured_=true;
+                // Clear a stale lock left by a previous abnormal process exit.
+                physicalLockReset_=true;
+            }
+            physicalLockConfig_=c;
+        }
+        cv_.notify_one();
+    }
+    int physicalMouseLockWriteState()const{return physicalLockWriteState_.load(std::memory_order_acquire);}
     // Invalidate a queued or dequeued PID contribution on control reset.
     // Does not affect the independent trajectory lane or change hotkey state.
     // Wait for a committed host write to finish; physical device actions cannot be recalled.
@@ -392,6 +461,8 @@ class MakcuSerialSender {
 public:
     explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
+    void configurePhysicalMouseLock(PhysicalMouseLockConfig){}
+    int physicalMouseLockWriteState()const{return 0;}
     void cancelPendingPid() {}
     void setPuzzleArmed(bool) {}
     bool sendPuzzleMove(int,int){return false;}

@@ -38,5 +38,8 @@
   "assist_enabled": false,
   "v3_downstream_latency_ms": "8",
   "puzzle_mode": "json",
-  "puzzle_stages": "0,1"
+  "puzzle_stages": "0,1",
+  "physical_mouse_lock_enabled": false,
+  "physical_mouse_lock_key1": "key-f9",
+  "physical_mouse_lock_key2": "key-f10"
 }

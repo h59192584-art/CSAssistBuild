@@ -20,6 +20,7 @@ struct RuntimeClassHotkey {
 };
 struct RuntimeSettingsFile {
     PidSettings pid;
+    PhysicalMouseLockConfig physicalMouseLock{};
     std::array<RuntimeClassHotkey,7> classHotkeys{};
     RuntimeClassHotkey crosshairSampleHotkey{0x77,0}; // default F8
     RuntimeClassHotkey deviceOutputHotkey{}; // startup-only; populated from --assist-hotkey
@@ -203,6 +204,19 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
        !d("velocity_alpha",candidate.pid.velocityAlpha,0.01,1)||
        !d("max_target_speed",candidate.pid.maxTargetSpeed,50,10000)) {
         error="A global/PID/crosshair value in runtime_params.ini is outside its valid range";return false;
+    }
+    if(!parseBool(values,"physical_mouse_lock.enabled",candidate.physicalMouseLock.enabled)){
+        error="Invalid physical mouse lock enable switch";return false;
+    }
+    for(const auto& field:{std::string("key1"),std::string("key2")}){
+        const auto it=values.find("physical_mouse_lock."+field);
+        if(it==values.end())continue;
+        const int key=physicalLockKey(it->second);
+        if(!key){error="Invalid physical mouse lock "+field;return false;}
+        (field=="key1"?candidate.physicalMouseLock.key1:candidate.physicalMouseLock.key2)=key;
+    }
+    if(candidate.physicalMouseLock.key1==candidate.physicalMouseLock.key2){
+        error="Physical mouse lock requires two different keys";return false;
     }
     if(candidate.resource.low>=candidate.resource.high) {error="GPU low threshold must be less than high threshold";return false;}
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||

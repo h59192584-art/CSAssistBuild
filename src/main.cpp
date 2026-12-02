@@ -520,6 +520,7 @@ class Engine {
     std::filesystem::path runtimeConfigPath;
     CrosshairSettings runtimeCrosshairSettings{};
     RuntimeClassHotkey runtimeDeviceOutputHotkey{};
+    PhysicalMouseLockConfig runtimePhysicalMouseLock{}; // startup then config watcher only
     std::atomic<int> modelInputSize{416};
     int lastPidTargetClass=-1;
     double lastPidTargetX=0.0,lastPidTargetY=0.0;
@@ -648,6 +649,7 @@ class Engine {
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
                         base.crosshairSampleHotkey={crosshairSampleHotkeyVk.load(std::memory_order_acquire),crosshairSampleHotkeyModifiers.load(std::memory_order_acquire)};
                         base.deviceOutputHotkey=runtimeDeviceOutputHotkey;
+                        base.physicalMouseLock=runtimePhysicalMouseLock;
                         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
@@ -662,6 +664,8 @@ class Engine {
                                 std::lock_guard<std::mutex> lock(settingsMtx);
                                 runtimePidSettings=next.pid;
                             }
+                            runtimePhysicalMouseLock=next.physicalMouseLock;
+                            if(controlSender&&controlSender->isDirectMakcu()&&!stopping.load())controlSender->configurePhysicalMouseLock(next.physicalMouseLock);
                             configureClassHotkeys(next);
                             idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
                             activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
@@ -1780,6 +1784,7 @@ public:
         if(controlSender&&controlSender->isDirectMakcu())controlSender->setPuzzleArmed(false);
         if(puzzleThread.joinable())puzzleThread.join();
         if(runtimeConfigThread.joinable())runtimeConfigThread.join();
+        if(controlSender&&controlSender->isDirectMakcu())controlSender->configurePhysicalMouseLock({});
         inferenceCv.notify_all();
         if(schedulerThread.joinable())schedulerThread.join();
         for(auto& thread:inferenceThreads)
@@ -1817,6 +1822,7 @@ public:
             runtimePidSettings=settings;
         }
         controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz);
+        controlSender->configurePhysicalMouseLock(runtimePhysicalMouseLock);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
@@ -1833,6 +1839,7 @@ public:
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
         runtimeDeviceOutputHotkey=settings.deviceOutputHotkey;
+        runtimePhysicalMouseLock=settings.physicalMouseLock;
         resourceGovernor.configure(settings.resource);
     }
     void configureCrosshair(const std::filesystem::path& configPath,bool enabled) {
@@ -2347,6 +2354,7 @@ public:
                         <<" | MakcuExpired="<<controlSender->outputExpired()
                         <<" | MakcuCancelled="<<controlSender->outputCancelled()
                         <<" | MakcuWriteErrors="<<controlSender->outputWriteErrors()
+                        <<" | PhysicalMouseLockWriteState="<<controlSender->physicalMouseLockWriteState()
                         <<" | PuzzleRunning="<<(puzzleRunning.load()?1:0)
                         <<" | PuzzleStarts="<<puzzleStarts.load()
                         <<" | PuzzleStops="<<puzzleStops.load()

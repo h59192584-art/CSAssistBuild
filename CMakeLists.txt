@@ -122,3 +122,7 @@ add_executable(observation_gap_tests tests/observation_gap_tests.cpp src/observa
 target_compile_features(observation_gap_tests PRIVATE cxx_std_20)
 add_test(NAME observation_gap_diagnostics COMMAND observation_gap_tests)
 set_tests_properties(observation_gap_diagnostics PROPERTIES TIMEOUT 20)
+
+add_executable(physical_mouse_lock_tests tests/physical_mouse_lock_tests.cpp)
+target_compile_features(physical_mouse_lock_tests PRIVATE cxx_std_20)
+add_test(NAME physical_mouse_lock_tests COMMAND physical_mouse_lock_tests)

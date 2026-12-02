@@ -647,6 +647,8 @@ public:
     uint64_t puzzleBackpressure()const{return makcu_?makcu_->puzzleBackpressure():0;}
     uint64_t puzzleLateWrites()const{return makcu_?makcu_->puzzleLateWrites():0;}
     double puzzleQueueWaitEmaMs()const{return makcu_?makcu_->puzzleQueueWaitEmaMs():0.0;}
+    void configurePhysicalMouseLock(PhysicalMouseLockConfig c){if(makcu_)makcu_->configurePhysicalMouseLock(c);}
+    int physicalMouseLockWriteState()const{return makcu_?makcu_->physicalMouseLockWriteState():0;}
     bool isDirectMakcu()const{return static_cast<bool>(makcu_);}
     uint32_t makcuBaud()const{return makcu_?makcu_->baud():0;}
     unsigned makcuPidRateHz()const{return makcu_?makcu_->pidRateHz():0;}
