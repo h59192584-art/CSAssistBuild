@@ -474,8 +474,8 @@ public:
     }
 
     // Direct USB2/COM output. PID calculation is shared with the UDP backend.
-    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100)
-      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz)) {}
+    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100,bool maskEnabled=false)
+      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz,maskEnabled)) {}
 
     ~UdpPidSender() {
         if(socket_!=INVALID_SOCKET)closesocket(socket_);
@@ -636,6 +636,8 @@ public:
     }
 
     void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}
+    void shutdownPhysicalMask() noexcept {if(makcu_)makcu_->shutdownPhysicalMask();}
+    void publishPhysicalObservation(bool found,std::chrono::steady_clock::time_point captured) noexcept {if(makcu_)makcu_->publishPhysicalObservation(found,captured);}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
     void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
     bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}

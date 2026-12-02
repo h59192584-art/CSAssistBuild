@@ -122,3 +122,8 @@ add_executable(observation_gap_tests tests/observation_gap_tests.cpp src/observa
 target_compile_features(observation_gap_tests PRIVATE cxx_std_20)
 add_test(NAME observation_gap_diagnostics COMMAND observation_gap_tests)
 set_tests_properties(observation_gap_diagnostics PROPERTIES TIMEOUT 20)
+
+# V2.5.1 pure state-machine tests (no device or GPU required).
+add_executable(physical_motion_mask_tests tests/physical_motion_mask_tests.cpp)
+target_compile_features(physical_motion_mask_tests PRIVATE cxx_std_20)
+add_test(NAME physical_motion_mask_gate COMMAND physical_motion_mask_tests)

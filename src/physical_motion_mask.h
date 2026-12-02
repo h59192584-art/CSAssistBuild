@@ -1,0 +1,32 @@
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+
+// No device I/O here. Inference publishes the capture timestamp of the latest
+// accepted selected observation; the single serial worker owns the mask state.
+class PhysicalMotionGate {
+public:
+    using Clock=std::chrono::steady_clock;
+    static constexpr auto maxAge=std::chrono::milliseconds(100);
+    void publish(bool found,Clock::time_point captured) noexcept {
+        observation_.store(found?captured.time_since_epoch().count():0,std::memory_order_release);
+    }
+    bool desired(Clock::time_point now,bool armed,bool both,bool emergency,bool foregroundChanged) noexcept {
+        if(!both) blocked_=false;
+        else if(emergency||foregroundChanged) blocked_=true;
+        if(!armed||!both||emergency||blocked_)return false;
+        const auto ticks=observation_.load(std::memory_order_acquire);
+        if(!ticks)return false;
+        const auto captured=Clock::time_point(Clock::duration(ticks));
+        return now>=captured&&now-captured<=maxAge;
+    }
+    static bool axesMasked(uint16_t locks) noexcept {
+        constexpr uint16_t x=1u<<5, xp=1u<<6, xn=1u<<7, y=1u<<8, yp=1u<<9, yn=1u<<10;
+        return ((locks&x)||((locks&xp)&&(locks&xn)))&&((locks&y)||((locks&yp)&&(locks&yn)));
+    }
+    static bool axesClear(uint16_t locks) noexcept {return (locks&0x07e0u)==0;}
+private:
+    std::atomic<Clock::duration::rep> observation_{0};
+    bool blocked_=false; // single serial worker only
+};

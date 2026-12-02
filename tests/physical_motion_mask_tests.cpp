@@ -1,0 +1,33 @@
+#include "../src/physical_motion_mask.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <iostream>
+int main(){
+    using G=PhysicalMotionGate;using namespace std::chrono_literals;
+    G g;const auto t=G::Clock::time_point(1s);
+    assert(!g.desired(t,true,true,false,false));
+    g.publish(true,t);
+    assert(!g.desired(t,false,true,false,false));
+    assert(!g.desired(t,true,false,false,false));
+    assert(g.desired(t,true,true,false,false));
+    assert(g.desired(t+100ms,true,true,false,false));
+    assert(!g.desired(t+101ms,true,true,false,false));
+    assert(!g.desired(t-1ms,true,true,false,false));
+    assert(!g.desired(t,true,true,true,false));
+    assert(!g.desired(t,true,true,false,false));
+    assert(!g.desired(t,true,false,false,false));
+    assert(g.desired(t,true,true,false,false));
+    assert(!g.desired(t,true,true,false,true));
+    assert(!g.desired(t,true,true,false,false));
+    assert(!g.desired(t,true,false,false,false));
+    g.publish(false,{});
+    assert(!g.desired(t,true,true,false,false));
+    assert(G::axesMasked((1u<<5)|(1u<<8)));
+    assert(G::axesMasked((1u<<6)|(1u<<7)|(1u<<9)|(1u<<10)));
+    assert(!G::axesMasked((1u<<5)|(1u<<9)));
+    assert(G::axesClear(0x001fu));
+    assert(!G::axesClear(1u<<10));
+    std::cout<<"physical motion gate tests passed\n";
+}

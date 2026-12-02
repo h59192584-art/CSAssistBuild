@@ -16,3 +16,6 @@ if [[ "$(uname -m)" == "x86_64" ]]; then
  "$CXX" -std=c++20 -O2 "$ROOT/tests/preprocess_tests.cpp" "$ROOT/src/preprocess.cpp" "$OUT/preprocess_avx2.o" -o "$OUT/preprocess_tests"
  "$OUT/preprocess_tests"
 fi
+
+"$CXX" -std=c++20 -O2 "$ROOT/tests/physical_motion_mask_tests.cpp" -o "$OUT/physical_motion_mask_tests"
+"$OUT/physical_motion_mask_tests"

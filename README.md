@@ -1,3 +1,7 @@
+# CSAssist V2.5.1 — opt-in physical XY motion mask
+
+Based on V2.1.14. See [V2.5.1 guide](V2.5.1-Guide.md).
+
 # CSAssist V2.1.14 — selectable host output cap
 
 Adds 100 Hz (default) and experimental 1000 Hz host write-start rate limits. Restart required. Neither is a measured device report rate. See [V2.1.14 guide](V2.1.14-Guide.md).
