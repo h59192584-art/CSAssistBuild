@@ -406,14 +406,20 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V3.1.8-Complete-Build.zip') -Force
       - name: Check release tag identity
+        id: release_tag_check
         if: github.ref == 'refs/heads/v3.1.8-remote-tensor-validation'
         shell: pwsh
         run: |
           $existing = git ls-remote origin refs/tags/v3.1.8
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
-          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v3.1.8 tag points to a different commit; refusing overwrite" }
+          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) {
+            Write-Host "v3.1.8 release tag already points to a previously published commit. Keep that immutable release and publish this exact build as workflow artifacts."
+            "publish_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
       - name: Publish V3.1.8 build and source release assets
-        if: github.ref == 'refs/heads/v3.1.8-remote-tensor-validation'
+        if: github.ref == 'refs/heads/v3.1.8-remote-tensor-validation' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v3.1.8
