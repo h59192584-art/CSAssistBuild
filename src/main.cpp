@@ -13,7 +13,8 @@
 #include "crosshair_detector.h"
 #include "runtime_config.h"
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
+#include "capture_geometry.h"
 #include <windows.graphics.capture.interop.h>
 #include <Windows.Graphics.DirectX.Direct3D11.interop.h>
 #include <winrt/base.h>
@@ -276,6 +277,9 @@ class Engine {
     int inferenceWorkerCount=1;
     std::atomic<uint64_t> supersededResults{0};
     std::thread readbackThread;
+    std::thread desktopCaptureThread;
+    std::string captureBackend="WGC";
+    winrt::com_ptr<IDXGIOutputDuplication> duplication;
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
     std::condition_variable readbackWakeCv;
@@ -753,7 +757,7 @@ class Engine {
         if(hr==E_INVALIDARG)hr=create(levels+1,2);
         check_hresult(hr);
         auto dxgi=dev.as<IDXGIDevice>();
-        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),
+        if(captureBackend=="WGC")check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),
             reinterpret_cast<::IInspectable**>(put_abi(rtdev))));
         winrt::com_ptr<IDXGIAdapter> actual;
         check_hresult(dxgi->GetAdapter(actual.put()));
@@ -895,6 +899,45 @@ class Engine {
         {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
         readbackWakeCv.notify_all();
     }
+    void publishCpuFrame(std::vector<uint8_t> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
+        using clock=Clock;
+        if(stopping.load())return;
+        const auto completedAt=clock::now();
+        const double age=std::chrono::duration<double,std::milli>(
+            completedAt-capturedAt).count();
+        auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
+        bool published=false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if(capturedAt>=latestFrameTime) {
+                pixels=frameData;
+                pw=static_cast<int>(completedWidth);
+                ph=static_cast<int>(completedHeight);
+                latestFrameTime=capturedAt;
+                ++latestFrameSeq;
+                readbackSamples.push_back(completedAt);
+                while(!readbackSamples.empty() &&
+                    completedAt-readbackSamples.front()>std::chrono::seconds(2))
+                    readbackSamples.pop_front();
+                if(eventDispatch) {
+                    consumerSamples.push_back({completedAt,true});
+                    while(!consumerSamples.empty() &&
+                        completedAt-consumerSamples.front().when>std::chrono::seconds(2))
+                        consumerSamples.pop_front();
+                }
+                readbackAgeMs=age;
+                published=true;
+            }
+        }
+        if(published) {
+            enqueueCrosshairFrame(frameData,static_cast<int>(completedWidth),
+                static_cast<int>(completedHeight),capturedAt);
+            if(eventDispatch)
+                enqueueInferenceFrame(frameData,static_cast<int>(completedWidth),
+                    static_cast<int>(completedHeight),capturedAt,completedAt);
+            requestPreview();
+        }
+    }
     void readbackLoop() {
         using clock=std::chrono::steady_clock;
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
@@ -962,41 +1005,7 @@ class Engine {
                 }
 
                 if(gotFrame) {
-                    const auto completedAt=clock::now();
-                    const double age=std::chrono::duration<double,std::milli>(
-                        completedAt-capturedAt).count();
-                    auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
-                    bool published=false;
-                    {
-                        std::lock_guard<std::mutex> lock(mtx);
-                        if(capturedAt>=latestFrameTime) {
-                            pixels=frameData;
-                            pw=static_cast<int>(completedWidth);
-                            ph=static_cast<int>(completedHeight);
-                            latestFrameTime=capturedAt;
-                            ++latestFrameSeq;
-                            readbackSamples.push_back(completedAt);
-                            while(!readbackSamples.empty() &&
-                                completedAt-readbackSamples.front()>std::chrono::seconds(2))
-                                readbackSamples.pop_front();
-                            if(eventDispatch) {
-                                consumerSamples.push_back({completedAt,true});
-                                while(!consumerSamples.empty() &&
-                                    completedAt-consumerSamples.front().when>std::chrono::seconds(2))
-                                    consumerSamples.pop_front();
-                            }
-                            readbackAgeMs=age;
-                            published=true;
-                        }
-                    }
-                    if(published) {
-                        enqueueCrosshairFrame(frameData,static_cast<int>(completedWidth),
-                            static_cast<int>(completedHeight),capturedAt);
-                        if(eventDispatch)
-                            enqueueInferenceFrame(frameData,static_cast<int>(completedWidth),
-                                static_cast<int>(completedHeight),capturedAt,completedAt);
-                        requestPreview();
-                    }
+                    publishCpuFrame(std::move(out),completedWidth,completedHeight,capturedAt);
                 }
             } catch(winrt::hresult_error const& e) {
                 {
@@ -1427,7 +1436,7 @@ class Engine {
     }
 
     bool enqueueGpuFrame(ID3D11Texture2D* src,UINT w,UINT h,int x,int y,Clock::time_point captured) {
-        if(!allowInferenceDispatch())return true;
+        if(stopping.load()||!allowInferenceDispatch())return true;
         std::shared_ptr<GpuFrame> out;
         {
             std::lock_guard<std::mutex> lock(gpuMtx);
@@ -1450,7 +1459,9 @@ class Engine {
             inferenceWidth=static_cast<int>(w);inferenceHeight=static_cast<int>(h);
             inferenceCapturedAt=captured;inferenceDispatchedAt=now;pendingInference=true;
         }
-        {std::lock_guard<std::mutex> lock(mtx);consumerSamples.push_back({now,true});while(!consumerSamples.empty()&&now-consumerSamples.front().when>std::chrono::seconds(2))consumerSamples.pop_front();}
+        {std::lock_guard<std::mutex> lock(mtx);
+            if(captured>=latestFrameTime){latestFrameTime=captured;++latestFrameSeq;pw=static_cast<int>(w);ph=static_cast<int>(h);}
+            consumerSamples.push_back({now,true});while(!consumerSamples.empty()&&now-consumerSamples.front().when>std::chrono::seconds(2))consumerSamples.pop_front();}
         ++gpuFrames;inferenceCv.notify_all();return true;
     }
     int freeAsyncSlot() const {
@@ -1523,6 +1534,218 @@ class Engine {
         }
     }
 
+    void submitDesktopTexture(ID3D11Texture2D* src, Clock::time_point capturedAt, Clock::time_point callbackWorkStart) {
+        D3D11_TEXTURE2D_DESC d{};
+        src->GetDesc(&d);
+        if(!d.Width||!d.Height||d.SampleDesc.Count!=1)return;
+
+        const auto region=captureRegion(static_cast<int>(d.Width),static_cast<int>(d.Height),size.load(),offx,offy);
+        const UINT w=static_cast<UINT>(region.width),h=static_cast<UINT>(region.height);
+        const int x=region.x,y=region.y;
+        // Explicitly selected read-only remote input: no staging texture, Map,
+        // CPU pixel vector, or host input upload on the steady-state frame path.
+        if(gpuPathEnabled.load(std::memory_order_acquire)) {
+            if(d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)throw std::runtime_error("Remote capture requires BGRA8 UNORM");
+            const auto start=Clock::now();
+            enqueueGpuFrame(src,w,h,x,y,capturedAt);
+            const auto end=Clock::now();
+            std::lock_guard<std::mutex> lock(mtx);
+            fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
+            const double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
+            ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
+            const double work=std::chrono::duration<double,std::milli>(end-callbackWorkStart).count();
+            callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
+            return;
+        }
+        // Submit the ROI GPU copy quickly. A separate worker polls and maps
+        // completed staging slots, so WGC's callback never performs CPU readback.
+        size_t chosen=SlotCount;
+        auto start=std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> gpuLock(gpuMtx);
+            ensureSlots(w,h,d.Format);
+            for(size_t n=0;n<SlotCount;++n) {
+                const size_t idx=(nextSlot+n)%SlotCount;
+                if(!slots[idx].pending){chosen=idx;break;}
+            }
+            if(chosen!=SlotCount) {
+                D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,
+                    static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
+                ctx->CopySubresourceRegion(
+                    slots[chosen].texture.get(),0,0,0,0,src,0,&box);
+                ctx->End(slots[chosen].query.get());
+                slots[chosen].pending=true;
+                slots[chosen].capturedAt=capturedAt;
+                nextSlot=(chosen+1)%SlotCount;
+                // DONOTFLUSH polling below must have submitted GPU commands.
+                // Flush is asynchronous; it does not wait for the GPU to finish.
+                ctx->Flush();
+            }
+        }
+        if(chosen==SlotCount) {
+            ++readbackSkipped;
+            return;
+        }
+        if(readbackWakeMode) {
+            {std::lock_guard<std::mutex> lock(readbackWakeMtx);++readbackWakeGeneration;}
+            readbackWakeCv.notify_one();
+        }
+        auto end=std::chrono::steady_clock::now();
+        double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
+            ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
+            const double work=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-callbackWorkStart).count();
+            callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
+        }
+    }
+    void recordDesktopFrame(Clock::time_point capturedAt, Clock::time_point receivedAt) {
+        std::lock_guard<std::mutex> lock(mtx);
+        callbackSamples.push_back(receivedAt);
+        newFrameSamples.push_back(capturedAt);
+        while(!callbackSamples.empty()&&receivedAt-callbackSamples.front()>std::chrono::seconds(2))callbackSamples.pop_front();
+        while(!newFrameSamples.empty()&&receivedAt-newFrameSamples.front()>std::chrono::seconds(2))newFrameSamples.pop_front();
+        if(captureBackend=="DXGI") {
+            wgcCallbackLagSamples.push_back({receivedAt,std::max(0.0,std::chrono::duration<double,std::milli>(receivedAt-capturedAt).count())});
+            while(!wgcCallbackLagSamples.empty()&&receivedAt-wgcCallbackLagSamples.front().first>std::chrono::seconds(2))wgcCallbackLagSamples.pop_front();
+        }
+        if(last.time_since_epoch().count()) {
+            const double dt=std::chrono::duration<double>(receivedAt-last).count();
+            if(dt>0)fps=fps==0?1.0/dt:0.15/dt+0.85*fps;
+        }
+        last=receivedAt;
+    }
+    void setupDuplication(HMONITOR monitor) {
+        duplication=nullptr;
+        winrt::com_ptr<IDXGIAdapter> adapter;
+        check_hresult(dev.as<IDXGIDevice>()->GetAdapter(adapter.put()));
+        for(UINT i=0;;++i) {
+            winrt::com_ptr<IDXGIOutput> output;
+            const HRESULT hr=adapter->EnumOutputs(i,output.put());
+            if(hr==DXGI_ERROR_NOT_FOUND)break;
+            check_hresult(hr);
+            DXGI_OUTPUT_DESC desc{};
+            check_hresult(output->GetDesc(&desc));
+            if(desc.Monitor!=monitor)continue;
+            if(desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY&&desc.Rotation!=DXGI_MODE_ROTATION_UNSPECIFIED)
+                throw std::runtime_error("DXGI rotated display is not supported; select WGC or GDI.");
+            auto output1=output.as<IDXGIOutput1>();
+            check_hresult(output1->DuplicateOutput(dev.get(),duplication.put()));
+            return;
+        }
+        throw std::runtime_error("DXGI output not found on capture adapter.");
+    }
+    void dxgiCaptureLoop(HMONITOR monitor) {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            struct ApartmentGuard { ~ApartmentGuard(){winrt::uninit_apartment();} } apartment;
+            while(!stopping.load()) {
+                DXGI_OUTDUPL_FRAME_INFO info{};
+                winrt::com_ptr<IDXGIResource> resource;
+                const HRESULT hr=duplication->AcquireNextFrame(50,&info,resource.put());
+                if(hr==DXGI_ERROR_WAIT_TIMEOUT)continue;
+                if(hr==DXGI_ERROR_ACCESS_LOST) {
+                    // Desktop switches/mode changes invalidate the duplication object.
+                    duplication=nullptr;
+                    bool recovered=false;
+                    for(int attempt=0;attempt<20&&!stopping.load();++attempt) {
+                        try {setupDuplication(monitor);recovered=true;break;}
+                        catch(...) {std::this_thread::sleep_for(std::chrono::milliseconds(100));}
+                    }
+                    if(stopping.load())break;
+                    if(!recovered)throw std::runtime_error("DXGI duplication lost; restart after display/session change.");
+                    continue;
+                }
+                check_hresult(hr);
+                struct FrameGuard { IDXGIOutputDuplication* d; ~FrameGuard(){d->ReleaseFrame();} } guard{duplication.get()};
+                // Ignore pointer-only updates: no new desktop image was presented.
+                if(!info.LastPresentTime.QuadPart||!resource)continue;
+                LARGE_INTEGER frequency{};
+                QueryPerformanceFrequency(&frequency);
+                const auto receivedAt=Clock::now();
+                const auto ticks=frequency.QuadPart>0?static_cast<int64_t>(static_cast<long double>(info.LastPresentTime.QuadPart)*10000000.0L/frequency.QuadPart):0;
+                const auto capturedAt=qpc100nsToSteady(ticks);
+                recordDesktopFrame(capturedAt,receivedAt);
+                if(!diagnosticOnly.load()) {
+                    auto texture=resource.as<ID3D11Texture2D>();
+                    submitDesktopTexture(texture.get(),capturedAt,receivedAt);
+                }
+            }
+        } catch(winrt::hresult_error const& e) {
+            std::wcerr<<L"[DXGI] "<<e.message().c_str()<<L"\n";
+            fatalWorkerFailure.store(true);requestWorkerStop();
+        } catch(std::exception const& e) {
+            std::cerr<<"[DXGI] "<<e.what()<<std::endl;
+            fatalWorkerFailure.store(true);requestWorkerStop();
+        }
+    }
+    void gdiCaptureLoop(HMONITOR monitor) {
+        // One persistent screen DC and reusable top-down BGRA DIB. Only ROI is copied.
+        struct GdiResources {
+            HDC screen=nullptr,mem=nullptr;
+            HBITMAP bitmap=nullptr;
+            HGDIOBJ old=nullptr;
+            void* bits=nullptr;
+            int w=0,h=0;
+            HANDLE timer=nullptr;
+            void resetBitmap(){if(bitmap){SelectObject(mem,old);DeleteObject(bitmap);bitmap=nullptr;old=nullptr;bits=nullptr;}}
+            ~GdiResources(){resetBitmap();if(mem)DeleteDC(mem);if(screen)ReleaseDC(nullptr,screen);if(timer)CloseHandle(timer);}
+        } g;
+        try {
+            g.screen=GetDC(nullptr);
+            if(!g.screen)throw std::runtime_error("GetDC failed");
+            g.mem=CreateCompatibleDC(g.screen);
+            if(!g.mem)throw std::runtime_error("CreateCompatibleDC failed");
+            g.timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+            if(!g.timer)g.timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+            const auto period=std::chrono::milliseconds(wgcMinUpdateMs);
+            while(!stopping.load()) {
+                const auto began=Clock::now();
+                MONITORINFO mi{};mi.cbSize=sizeof(mi);
+                if(!GetMonitorInfoW(monitor,&mi))throw std::runtime_error("GDI monitor removed; restart capture.");
+                const int sw=mi.rcMonitor.right-mi.rcMonitor.left,sh=mi.rcMonitor.bottom-mi.rcMonitor.top;
+                const auto roi=captureRegion(sw,sh,size.load(),offx,offy);
+                if(roi.width<=0||roi.height<=0)throw std::runtime_error("GDI source has zero size");
+                if(!g.bitmap||g.w!=roi.width||g.h!=roi.height) {
+                    g.resetBitmap();
+                    BITMAPINFO bi{};bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth=roi.width;bi.bmiHeader.biHeight=-roi.height;
+                    bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
+                    g.bitmap=CreateDIBSection(g.screen,&bi,DIB_RGB_COLORS,&g.bits,nullptr,0);
+                    if(!g.bitmap||!g.bits){if(g.bitmap)DeleteObject(g.bitmap);g.bitmap=nullptr;throw std::runtime_error("CreateDIBSection failed");}
+                    g.old=SelectObject(g.mem,g.bitmap);
+                    if(!g.old||g.old==HGDI_ERROR){DeleteObject(g.bitmap);g.bitmap=nullptr;throw std::runtime_error("SelectObject failed");}
+                    g.w=roi.width;g.h=roi.height;
+                }
+                if(!BitBlt(g.mem,0,0,g.w,g.h,g.screen,mi.rcMonitor.left+roi.x,mi.rcMonitor.top+roi.y,SRCCOPY|CAPTUREBLT))
+                    throw std::runtime_error("GDI BitBlt failed; desktop may be unavailable.");
+                if(!GdiFlush())throw std::runtime_error("GdiFlush failed");
+                const auto received=Clock::now();
+                recordDesktopFrame(began,received);
+                if(!diagnosticOnly.load()) {
+                    const auto bytes=static_cast<size_t>(g.w)*g.h*4;
+                    const auto* data=static_cast<const uint8_t*>(g.bits);
+                    std::vector<uint8_t> out(data,data+bytes);
+                    // BI_RGB leaves the alpha byte undefined. Normalize it for consumers.
+                    for(size_t i=3;i<bytes;i+=4)out[i]=255;
+                    const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
+                    {std::lock_guard<std::mutex> lock(mtx);fw=sw;fh=sh;ms=ms==0?elapsed:0.15*elapsed+0.85*ms;callbackWorkMs=ms;}
+                    publishCpuFrame(std::move(out),static_cast<UINT>(g.w),static_cast<UINT>(g.h),began);
+                }
+                const auto left=std::chrono::duration_cast<std::chrono::nanoseconds>(began+period-Clock::now());
+                if(left.count()>0) {
+                    LARGE_INTEGER due{};due.QuadPart=-std::max<int64_t>(1,left.count()/100);
+                    if(g.timer&&SetWaitableTimer(g.timer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(g.timer,50);
+                    else std::this_thread::sleep_for(left);
+                }
+            }
+        } catch(std::exception const& e) {
+            std::cerr<<"[GDI] "<<e.what()<<std::endl;
+            fatalWorkerFailure.store(true);requestWorkerStop();
+        }
+    }
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
         if(stopping.load())return;
@@ -1577,61 +1800,13 @@ class Engine {
             auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::com_ptr<ID3D11Texture2D> src;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
-            D3D11_TEXTURE2D_DESC d{};
-            src->GetDesc(&d);
-            if(!d.Width||!d.Height||d.SampleDesc.Count!=1)return;
-
-            UINT w=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Width)));
-            UINT h=static_cast<UINT>(std::min(size.load(),static_cast<int>(d.Height)));
-            int x=std::clamp((static_cast<int>(d.Width)-static_cast<int>(w))/2+offx,0,static_cast<int>(d.Width-w));
-            int y=std::clamp((static_cast<int>(d.Height)-static_cast<int>(h))/2+offy,0,static_cast<int>(d.Height-h));
-            // Submit the ROI GPU copy quickly. A separate worker polls and maps
-            // completed staging slots, so WGC's callback never performs CPU readback.
-            size_t chosen=SlotCount;
-            auto start=std::chrono::steady_clock::now();
-            {
-                std::lock_guard<std::mutex> gpuLock(gpuMtx);
-                ensureSlots(w,h,d.Format);
-                for(size_t n=0;n<SlotCount;++n) {
-                    const size_t idx=(nextSlot+n)%SlotCount;
-                    if(!slots[idx].pending){chosen=idx;break;}
-                }
-                if(chosen!=SlotCount) {
-                    D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,
-                        static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
-                    ctx->CopySubresourceRegion(
-                        slots[chosen].texture.get(),0,0,0,0,src.get(),0,&box);
-                    ctx->End(slots[chosen].query.get());
-                    slots[chosen].pending=true;
-                    slots[chosen].capturedAt=capturedAt;
-                    nextSlot=(chosen+1)%SlotCount;
-                    // DONOTFLUSH polling below must have submitted GPU commands.
-                    // Flush is asynchronous; it does not wait for the GPU to finish.
-                    ctx->Flush();
-                }
-            }
-            if(chosen==SlotCount) {
-                ++readbackSkipped;
-                return;
-            }
-            if(readbackWakeMode) {
-                {std::lock_guard<std::mutex> lock(readbackWakeMtx);++readbackWakeGeneration;}
-                readbackWakeCv.notify_one();
-            }
-            auto end=std::chrono::steady_clock::now();
-            double submitMs=std::chrono::duration<double,std::milli>(end-start).count();
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                fw=static_cast<int>(d.Width);fh=static_cast<int>(d.Height);
-                ms=ms==0?submitMs:0.15*submitMs+0.85*ms;
-                const double work=std::chrono::duration<double,std::milli>(
-                    std::chrono::steady_clock::now()-callbackWorkStart).count();
-                callbackWorkMs=callbackWorkMs==0?work:0.15*work+0.85*callbackWorkMs;
-            }
+            submitDesktopTexture(src.get(),capturedAt,callbackWorkStart);
         } catch(winrt::hresult_error const& e) {
             std::wcerr<<L"WGC frame error: "<<e.message().c_str()<<L"\n";
+            if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
         } catch(...) {
             std::wcerr<<L"WGC frame error\n";
+            if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
         }
     }
 
@@ -1659,12 +1834,13 @@ public:
          wgcMinUpdateMs(std::clamp(minIntervalMs,1,16)),
          wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
     ~Engine(){stop();}
-    void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,
+    void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,const std::wstring& captureMode,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
         int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput) {
-        if(!GraphicsCaptureSession::IsSupported())
+        captureBackend=captureMode==L"dxgi"?"DXGI":captureMode==L"gdi"?"GDI":"WGC";
+        if(captureBackend=="WGC"&&!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
@@ -1672,15 +1848,24 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
-                // V1.39 legacy-capture comparison: no GPU remote input is allowed.
-                if(ovRemote)throw std::runtime_error("V1.39 legacy capture requires host input; disable remote input");
+                // The host input path stays unchanged unless the read-only remote experiment is requested.
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,nullptr,ovInt8,ovInputPrecision,ovNativeInput);
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,ovRemote?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
+                if(ovRemote) {
+                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount);
+                    for(int id=0;id<inferenceWorkerCount;++id) {
+                        gpuPreprocessor->selfTest(gpuMtx,id);
+                        ovDetector->bindRemote(id,gpuPreprocessor->buffer(id));
+                    }
+                    preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
+                    gpuPathEnabled.store(true,std::memory_order_release);
+                    std::cout<<"[GPU-INPUT] Ready: startup shader self-test and remote tensor import completed; steady-state pixel readback disabled"<<std::endl;
+                }
             } catch(const std::exception& e) {
                 std::cerr<<"[BACKEND] OpenVINO GPU initialization failed: "<<e.what()<<std::endl;
                 ovDetector.reset();
@@ -1708,64 +1893,74 @@ public:
         std::cout<<"[YOLO] Inference worker count: "<<inferenceWorkerCount<<std::endl;
         std::cout<<"[YOLO] Input: "<<(ovDetector?ovDetector->inputPrecisionName():"FP32")<<" NCHW 1x3x"<<modelInputSize.load()<<"x"<<modelInputSize.load()
                  <<", output 1xNx6. Detection coordinates normalized to 416x416."<<std::endl;
-        auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-        if(captureWindow) {
-            if(!targetWindow||!IsWindow(targetWindow))
-                throw std::runtime_error("The selected game window no longer exists.");
-            if(IsIconic(targetWindow))
-                throw std::runtime_error("The game window is minimized. Restore it before window capture.");
-            check_hresult(factory->CreateForWindow(
-                targetWindow,guid_of<GraphicsCaptureItem>(),put_abi(item)));
-            captureModeName="WINDOW";
-            captureTargetName=wideToUtf8(targetProcess+L" | "+targetTitle);
-            std::wcout<<L"[WGC] Capturing game window: "<<targetProcess
-                <<L" | "<<targetTitle<<L"\n";
-        } else {
-            check_hresult(factory->CreateForMonitor(
-                monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
-            captureModeName="MONITOR";
-            captureTargetName=wideToUtf8(monitor.name);
-            std::wcout<<L"[WGC] Capturing full monitor: "<<monitor.name<<L"\n";
-        }
-        auto sz=item.Size();
-        if(sz.Width==0||sz.Height==0)
-            throw std::runtime_error("WGC capture target has zero size.");
-        std::wcout<<L"[WGC] Source size: "<<sz.Width<<L"x"<<sz.Height<<L"\n";
         DEVMODEW dm{}; dm.dmSize=sizeof(dm);
         if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
-        std::cout<<"[PIPELINE] WGCBufferCount="<<wgcBufferCount
-            <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
-            <<" | WGCMinUpdateIntervalMs="<<wgcMinUpdateMs
-            <<" | SharedFrameBuffer=ON"<<std::endl;
-        pool=Direct3D11CaptureFramePool::CreateFreeThreaded(
-            rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,wgcBufferCount,sz);
-        session=pool.CreateCaptureSession(item);
-        session.IsCursorCaptureEnabled(false);
-
-        // Windows 11 24H2+ exposes MinUpdateInterval. Without setting it,
-        // WGC may deliver frames at roughly 60 Hz even on high-refresh displays.
-        // 4 ms permits up to 250 updates/s; actual delivery remains bounded by
-        // the display/compositor and the source content's update cadence.
-        try {
-            if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
-                L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval")) {
-                session.MinUpdateInterval(std::chrono::milliseconds(wgcMinUpdateMs));
-                minIntervalSet=true;
-                std::wcout<<L"WGC MinUpdateInterval set to "<<wgcMinUpdateMs
-                    <<L" ms (ceiling only; actual cadence is compositor/content limited).\n";
+        if(captureBackend=="WGC") {
+            auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+            if(captureWindow) {
+                if(!targetWindow||!IsWindow(targetWindow))
+                    throw std::runtime_error("The selected game window no longer exists.");
+                if(IsIconic(targetWindow))
+                    throw std::runtime_error("The game window is minimized. Restore it before window capture.");
+                check_hresult(factory->CreateForWindow(
+                    targetWindow,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+                captureModeName="WINDOW";
+                captureTargetName=wideToUtf8(targetProcess+L" | "+targetTitle);
+                std::wcout<<L"[WGC] Capturing game window: "<<targetProcess
+                    <<L" | "<<targetTitle<<L"\n";
             } else {
-                std::wcout<<L"WGC MinUpdateInterval is not available on this Windows build.\n";
+                check_hresult(factory->CreateForMonitor(
+                    monitor.h,guid_of<GraphicsCaptureItem>(),put_abi(item)));
+                captureModeName="MONITOR";
+                captureTargetName=wideToUtf8(monitor.name);
+                std::wcout<<L"[WGC] Capturing full monitor: "<<monitor.name<<L"\n";
             }
-        } catch(winrt::hresult_error const& e) {
-            std::wcerr<<L"Could not set MinUpdateInterval: "<<e.message().c_str()<<L"\n";
-        }
+            auto sz=item.Size();
+            if(sz.Width==0||sz.Height==0)
+                throw std::runtime_error("WGC capture target has zero size.");
+            std::wcout<<L"[WGC] Source size: "<<sz.Width<<L"x"<<sz.Height<<L"\n";
+            std::cout<<"[PIPELINE] WGCBufferCount="<<wgcBufferCount
+                <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
+                <<" | WGCMinUpdateIntervalMs="<<(captureBackend=="WGC"?wgcMinUpdateMs:0)
+                <<" | GDIPollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)
+                <<" | SharedFrameBuffer=ON"<<std::endl;
+            pool=Direct3D11CaptureFramePool::CreateFreeThreaded(
+                rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,wgcBufferCount,sz);
+            session=pool.CreateCaptureSession(item);
+            session.IsCursorCaptureEnabled(false);
 
-        token=pool.FrameArrived({this,&Engine::frame});
-        subscribed=true;
-        session.StartCapture();
-        readbackThread=std::thread([this]{readbackLoop();});
-        crosshairThread=std::thread([this]{crosshairLoop();});
+            // Windows 11 24H2+ exposes MinUpdateInterval. Without setting it,
+            // WGC may deliver frames at roughly 60 Hz even on high-refresh displays.
+            // 4 ms permits up to 250 updates/s; actual delivery remains bounded by
+            // the display/compositor and the source content's update cadence.
+            try {
+                if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval")) {
+                    session.MinUpdateInterval(std::chrono::milliseconds(wgcMinUpdateMs));
+                    minIntervalSet=true;
+                    std::wcout<<L"WGC MinUpdateInterval set to "<<wgcMinUpdateMs
+                        <<L" ms (ceiling only; actual cadence is compositor/content limited).\n";
+                } else {
+                    std::wcout<<L"WGC MinUpdateInterval is not available on this Windows build.\n";
+                }
+            } catch(winrt::hresult_error const& e) {
+                std::wcerr<<L"Could not set MinUpdateInterval: "<<e.message().c_str()<<L"\n";
+            }
+
+            token=pool.FrameArrived({this,&Engine::frame});
+            subscribed=true;
+            session.StartCapture();
+        } else {
+            captureModeName="MONITOR";
+            captureTargetName=wideToUtf8(monitor.name);
+            if(captureBackend=="DXGI")setupDuplication(monitor.h);
+            std::cout<<"[CAPTURE] Backend="<<captureBackend<<" | Target="<<captureTargetName<<" | PollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)<<std::endl;
+        }
+        if(captureBackend!="GDI"&&!gpuPathEnabled.load())readbackThread=std::thread([this]{readbackLoop();});
+        if(captureBackend=="DXGI")desktopCaptureThread=std::thread([this,m=monitor.h]{dxgiCaptureLoop(m);});
+        if(captureBackend=="GDI")desktopCaptureThread=std::thread([this,m=monitor.h]{gdiCaptureLoop(m);});
+        if(!gpuPathEnabled.load())crosshairThread=std::thread([this]{crosshairLoop();});
         if(callbackPipeline){
             completionThread=std::thread([this]{asyncCompletionLoop();});
             inferenceThreads.emplace_back([this]{asyncDispatchLoop();});
@@ -1786,6 +1981,8 @@ public:
             if(thread.joinable())thread.join();
         inferenceThreads.clear();
         if(completionThread.joinable())completionThread.join();
+        if(desktopCaptureThread.joinable())desktopCaptureThread.join();
+        duplication=nullptr;
         if(readbackThread.joinable())readbackThread.join();
         if(crosshairThread.joinable())crosshairThread.join();
         try {
@@ -2060,8 +2257,8 @@ public:
         const bool diag=diagnosticOnly.load();
         const PidSettings pidLogSettings=runtimeSettingsSnapshot();
         std::wstringstream s;
-        s<<L"WGC "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
-         <<L" | WGC "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
+        s<<std::wstring(captureBackend.begin(),captureBackend.end())<<L" "<<w<<L"x"<<h<<L" | "<<refreshHz<<L"Hz"
+         <<L" | Capture "<<frameCount<<L"/s | Readback "<<readbackCount<<L"/s"
          <<L" | Infer "<<inferCount<<L"/s | "<<(eventDispatch?L"EventFrame ":L"PollTick ")<<consumerCount<<L"/s"
          <<L" | Age "<<std::fixed<<std::setprecision(1)<<inferAge<<L"ms"
          <<L" | Dets "<<detCount<<L" | "<<(diag?L"DIAG":L"YOLO")
@@ -2154,7 +2351,7 @@ public:
             }
             std::ostringstream perfLine;
             static uint64_t perfSequence=0;
-            perfLine<<"[PERF] WGCFrame/s="<<frameCount
+            perfLine<<"[PERF] WGCFrame/s="<<frameCount<<" | CaptureFrame/s="<<frameCount
                 <<" | PerfTickMs="<<windowTick
                 <<" | PerfWindowMs="<<windowMs
                 <<" | WindowInferenceFPS="<<std::fixed<<std::setprecision(3)<<windowFps
@@ -2173,8 +2370,11 @@ public:
                 <<" | ReadbackFailed="<<(readbackFailed?1:0)
                 <<" | Readback/s="<<readbackCount
                 <<" | Inference/s="<<inferCount
-                <<" | CapturePipeline=LEGACY_1271"
-                <<" | ReadbackWaitMode="<<(readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
+                <<" | CaptureBackend="<<captureBackend
+                <<" | CapturePipeline="<<(captureBackend=="WGC"?"LEGACY_1271":captureBackend=="DXGI"?"DXGI_DUPLICATION":"GDI_BITBLT")
+                <<" | CaptureTimestamp="<<(captureBackend=="GDI"?"POLL_START":"PRESENT_QPC")
+                <<" | PixelInput="<<(gpuPathEnabled.load()?"GPU_REMOTE":"HOST")
+                <<" | ReadbackWaitMode="<<(gpuPathEnabled.load()?"DISABLED_GPU_REMOTE":captureBackend=="GDI"?"DIRECT_CPU":readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
@@ -2188,9 +2388,10 @@ public:
                 <<" | SupersededResults/s="<<supersededPerSecond
                 <<" | ActiveWorkers="<<inferenceWorkerCount
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
-                <<" | WGCBufferCount="<<wgcBufferCount
+                <<" | WGCBufferCount="<<(captureBackend=="WGC"?wgcBufferCount:0)
                 <<" | OVInputPrecision="<<(ovDetector?ovDetector->inputPrecisionName():"FP32")
-                <<" | WGCMinUpdateIntervalMs="<<wgcMinUpdateMs
+                <<" | WGCMinUpdateIntervalMs="<<(captureBackend=="WGC"?wgcMinUpdateMs:0)
+                <<" | GDIPollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)
                 <<" | MinUpdateIntervalSet="<<(minIntervalSet?1:0)
                 <<" | DispatchWaitP50/P95/Max="<<dispatchWaitP50<<"/"<<dispatchWaitP95<<"/"<<dispatchWaitMax<<"ms"
                 <<" | MailboxAgeNow="<<mailboxAge<<"ms"
@@ -2235,7 +2436,7 @@ public:
                 <<" | CompositorGap(avg/p95/max)="<<compAvg<<"/"<<compP95<<"/"<<compMax<<"ms"
                 <<" | WGCFrameGap(P50/P95/Max)="<<wgcGapP50<<"/"<<wgcGapP95<<"/"<<wgcGapMax<<"ms"
                 <<" | WGCCallbackLag(P50/P95/Max)="<<wgcCallbackLagP50<<"/"<<wgcCallbackLagP95<<"/"<<wgcCallbackLagMax<<"ms"
-                <<" | CaptureTimestampSource=SystemRelativeTime_QPC"
+                <<" | CaptureTimestampSource="<<(captureBackend=="WGC"?"SystemRelativeTime_QPC":captureBackend=="DXGI"?"LastPresentTime_QPC":"GDI_PollStart_SteadyClock")
                 <<" | WGCEventGapMax="<<cbmax<<"ms"
                 <<" | ReadbackSkipped="<<skipped
                 <<" | Mode="<<(diag?"diagnostic":"YOLO latest-frame")
@@ -2988,6 +3189,7 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
 }
 int wmain(int argc,wchar_t** argv) {
     try {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
         int monitor=0,roi=416,ox=0,oy=0;
@@ -3019,8 +3221,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--capture"&&i+1<argc) {
                 captureMode=lowerWide(argv[++i]);
                 if(captureMode==L"window")captureWindow=true;
-                else if(captureMode==L"monitor")captureWindow=false;
-                else throw std::runtime_error("--capture must be monitor or window");
+                else if(captureMode==L"monitor"||captureMode==L"dxgi"||captureMode==L"gdi")captureWindow=false;
+                else throw std::runtime_error("--capture must be monitor, window, dxgi, or gdi");
             }
             else if(a==L"--window-process"&&i+1<argc)windowProcess=argv[++i];
             else if(a==L"--window-title"&&i+1<argc)windowTitle=argv[++i];
@@ -3159,6 +3361,8 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
+        if(ovRemote&&(!fixedReadOnly||!preferOpenVino||cpu||!ovAsync||!noPreview||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
+            throw std::runtime_error("Remote experiment requires --fixed-read-only --backend openvino --ov-async --no-preview --dispatch event --ov-input fp32; WGC/DXGI only; no native host input or readback wake");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
         if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
         if(fixedReadOnly) {
@@ -3250,7 +3454,7 @@ int wmain(int argc,wchar_t** argv) {
         WNDCLASSW wc{};wc.lpfnWndProc=WindowProc;wc.hInstance=GetModuleHandleW(nullptr);
         wc.lpszClassName=cls;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
         if(!RegisterClassW(&wc))throw std::runtime_error("RegisterClassW failed");
-        HWND window=CreateWindowW(cls,L"WGC Monitor ROI",
+        HWND window=CreateWindowW(cls,L"CSAssist Capture ROI",
             WS_OVERLAPPEDWINDOW|(noPreview?0:WS_VISIBLE),
             ms[monitor].r.left+20,ms[monitor].r.top+20,760,620,
             nullptr,nullptr,wc.hInstance,nullptr);
@@ -3259,7 +3463,7 @@ int wmain(int argc,wchar_t** argv) {
             // Prevent the monitor capture feed from capturing its own preview.
             // This is supported on Windows 10 2004+ for an owned top-level HWND.
             if(SetWindowDisplayAffinity(window,WDA_EXCLUDEFROMCAPTURE))
-                std::cout<<"[PREVIEW] Excluded own preview window from WGC monitor capture."<<std::endl;
+                std::cout<<"[PREVIEW] Requested exclusion of own preview window from capture."<<std::endl;
             else
                 std::cout<<"[PREVIEW] Display affinity unavailable; continuing normally."<<std::endl;
         } else {
@@ -3296,12 +3500,12 @@ int wmain(int argc,wchar_t** argv) {
         // The poller also follows live crosshair-hotkey changes from runtime_params.ini.
         if(!fixedReadOnly&&!startMouseHotkeyPoller(assistArm))
             throw std::runtime_error("Could not start the global hotkey poller.");
-        e.start(window,captureMonitor,targetWindow,captureWindow,targetTitle,targetProcess,
+        e.start(window,captureMonitor,targetWindow,captureWindow,captureMode,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V2.1.7] Legacy V1.27.1 staging capture / direct mailbox; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.1] WGC / DXGI / GDI capture; optional read-only GPU remote experiment; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
@@ -3319,11 +3523,11 @@ int wmain(int argc,wchar_t** argv) {
         return failed?3:0;
     }catch(winrt::hresult_error const& e){
         if(gDesktopManaged)std::cerr<<"[ERROR] "<<wideToUtf8(e.message().c_str())<<std::endl;
-        else MessageBoxW(nullptr,e.message().c_str(),L"WGC error",MB_OK|MB_ICONERROR);
+        else MessageBoxW(nullptr,e.message().c_str(),L"CSAssist capture error",MB_OK|MB_ICONERROR);
         return 2;
     }catch(std::exception const& e){
         if(gDesktopManaged)std::cerr<<"[ERROR] "<<e.what()<<std::endl;
-        else MessageBoxA(nullptr,e.what(),"WGC error",MB_OK|MB_ICONERROR);
+        else MessageBoxA(nullptr,e.what(),"CSAssist capture error",MB_OK|MB_ICONERROR);
         return 1;
     }
 }

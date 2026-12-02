@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI LANGUAGES CXX)
+project(WGCMonitorROI VERSION 3.1.1 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -36,6 +36,7 @@ find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 
 add_executable(WGCMonitorROI
   src/main.cpp
+  src/capture_geometry.h
   src/openvino_detector.h
   src/gpu_preprocess.h
   src/crosshair_detector.h
@@ -122,3 +123,8 @@ add_executable(observation_gap_tests tests/observation_gap_tests.cpp src/observa
 target_compile_features(observation_gap_tests PRIVATE cxx_std_20)
 add_test(NAME observation_gap_diagnostics COMMAND observation_gap_tests)
 set_tests_properties(observation_gap_diagnostics PROPERTIES TIMEOUT 20)
+
+# Backend-independent ROI geometry regression.
+add_executable(capture_geometry_tests tests/capture_geometry_tests.cpp)
+target_compile_features(capture_geometry_tests PRIVATE cxx_std_20)
+add_test(NAME capture_geometry COMMAND capture_geometry_tests)

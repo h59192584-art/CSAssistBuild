@@ -1,0 +1,5 @@
+PID/UDP regression tests passed: zero suppression, anti-windup, robust motion reversal, adaptive PID response, split delay budgeting and live config.
+Crosshair V1.37 tests passed: HSV wrap, RGB mode, direct BGRA, component cluster, bounded coast, center fallback.
+resource governor and frame pacing tests passed
+AVX2 direct/gather outputs match scalar
+Capture geometry: 8 cases passed

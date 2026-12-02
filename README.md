@@ -1,3 +1,11 @@
+# CSAssist V3.1.1 — read-only GPU input experiment
+
+See [V3.1.1 guide](V3.1.1-Guide.md) for the four-way comparison. Regular desktop operation retains the V3.1.0 host input path. Windows compilation and GPU validation are pending.
+
+# CSAssist V3.1.0 — WGC / DXGI / GDI capture backends
+
+Adds selectable DXGI Desktop Duplication and GDI BitBlt monitor capture. Existing WGC monitor and window modes remain the defaults. See [V3.1.0 guide](V3.1.0-Guide.md) for backend limitations, measurement semantics and Windows build instructions. The uploaded-source revision has passed portable tests only; the Windows build and hardware checks are pending.
+
 # CSAssist V2.1.14 — selectable host output cap
 
 Adds 100 Hz (default) and experimental 1000 Hz host write-start rate limits. Restart required. Neither is a measured device report rate. See [V2.1.14 guide](V2.1.14-Guide.md).
