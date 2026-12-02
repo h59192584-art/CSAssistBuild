@@ -45,5 +45,11 @@ int main(){
        inputNan.finitePairs!=1){
         std::cerr<<"RemoteTensor non-finite accounting failed\n";return 7;
     }
+    const std::vector<float> zeroInput{0.0f,0.0f,0.0f,0.0f};
+    auto staleRemote=compareGpuRemoteTensorInput(zeroInput,changedInput,0.2);
+    if(!staleRemote.valid||staleRemote.matchesSource||staleRemote.remoteHash==staleRemote.sourceHash||
+       staleRemote.maxAbsDiff<1.0){
+        std::cerr<<"stale/zero remote input was not identified\\n";return 8;
+    }
     std::cout<<"GPU remote diagnostic comparison tests passed\n";return 0;
 }
