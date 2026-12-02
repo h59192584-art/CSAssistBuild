@@ -9,7 +9,7 @@
 #include <vector>
 
 struct GpuRemoteTensorInputDiagnostics {
-    bool valid=false;
+    bool valid=false,matches=false;
     uint64_t comparedValues=0,finitePairs=0,remoteHash=0,sourceHash=0;
     uint64_t nonFinitePairs=0,remoteNonFinite=0,sourceNonFinite=0;
     double readbackMs=-1.0;
@@ -34,7 +34,7 @@ struct GpuInputDiagnostics {
 };
 
 struct GpuOutputDiagnostics {
-    bool valid=false;
+    bool valid=false,matches=false;
     uint64_t comparedValues=0,remoteHash=0,hostHash=0,nonFinitePairs=0;
     double maxAbsDiff=-1.0,meanAbsDiff=-1.0,rmsDiff=-1.0;
     float remoteTopScore=0.0f,hostTopScore=0.0f;
@@ -60,7 +60,8 @@ inline uint64_t gpuDiagnosticHashFloats(const std::vector<float>& values) noexce
 }
 
 inline GpuRemoteTensorInputDiagnostics compareGpuRemoteTensorInput(
-    const std::vector<float>& remote,const std::vector<float>& source,double readbackMs) {
+    const std::vector<float>& remote,const std::vector<float>& source,double readbackMs,
+    double tolerance=1.0e-6) {
     GpuRemoteTensorInputDiagnostics result;
     result.readbackMs=readbackMs;
     result.remoteHash=gpuDiagnosticHashFloats(remote);
@@ -100,20 +101,25 @@ inline GpuRemoteTensorInputDiagnostics compareGpuRemoteTensorInput(
         result.maxAbsDiff=maxDiff;
         result.meanAbsDiff=diffSum/static_cast<double>(result.finitePairs);
         result.rmsDiff=std::sqrt(diffSquares/static_cast<double>(result.finitePairs));
-        result.valid=true;
-    } else {
-        result.error="remote_tensor_has_no_finite_pairs";
     }
+    result.valid=result.finitePairs==remote.size()&&result.remoteNonFinite==0&&result.sourceNonFinite==0;
+    result.matches=result.valid&&result.maxAbsDiff<=tolerance;
+    if(!result.valid)result.error="remote_tensor_non_finite_values";
+    else if(!result.matches)result.error="remote_tensor_data_mismatch";
     return result;
 }
 
 inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
-    const std::vector<float>& remote,const std::vector<float>& host) noexcept {
+    const std::vector<float>& remote,const std::vector<float>& host,
+    double tolerance=1.0e-3) {
     GpuOutputDiagnostics result;
     result.remoteHash=gpuDiagnosticHashFloats(remote);
     result.hostHash=gpuDiagnosticHashFloats(host);
     result.comparedValues=static_cast<uint64_t>((std::min)(remote.size(),host.size()));
-    if(remote.empty()||remote.size()!=host.size())return result;
+    if(remote.empty()||remote.size()!=host.size()) {
+        result.error=remote.empty()?"remote_output_empty":"output_size_mismatch";
+        return result;
+    }
     double sum=0.0,sumSquares=0.0,maxDiff=0.0;
     uint64_t finitePairs=0;
     for(size_t i=0;i<remote.size();++i){
@@ -121,13 +127,14 @@ inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
         const double diff=std::abs(static_cast<double>(remote[i])-static_cast<double>(host[i]));
         maxDiff=(std::max)(maxDiff,diff);sum+=diff;sumSquares+=diff*diff;++finitePairs;
     }
-    result.valid=true;
+    result.valid=finitePairs==remote.size()&&result.nonFinitePairs==0;
     if(finitePairs){
         result.maxAbsDiff=maxDiff;
         result.meanAbsDiff=sum/static_cast<double>(finitePairs);
         result.rmsDiff=std::sqrt(sumSquares/static_cast<double>(finitePairs));
-    }else{
-        result.maxAbsDiff=0.0;result.meanAbsDiff=0.0;result.rmsDiff=0.0;
     }
+    result.matches=result.valid&&result.maxAbsDiff<=tolerance;
+    if(!result.valid)result.error="output_non_finite_values";
+    else if(!result.matches)result.error="output_data_mismatch";
     return result;
 }

@@ -317,7 +317,7 @@ class Engine {
     std::atomic<bool> gpuPathEnabled{false};
     bool gpuRemoteDiagnostics=false;
     int gpuDiagEvery=120;
-    std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagOutputSamples{0};
+    std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagRemoteInputMismatchSamples{0},gpuDiagOutputSamples{0},gpuDiagOutputMismatchSamples{0};
     std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
     std::atomic<uint64_t> lastOutputHash{0},outputHashChanges{0};
     std::atomic<uint64_t> gpuFrames{0},gpuPoolDrops{0},gpuCompleted{0};
@@ -1604,14 +1604,28 @@ class Engine {
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
-                            const auto remoteValues=ovDetector->copyRemoteInput(id,&readbackMs);
+                            const auto remoteValues=ovDetector->copyRemoteInput(
+                                id,gpuPreprocessor->buffer(id),&readbackMs);
                             job.stats.gpuInput.remoteTensor=compareGpuRemoteTensorInput(
                                 remoteValues,job.diagnosticGpuTensor,readbackMs);
-                            if(job.stats.gpuInput.remoteTensor.valid)
+                            if(job.stats.gpuInput.remoteTensor.valid&&job.stats.gpuInput.remoteTensor.matches) {
                                 gpuDiagRemoteInputSamples.fetch_add(1,std::memory_order_relaxed);
+                            } else {
+                                gpuDiagRemoteInputMismatchSamples.fetch_add(1,std::memory_order_relaxed);
+                                const auto& check=job.stats.gpuInput.remoteTensor;
+                                std::cerr<<"[GPU-DIAG] RemoteTensor input mismatch: "<<check.error
+                                         <<" | max_abs_diff="<<check.maxAbsDiff
+                                         <<" | mean_abs_diff="<<check.meanAbsDiff
+                                         <<" | remote_hash="<<std::hex<<check.remoteHash
+                                         <<" | source_hash="<<check.sourceHash<<std::dec<<std::endl;
+                                throw std::runtime_error("RemoteTensor input validation failed; refusing to infer from unverified GPU input: "+check.error);
+                            }
                         } catch(const std::exception& e) {
+                            if(job.stats.gpuInput.remoteTensor.error.empty())
+                                gpuDiagRemoteInputMismatchSamples.fetch_add(1,std::memory_order_relaxed);
                             job.stats.gpuInput.remoteTensor.error=e.what();
-                            std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor readback failed: "<<e.what()<<std::endl;
+                            std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor validation failed; stopping diagnostic inference: "<<e.what()<<std::endl;
+                            throw;
                         }
                     }
                 }
@@ -1685,8 +1699,10 @@ class Engine {
                             job.stats.gpuOutput.remoteDetections=job.stats.detectionCount;
                             job.stats.gpuOutput.hostDetections=hostStats.detectionCount;
                             job.stats.gpuOutput.hostInferenceMs=hostStats.inferenceMs;
-                            if(job.stats.gpuOutput.valid)
+                            if(job.stats.gpuOutput.valid&&job.stats.gpuOutput.matches)
                                 gpuDiagOutputSamples.fetch_add(1,std::memory_order_relaxed);
+                            else if(job.stats.gpuOutput.valid)
+                                gpuDiagOutputMismatchSamples.fetch_add(1,std::memory_order_relaxed);
                         }catch(const std::exception& e){
                             job.stats.gpuOutput.error=e.what();
                             std::cerr<<"[GPU-DIAG] Host comparison failed: "<<e.what()<<std::endl;
@@ -2052,26 +2068,55 @@ public:
                 auto native=std::make_unique<OpenVinoDetector>();
                 // The legacy host input path is the default; GPU input is explicit.
                 callbackPipeline=ovAsync;
-                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,ovRemote?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
+                bool remoteContextReady=ovRemote;
+                try {
+                    native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
+                        remoteContextReady?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
+                } catch(const std::exception& remoteContextError) {
+                    if(!ovRemote)throw;
+                    remoteContextReady=false;
+                    std::cerr<<"[GPU-INPUT] D3D11 shared context initialization failed; retrying OpenVINO GPU HOST input. Reason: "
+                             <<remoteContextError.what()<<std::endl;
+                    native=std::make_unique<OpenVinoDetector>();
+                    native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
+                        nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
+                }
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
                 ovDetector=std::move(native);
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
-                if(ovRemote) {
-                    // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
-                    const std::string sync=(!remoteCallback&&gpuSyncPreference=="auto")?"query":gpuSyncPreference;
-                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
-                    gpuFramePool.reserve(4);
-                    for(int id=0;id<inferenceWorkerCount;++id) {
-                        gpuPreprocessor->selfTest(gpuMtx,id);
-                        ovDetector->bindRemote(id,gpuPreprocessor->buffer(id));
-                        std::cout<<"[GPU-INPUT] Remote import and inference smoke test passed for slot "<<id<<std::endl;
+                if(ovRemote&&remoteContextReady) {
+                    try {
+                        // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
+                        const std::string sync=(!remoteCallback&&gpuSyncPreference=="auto")?"query":gpuSyncPreference;
+                        gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
+                        gpuFramePool.reserve(4);
+                        for(int id=0;id<inferenceWorkerCount;++id) {
+                            std::vector<float> expectedInput;
+                            gpuPreprocessor->selfTest(gpuMtx,id,&expectedInput);
+                            ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput);
+                        }
+                        preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
+                        std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
+                        gpuPathEnabled.store(true,std::memory_order_release);
+                        std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
+                    } catch(const std::exception& remoteError) {
+                        // Never leave a partially bound request or silently feed an
+                        // unverified RemoteTensor. Keep OpenVINO GPU inference alive
+                        // through its known-good host tensor input path instead.
+                        for(int id=0;id<inferenceWorkerCount;++id) {
+                            try{ovDetector->releaseRemoteBinding(id);}catch(...){}
+                        }
+                        gpuPreprocessor.reset();
+                        gpuFramePool.clear();
+                        gpuPathEnabled.store(false,std::memory_order_release);
+                        preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_REJECTED";
+                        std::cerr<<"[GPU-INPUT] RemoteTensor path rejected; falling back to OpenVINO GPU host input. Reason: "
+                                 <<remoteError.what()<<std::endl;
                     }
-                    preprocessPathName="D3D11_COMPUTE_REMOTE_FP32";
-                    std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
-                    gpuPathEnabled.store(true,std::memory_order_release);
-                    std::cout<<"[GPU-INPUT] Ready: remote inference input; CPU preview/reticle copies only when requested"<<std::endl;
+                } else if(ovRemote) {
+                    preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_CONTEXT_UNAVAILABLE";
                 }
             } catch(const std::exception& e) {
                 std::cerr<<"[BACKEND] OpenVINO GPU initialization failed: "<<e.what()<<std::endl;
@@ -2688,7 +2733,9 @@ public:
                 <<" | GpuDiagDispatchSamples="<<gpuDiagDispatchCount.load(std::memory_order_relaxed)
                 <<" | GpuDiagInputSamples="<<gpuDiagInputSamples.load(std::memory_order_relaxed)
                 <<" | GpuDiagRemoteInputSamples="<<gpuDiagRemoteInputSamples.load(std::memory_order_relaxed)
+                <<" | GpuDiagRemoteInputMismatchSamples="<<gpuDiagRemoteInputMismatchSamples.load(std::memory_order_relaxed)
                 <<" | GpuDiagOutputSamples="<<gpuDiagOutputSamples.load(std::memory_order_relaxed)
+                <<" | GpuDiagOutputMismatchSamples="<<gpuDiagOutputMismatchSamples.load(std::memory_order_relaxed)
                 <<" | GpuDiagSourceHashChanges="<<gpuDiagSourceHashChanges.load(std::memory_order_relaxed)
                 <<" | GpuInputDiagValid="<<(gpuInputDiagnostics.valid?1:0)
                 <<" | GpuInputDiagReadbackMs="<<gpuInputDiagnostics.readbackMs
@@ -2707,6 +2754,7 @@ public:
                 <<" | GpuInputCpuHash="<<gpuInputDiagnostics.cpuTensorHash<<std::dec
                 <<" | GpuInputDiagError="<<([&](){std::string v=gpuInputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\t'||c=='\r'||c=='\n')c='_';return v.empty()?std::string("NA"):v;})()
                 <<" | GpuRemoteTensorValid="<<(gpuInputDiagnostics.remoteTensor.valid?1:0)
+                <<" | GpuRemoteTensorMatches="<<(gpuInputDiagnostics.remoteTensor.matches?1:0)
                 <<" | GpuRemoteTensorReadbackMs="<<gpuInputDiagnostics.remoteTensor.readbackMs
                 <<" | GpuRemoteTensorValues="<<gpuInputDiagnostics.remoteTensor.comparedValues
                 <<" | GpuRemoteTensorFinitePairs="<<gpuInputDiagnostics.remoteTensor.finitePairs
@@ -2722,6 +2770,7 @@ public:
                 <<" | GpuRemoteTensorHash="<<gpuInputDiagnostics.remoteTensor.remoteHash<<std::dec
                 <<" | GpuRemoteTensorErrorPresent="<<(gpuInputDiagnostics.remoteTensor.error.empty()?0:1)
                 <<" | GpuHostCompareValid="<<(gpuOutputDiagnostics.valid?1:0)
+                <<" | GpuHostCompareMatches="<<(gpuOutputDiagnostics.matches?1:0)
                 <<" | GpuHostCompareMaxAbsDiff="<<gpuOutputDiagnostics.maxAbsDiff
                 <<" | GpuHostCompareMeanAbsDiff="<<gpuOutputDiagnostics.meanAbsDiff
                 <<" | GpuHostCompareRmsDiff="<<gpuOutputDiagnostics.rmsDiff
@@ -2733,6 +2782,7 @@ public:
                 <<" | GpuHostCompareRemoteTopScore="<<gpuOutputDiagnostics.remoteTopScore
                 <<" | GpuHostCompareHostTopScore="<<gpuOutputDiagnostics.hostTopScore
                 <<" | GpuHostCompareHostInferenceMs="<<gpuOutputDiagnostics.hostInferenceMs
+                <<" | GpuHostCompareErrorPresent="<<(gpuOutputDiagnostics.error.empty()?0:1)
                 <<" | GpuHostCompareError="<<([&](){std::string v=gpuOutputDiagnostics.error;for(char& c:v)if(c=='|'||c==' '||c=='\\t'||c=='\\r'||c=='\\n')c='_';return v.empty()?std::string("NA"):v;})()
                 <<" | Detections="<<detCount
                 <<" | TopScore="<<std::setprecision(5)<<topScore

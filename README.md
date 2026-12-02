@@ -1,6 +1,11 @@
-# CSAssist V3.1.8 — OpenVINO RemoteTensor input validation
+# CSAssist V3.1.9 — verified OpenVINO RemoteTensor input and fail-closed fallback
 
-Adds sampled ov::RemoteTensor::copy_to() readback after D3D11 preprocessing and before inference. The imported OpenVINO tensor is compared element-by-element with the exact D3D11 NCHW buffer, with hashes, finite-value counts, readback duration and numerical error logged alongside the existing HOST/GPU output comparison. Readback runs only on sampled fixed-read-only diagnostic frames; normal inference is unchanged. See V3.1.8-Guide.md. CI validates the comparison math and Windows build; Intel Arc RemoteTensor behavior still requires a hardware run.
+V3.1.9 addresses the false-positive validation in V3.1.8. Startup now preserves the exact non-zero FP32 tensor produced by the D3D11 shader, verifies that the OpenVINO D3D buffer handle refers to the same COM resource, and reads the imported buffer through the shared OpenCL context using explicit D3D11 acquire/read/release synchronization. It compares every element against the D3D11 reference (1e-6 tolerance), then runs the same tensor through RemoteTensor and HOST input paths and compares their outputs (1e-3 tolerance). A failed check disables only the RemoteTensor path and falls back to OpenVINO GPU host input; it does not silently run on unverified remote data or switch to DirectML. Runtime sampled diagnostics use the same explicit interop readback and fail closed on a mismatch. See V3.1.9-Guide.md. Windows CI validates compilation and regression tests; actual Intel Arc B580 driver behavior still requires a hardware run.
+
+# CSAssist V3.1.8 — RemoteTensor input readback experiment
+
+V3.1.8 added sampled RemoteTensor::copy_to() comparison but its validation treated any finite element pairs as valid and did not prove the imported resource identity or the same-input inference result. V3.1.9 replaces that weak check with explicit OpenCL/D3D11 resource validation and fail-closed startup verification.
+
 
 # CSAssist V3.1.7 — GPU Remote diagnostic and paired host comparison
 

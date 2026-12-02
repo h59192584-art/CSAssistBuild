@@ -284,7 +284,7 @@ public:
 
     // Startup-only readback tests channel order, nearest-neighbor coordinates,
     // normalization and buffer layout before enabling the GPU path.
-    void selfTest(std::mutex& mu,int id) {
+    void selfTest(std::mutex& mu,int id,std::vector<float>* expectedTensorOut=nullptr) {
         constexpr UINT w=17,h=19;std::vector<uint8_t> src(w*h*4);
         for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){auto p=(y*w+x)*4;src[p]=static_cast<uint8_t>(x*11);src[p+1]=static_cast<uint8_t>(y*13);src[p+2]=static_cast<uint8_t>((x*3+y*7)%256);src[p+3]=255;}
         auto t=makeTexture(w,h);{std::lock_guard<std::mutex> lk(mu);ctx_->UpdateSubresource(t.get(),0,nullptr,src.data(),w*4,0);}
@@ -299,5 +299,9 @@ public:
         if(!diagnose(t.get(),w,h,id,mu,diagnosticBgra,diagnostic)||
            !diagnostic.valid||diagnostic.maxAbsDiff>0.00001||diagnostic.sourceHash==0)
             throw std::runtime_error("GPU preprocess diagnostic readback/self-comparison failed");
+        // Preserve the exact verified FP32 contents currently resident in the
+        // D3D11 buffer so OpenVINO can validate the imported RemoteTensor
+        // against this deterministic, non-zero startup pattern.
+        if(expectedTensorOut)*expectedTensorOut=result;
     }
 };

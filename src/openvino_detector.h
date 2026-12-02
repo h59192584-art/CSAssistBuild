@@ -9,11 +9,13 @@
 #include <openvino/runtime/intel_gpu/ocl/dx.hpp>
 #include <openvino/runtime/remote_tensor.hpp>
 #include <d3d11.h>
+#include <CL/cl_d3d11.h>
 #include <memory>
 #include <functional>
 #include <limits>
 #include <iostream>
 #include <filesystem>
+#include <string>
 #include <stdexcept>
 #include <algorithm>
 #include <chrono>
@@ -47,13 +49,87 @@ class OpenVinoDetector {
     int inputSize_=416;
     ov::element::Type inputType_=ov::element::f32;
     bool nativeInput_=false;
+    cl_context sharedClContext_=nullptr;
+    cl_device_id sharedClDevice_=nullptr;
+    cl_command_queue remoteReadbackQueue_=nullptr;
+    clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11Objects_=nullptr;
+    clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11Objects_=nullptr;
     bool reuseBindings_=true,profileOps_=false;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
     std::string queueThrottleName_="MEDIUM";
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
+    static std::string openClErrorText(cl_int error) {
+        return "OpenCL error "+std::to_string(static_cast<int>(error));
+    }
+    void initializeD3D11Readback() {
+        auto context=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
+        sharedClContext_=context.get();
+        if(!sharedClContext_)throw std::runtime_error("OpenVINO returned an empty shared OpenCL context");
+        size_t devicesBytes=0;
+        cl_int error=clGetContextInfo(sharedClContext_,CL_CONTEXT_DEVICES,0,nullptr,&devicesBytes);
+        if(error!=CL_SUCCESS||devicesBytes<sizeof(cl_device_id)||devicesBytes%sizeof(cl_device_id)!=0)
+            throw std::runtime_error("Cannot enumerate devices in the OpenVINO shared OpenCL context: "+openClErrorText(error));
+        std::vector<cl_device_id> devices(devicesBytes/sizeof(cl_device_id));
+        error=clGetContextInfo(sharedClContext_,CL_CONTEXT_DEVICES,devicesBytes,devices.data(),nullptr);
+        if(error!=CL_SUCCESS||devices.empty())
+            throw std::runtime_error("Cannot read devices from the OpenVINO shared OpenCL context: "+openClErrorText(error));
+        sharedClDevice_=devices.front();
+        cl_platform_id platform=nullptr;
+        error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_PLATFORM,sizeof(platform),&platform,nullptr);
+        if(error!=CL_SUCCESS||!platform)
+            throw std::runtime_error("Cannot resolve the OpenCL platform for D3D11 interop: "+openClErrorText(error));
+        size_t extensionBytes=0;
+        error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes);
+        if(error!=CL_SUCCESS||extensionBytes==0)
+            throw std::runtime_error("Cannot query OpenCL device extensions: "+openClErrorText(error));
+        std::string extensions(extensionBytes,'\\0');
+        error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,extensionBytes,extensions.data(),nullptr);
+        if(error!=CL_SUCCESS)
+            throw std::runtime_error("Cannot read OpenCL device extensions: "+openClErrorText(error));
+        bool hasD3D11Sharing=extensions.find("cl_khr_d3d11_sharing")!=std::string::npos;
+        if(!hasD3D11Sharing) {
+            size_t platformExtensionBytes=0;
+            error=clGetPlatformInfo(platform,CL_PLATFORM_EXTENSIONS,0,nullptr,&platformExtensionBytes);
+            if(error==CL_SUCCESS&&platformExtensionBytes>0) {
+                std::string platformExtensions(platformExtensionBytes,'\\0');
+                error=clGetPlatformInfo(platform,CL_PLATFORM_EXTENSIONS,platformExtensionBytes,
+                    platformExtensions.data(),nullptr);
+                hasD3D11Sharing=error==CL_SUCCESS&&
+                    platformExtensions.find("cl_khr_d3d11_sharing")!=std::string::npos;
+            }
+        }
+        if(!hasD3D11Sharing)
+            throw std::runtime_error("The OpenVINO GPU platform/device does not expose cl_khr_d3d11_sharing");
+        acquireD3D11Objects_=reinterpret_cast<clEnqueueAcquireD3D11ObjectsKHR_fn>(
+            clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueAcquireD3D11ObjectsKHR"));
+        releaseD3D11Objects_=reinterpret_cast<clEnqueueReleaseD3D11ObjectsKHR_fn>(
+            clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueReleaseD3D11ObjectsKHR"));
+        if(!acquireD3D11Objects_||!releaseD3D11Objects_)
+            throw std::runtime_error("OpenCL D3D11 acquire/release entry points are unavailable");
+        remoteReadbackQueue_=clCreateCommandQueueWithProperties(sharedClContext_,sharedClDevice_,nullptr,&error);
+        if(error!=CL_SUCCESS||!remoteReadbackQueue_)
+            throw std::runtime_error("Cannot create a diagnostic queue in the OpenVINO shared context: "+openClErrorText(error));
+        char deviceName[256]{};
+        clGetDeviceInfo(sharedClDevice_,CL_DEVICE_NAME,sizeof(deviceName),deviceName,nullptr);
+        std::cout<<"[GPU-INPUT] Explicit OpenCL/D3D11 interop readback enabled | Device="<<deviceName<<std::endl;
+    }
+    static bool sameD3D11Identity(ID3D11Resource* imported,ID3D11Buffer* expected) {
+        if(!imported||!expected)return false;
+        IUnknown* importedIdentity=nullptr;
+        IUnknown* expectedIdentity=nullptr;
+        const HRESULT importedHr=imported->QueryInterface(__uuidof(IUnknown),reinterpret_cast<void**>(&importedIdentity));
+        const HRESULT expectedHr=expected->QueryInterface(__uuidof(IUnknown),reinterpret_cast<void**>(&expectedIdentity));
+        const bool same=SUCCEEDED(importedHr)&&SUCCEEDED(expectedHr)&&importedIdentity==expectedIdentity;
+        if(importedIdentity)importedIdentity->Release();
+        if(expectedIdentity)expectedIdentity->Release();
+        return same;
+    }
 public:
+    ~OpenVinoDetector() {
+        if(remoteReadbackQueue_)clReleaseCommandQueue(remoteReadbackQueue_);
+    }
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
         reuseBindings_=reuseBindings;profileOps_=profileOps;
@@ -268,16 +344,53 @@ public:
         }
         worker.inferStart=clock::now();
     }
-    void bindRemote(int id,ID3D11Buffer* buffer) {
+    void bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput) {
+        if(!buffer)throw std::runtime_error("Cannot bind an empty D3D11 input buffer");
         auto& worker=workers_.at(id);
-        // Import the actual ID3D11Buffer through D3DContext's typed API.
+        auto& request=requests_.at(id);
+        if(expectedInput.size()!=worker.hostInput.get_size())
+            throw std::runtime_error("RemoteTensor startup reference size does not match the model input");
+        // Import the exact D3D11 buffer through the OpenVINO D3DContext.
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
         worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),buffer);
-        requests_.at(id).set_input_tensor(worker.remoteInput);
-        // Validate remote import with a completed, initialized GPU buffer.
-        requests_.at(id).infer();
+        if(worker.remoteInput.get_element_type()!=ov::element::f32||
+           worker.remoteInput.get_shape()!=worker.hostInput.get_shape()||
+           worker.remoteInput.get_size()!=worker.hostInput.get_size())
+            throw std::runtime_error("Imported RemoteTensor metadata does not match the model input");
+        request.set_input_tensor(worker.remoteInput);
         worker.remoteBound=true;
-        releaseRemoteBinding(id);
+        try {
+            double readbackMs=-1.0;
+            const auto importedInput=copyRemoteInput(id,buffer,&readbackMs);
+            const auto inputCheck=compareGpuRemoteTensorInput(importedInput,expectedInput,readbackMs);
+            if(!inputCheck.valid||!inputCheck.matches) {
+                throw std::runtime_error("RemoteTensor startup input validation failed: "+inputCheck.error+
+                    " | max_abs_diff="+std::to_string(inputCheck.maxAbsDiff)+
+                    " | mean_abs_diff="+std::to_string(inputCheck.meanAbsDiff)+
+                    " | remote_hash="+std::to_string(inputCheck.remoteHash)+
+                    " | source_hash="+std::to_string(inputCheck.sourceHash));
+            }
+            request.infer();
+            const auto remoteOutput=copyOutput(id);
+            request.set_input_tensor(worker.hostInput);
+            worker.remoteBound=false;
+            std::copy(expectedInput.begin(),expectedInput.end(),worker.hostInput.data<float>());
+            request.infer();
+            const auto hostOutput=copyOutput(id);
+            const auto outputCheck=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
+            if(!outputCheck.valid||!outputCheck.matches) {
+                throw std::runtime_error("RemoteTensor startup inference comparison failed: "+outputCheck.error+
+                    " | max_abs_diff="+std::to_string(outputCheck.maxAbsDiff)+
+                    " | mean_abs_diff="+std::to_string(outputCheck.meanAbsDiff));
+            }
+            std::cout<<"[GPU-INPUT] Remote import and same-input inference validation passed for slot "<<id
+                     <<" | input_max_diff="<<inputCheck.maxAbsDiff
+                     <<" | output_max_diff="<<outputCheck.maxAbsDiff
+                     <<" | readback_ms="<<readbackMs<<std::endl;
+        } catch(...) {
+            releaseRemoteBinding(id);
+            throw;
+        }
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& worker=workers_.at(id);worker.prepStart=start;
@@ -286,7 +399,7 @@ public:
         worker.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
     }
-    std::vector<float> copyRemoteInput(int id,double* elapsedMs=nullptr) {
+    std::vector<float> copyRemoteInput(int id,ID3D11Buffer* expectedBuffer=nullptr,double* elapsedMs=nullptr) {
         using clock=std::chrono::steady_clock;
         const auto started=clock::now();
         auto& worker=workers_.at(id);
@@ -295,12 +408,38 @@ public:
            remote.get_shape()!=worker.hostInput.get_shape()||
            remote.get_size()!=worker.hostInput.get_size())
             throw std::runtime_error("Remote input tensor type/shape/size does not match the OpenVINO host input");
-        ov::Tensor host(ov::element::f32,remote.get_shape());
-        // RemoteTensor::copy_to is the supported device-to-host readback API.
-        // This is called only for sampled diagnostics, never on normal frames.
-        remote.copy_to(host);
-        const auto* src=host.data<const float>();
-        std::vector<float> values(src,src+host.get_size());
+        if(!remoteReadbackQueue_)initializeD3D11Readback();
+        if(!remoteReadbackQueue_||!acquireD3D11Objects_||!releaseD3D11Objects_)
+            throw std::runtime_error("Explicit D3D11/OpenCL readback was not initialized");
+        auto d3dBufferTensor=remote.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem memory=d3dBufferTensor.get();
+        if(!memory)throw std::runtime_error("RemoteTensor exposes an empty OpenCL memory handle");
+        size_t actualBytes=0;
+        cl_int error=clGetMemObjectInfo(memory,CL_MEM_SIZE,sizeof(actualBytes),&actualBytes,nullptr);
+        if(error!=CL_SUCCESS)throw std::runtime_error("Cannot query imported OpenCL buffer size: "+openClErrorText(error));
+        const size_t expectedBytes=remote.get_size()*sizeof(float);
+        if(actualBytes!=expectedBytes)
+            throw std::runtime_error("Imported OpenCL buffer byte size does not match the FP32 tensor shape");
+        if(expectedBuffer) {
+            ID3D11Resource* importedResource=nullptr;
+            error=clGetMemObjectInfo(memory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(importedResource),&importedResource,nullptr);
+            if(error!=CL_SUCCESS||!sameD3D11Identity(importedResource,expectedBuffer))
+                throw std::runtime_error("OpenCL RemoteTensor does not reference the exact D3D11 input buffer");
+        }
+        std::vector<float> values(remote.get_size());
+        error=acquireD3D11Objects_(remoteReadbackQueue_,1,&memory,0,nullptr,nullptr);
+        if(error!=CL_SUCCESS)
+            throw std::runtime_error("Cannot acquire D3D11 input buffer for OpenCL readback: "+openClErrorText(error));
+        const cl_int readError=clEnqueueReadBuffer(remoteReadbackQueue_,memory,CL_TRUE,0,expectedBytes,
+            values.data(),0,nullptr,nullptr);
+        const cl_int releaseError=releaseD3D11Objects_(remoteReadbackQueue_,1,&memory,0,nullptr,nullptr);
+        const cl_int finishError=clFinish(remoteReadbackQueue_);
+        if(readError!=CL_SUCCESS)
+            throw std::runtime_error("OpenCL readback of imported D3D11 input buffer failed: "+openClErrorText(readError));
+        if(releaseError!=CL_SUCCESS)
+            throw std::runtime_error("Cannot release D3D11 input buffer after OpenCL readback: "+openClErrorText(releaseError));
+        if(finishError!=CL_SUCCESS)
+            throw std::runtime_error("OpenCL readback queue completion failed: "+openClErrorText(finishError));
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;
     }
