@@ -394,8 +394,10 @@ jobs:
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.1-Source.zip"
-          & tar.exe -a -cf $sourceZip -C $sourceRoot .
-          if ($LASTEXITCODE -ne 0) { throw "Source archive creation failed" }
+          if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($sourceRoot,$sourceZip,[System.IO.Compression.CompressionLevel]::Optimal,$false)
+          if (-not (Test-Path -LiteralPath $sourceZip)) { throw "Source archive creation failed" }
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Package V3.1.1 Windows application archive
         shell: pwsh
