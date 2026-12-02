@@ -1,4 +1,7 @@
 #pragma once
+#ifndef CL_TARGET_OPENCL_VERSION
+#define CL_TARGET_OPENCL_VERSION 300
+#endif
 #include "yolo_detector.h"
 #include <openvino/openvino.hpp>
 #include <openvino/core/preprocess/pre_post_process.hpp>
