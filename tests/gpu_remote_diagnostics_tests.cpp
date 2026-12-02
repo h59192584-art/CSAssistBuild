@@ -49,7 +49,7 @@ int main(){
     auto staleRemote=compareGpuRemoteTensorInput(zeroInput,changedInput,0.2);
     if(!staleRemote.valid||staleRemote.matchesSource||staleRemote.remoteHash==staleRemote.sourceHash||
        staleRemote.maxAbsDiff<1.0){
-        std::cerr<<"stale/zero remote input was not identified\\n";return 8;
+        std::cerr<<"stale/zero remote input was not identified\n";return 8;
     }
     std::cout<<"GPU remote diagnostic comparison tests passed\n";return 0;
 }
