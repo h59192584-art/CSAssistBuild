@@ -7,8 +7,10 @@
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
 #include <openvino/op/fake_quantize.hpp>
 #include <openvino/runtime/intel_gpu/ocl/dx.hpp>
+#include <openvino/runtime/intel_gpu/ocl/ocl.hpp>
 #include <openvino/runtime/remote_tensor.hpp>
 #include <d3d11.h>
+#include <CL/cl_d3d11.h>
 #include <memory>
 #include <functional>
 #include <limits>
@@ -36,6 +38,12 @@ class OpenVinoDetector {
         ov::Tensor hostInput;
         ov::RemoteTensor remoteInput;
         bool remoteBound=false;
+        winrt::com_ptr<ID3D11Buffer> d3dInputBuffer;
+        cl_command_queue d3dInteropQueue=nullptr;
+        clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11=nullptr;
+        clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11=nullptr;
+        bool d3dResourceIdentityMatch=false;
+        size_t d3dBufferBytes=0,clBufferBytes=0;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
     };
@@ -53,6 +61,66 @@ class OpenVinoDetector {
     std::string queuePriorityName_="MEDIUM";
     std::string queueThrottleName_="MEDIUM";
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
+    void initializeD3D11Interop(int id,ID3D11Buffer* buffer) {
+        auto& worker=workers_.at(static_cast<size_t>(id));
+        if(!buffer)throw std::runtime_error("D3D11 remote input buffer is null");
+        auto remote=worker.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem mem=remote.get();
+        if(!mem)throw std::runtime_error("OpenVINO D3D11 RemoteTensor returned a null cl_mem handle");
+        auto remoteContext=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
+        cl_context context=remoteContext;
+        if(!context)throw std::runtime_error("OpenVINO GPU RemoteContext returned a null OpenCL context");
+        size_t deviceBytes=0;
+        cl_int status=clGetContextInfo(context,CL_CONTEXT_DEVICES,0,nullptr,&deviceBytes);
+        if(status!=CL_SUCCESS||deviceBytes<sizeof(cl_device_id)||deviceBytes%sizeof(cl_device_id)!=0)
+            throw std::runtime_error("Unable to enumerate OpenCL devices from the OpenVINO D3D11 context");
+        std::vector<cl_device_id> devices(deviceBytes/sizeof(cl_device_id));
+        status=clGetContextInfo(context,CL_CONTEXT_DEVICES,deviceBytes,devices.data(),nullptr);
+        if(status!=CL_SUCCESS)throw std::runtime_error("clGetContextInfo(CL_CONTEXT_DEVICES) failed: "+std::to_string(status));
+        for(cl_device_id device:devices) {
+            size_t extensionBytes=0;
+            if(clGetDeviceInfo(device,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes)!=CL_SUCCESS||extensionBytes==0)continue;
+            std::string extensions(extensionBytes,'\0');
+            if(clGetDeviceInfo(device,CL_DEVICE_EXTENSIONS,extensionBytes,extensions.data(),nullptr)!=CL_SUCCESS)continue;
+            if(extensions.find("cl_khr_d3d11_sharing")==std::string::npos)continue;
+            cl_platform_id platform=nullptr;
+            if(clGetDeviceInfo(device,CL_DEVICE_PLATFORM,sizeof(platform),&platform,nullptr)!=CL_SUCCESS||!platform)continue;
+            auto acquire=reinterpret_cast<clEnqueueAcquireD3D11ObjectsKHR_fn>(
+                clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueAcquireD3D11ObjectsKHR"));
+            auto release=reinterpret_cast<clEnqueueReleaseD3D11ObjectsKHR_fn>(
+                clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueReleaseD3D11ObjectsKHR"));
+            if(!acquire||!release)continue;
+            const cl_queue_properties queueProperties[]={0};
+            cl_int queueStatus=CL_SUCCESS;
+            cl_command_queue queue=clCreateCommandQueueWithProperties(context,device,queueProperties,&queueStatus);
+            if(queueStatus!=CL_SUCCESS||!queue)continue;
+            worker.d3dInteropQueue=queue;
+            worker.acquireD3D11=acquire;
+            worker.releaseD3D11=release;
+            break;
+        }
+        if(!worker.d3dInteropQueue||!worker.acquireD3D11||!worker.releaseD3D11)
+            throw std::runtime_error("OpenVINO GPU context does not expose a usable cl_khr_d3d11_sharing queue");
+        worker.d3dInputBuffer.copy_from(buffer);
+        ID3D11Buffer* importedBuffer=remote;
+        if(!importedBuffer)throw std::runtime_error("D3DBufferTensor did not expose its underlying ID3D11Buffer");
+        winrt::com_ptr<IUnknown> sourceIdentity,importedIdentity;
+        winrt::check_hresult(buffer->QueryInterface(__uuidof(IUnknown),sourceIdentity.put_void()));
+        winrt::check_hresult(importedBuffer->QueryInterface(__uuidof(IUnknown),importedIdentity.put_void()));
+        worker.d3dResourceIdentityMatch=sourceIdentity.get()==importedIdentity.get();
+        D3D11_BUFFER_DESC sourceDesc{},importedDesc{};
+        buffer->GetDesc(&sourceDesc);importedBuffer->GetDesc(&importedDesc);
+        worker.d3dBufferBytes=sourceDesc.ByteWidth;
+        if(!worker.d3dResourceIdentityMatch)
+            throw std::runtime_error("OpenVINO D3DBufferTensor does not reference the exact D3D11 preprocessing buffer");
+        if(sourceDesc.ByteWidth!=importedDesc.ByteWidth||
+           sourceDesc.ByteWidth!=worker.hostInput.get_byte_size())
+            throw std::runtime_error("D3D11 remote input buffer byte width does not match the FP32 NCHW tensor");
+        status=clGetMemObjectInfo(mem,CL_MEM_SIZE,sizeof(worker.clBufferBytes),&worker.clBufferBytes,nullptr);
+        if(status!=CL_SUCCESS||worker.clBufferBytes!=sourceDesc.ByteWidth)
+            throw std::runtime_error("OpenVINO cl_mem size does not match the imported D3D11 buffer");
+    }
+
 public:
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
@@ -228,6 +296,13 @@ public:
                  <<" output rows="<<outputRows_<<" precision="<<precisionName_<<std::endl;
     }
 
+    ~OpenVinoDetector() {
+        for(auto& worker:workers_)if(worker.d3dInteropQueue){
+            clFinish(worker.d3dInteropQueue);
+            clReleaseCommandQueue(worker.d3dInteropQueue);
+            worker.d3dInteropQueue=nullptr;
+        }
+    }
     const std::string& provider() const { return provider_; }
     const std::string& preprocessPath() const { return preprocessPath_; }
     int inputSize() const { return inputSize_; }
@@ -269,20 +344,51 @@ public:
         worker.inferStart=clock::now();
     }
     void bindRemote(int id,ID3D11Buffer* buffer) {
-        auto& worker=workers_.at(id);
-        // Import the actual ID3D11Buffer through D3DContext's typed API.
+        auto& worker=workers_.at(static_cast<size_t>(id));
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
         worker.remoteInput=context.create_tensor(ov::element::f32,worker.hostInput.get_shape(),buffer);
-        requests_.at(id).set_input_tensor(worker.remoteInput);
-        // Validate remote import with a completed, initialized GPU buffer.
-        requests_.at(id).infer();
+        initializeD3D11Interop(id,buffer);
+        auto& request=requests_.at(static_cast<size_t>(id));
+        request.set_input_tensor(worker.remoteInput);
+        auto bound=request.get_input_tensor().as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        auto expected=worker.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        if(bound.get()!=expected.get())
+            throw std::runtime_error("InferRequest did not retain the expected D3D11 RemoteTensor binding");
         worker.remoteBound=true;
+        (void)synchronizeRemoteInput(id);
+        request.infer();
         releaseRemoteBinding(id);
+    }
+    double synchronizeRemoteInput(int id) {
+        using clock=std::chrono::steady_clock;
+        auto& worker=workers_.at(static_cast<size_t>(id));
+        if(!worker.d3dInteropQueue||!worker.acquireD3D11||!worker.releaseD3D11)
+            throw std::runtime_error("D3D11/OpenCL interop synchronization is not initialized");
+        auto remote=worker.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem mem=remote.get();
+        const auto started=clock::now();
+        cl_int status=worker.acquireD3D11(worker.d3dInteropQueue,1,&mem,0,nullptr,nullptr);
+        if(status!=CL_SUCCESS)
+            throw std::runtime_error("clEnqueueAcquireD3D11ObjectsKHR failed: "+std::to_string(status));
+        status=worker.releaseD3D11(worker.d3dInteropQueue,1,&mem,0,nullptr,nullptr);
+        if(status!=CL_SUCCESS){
+            clFinish(worker.d3dInteropQueue);
+            throw std::runtime_error("clEnqueueReleaseD3D11ObjectsKHR failed: "+std::to_string(status));
+        }
+        status=clFinish(worker.d3dInteropQueue);
+        if(status!=CL_SUCCESS)
+            throw std::runtime_error("OpenCL D3D11 interop synchronization clFinish failed: "+std::to_string(status));
+        return std::chrono::duration<double,std::milli>(clock::now()-started).count();
     }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& worker=workers_.at(id);worker.prepStart=start;
         // Always explicitly bind on the remote path after D3D11 completion.
-        requests_.at(id).set_input_tensor(worker.remoteInput);worker.remoteBound=true;
+        auto& request=requests_.at(static_cast<size_t>(id));
+        request.set_input_tensor(worker.remoteInput);worker.remoteBound=true;
+        auto bound=request.get_input_tensor().as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        auto expected=worker.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        if(bound.get()!=expected.get())
+            throw std::runtime_error("InferRequest remote input binding changed before dispatch");
         worker.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f; // No CPU readback solely for debug statistics.
     }
@@ -304,6 +410,37 @@ public:
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;
     }
+    std::vector<float> copyRemoteInputInterop(int id,double* elapsedMs=nullptr) {
+        using clock=std::chrono::steady_clock;
+        const auto started=clock::now();
+        auto& worker=workers_.at(static_cast<size_t>(id));
+        if(!worker.d3dInteropQueue||!worker.acquireD3D11||!worker.releaseD3D11)
+            throw std::runtime_error("D3D11/OpenCL interop readback is not initialized");
+        auto remote=worker.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem mem=remote.get();
+        const size_t bytes=worker.hostInput.get_byte_size();
+        if(bytes!=worker.clBufferBytes||bytes%sizeof(float)!=0)
+            throw std::runtime_error("D3D11/OpenCL remote readback byte size is invalid");
+        std::vector<float> values(bytes/sizeof(float));
+        cl_int status=worker.acquireD3D11(worker.d3dInteropQueue,1,&mem,0,nullptr,nullptr);
+        if(status!=CL_SUCCESS)
+            throw std::runtime_error("Remote diagnostic clEnqueueAcquireD3D11ObjectsKHR failed: "+std::to_string(status));
+        const cl_int readStatus=clEnqueueReadBuffer(worker.d3dInteropQueue,mem,CL_TRUE,0,bytes,
+            values.data(),0,nullptr,nullptr);
+        const cl_int releaseStatus=worker.releaseD3D11(worker.d3dInteropQueue,1,&mem,0,nullptr,nullptr);
+        const cl_int finishStatus=clFinish(worker.d3dInteropQueue);
+        if(readStatus!=CL_SUCCESS)
+            throw std::runtime_error("Remote diagnostic clEnqueueReadBuffer failed: "+std::to_string(readStatus));
+        if(releaseStatus!=CL_SUCCESS)
+            throw std::runtime_error("Remote diagnostic clEnqueueReleaseD3D11ObjectsKHR failed: "+std::to_string(releaseStatus));
+        if(finishStatus!=CL_SUCCESS)
+            throw std::runtime_error("Remote diagnostic clFinish failed: "+std::to_string(finishStatus));
+        if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
+        return values;
+    }
+    bool remoteD3DResourceMatches(int id) const {return workers_.at(static_cast<size_t>(id)).d3dResourceIdentityMatch;}
+    size_t remoteD3DBufferBytes(int id) const {return workers_.at(static_cast<size_t>(id)).d3dBufferBytes;}
+    size_t remoteClBufferBytes(int id) const {return workers_.at(static_cast<size_t>(id)).clBufferBytes;}
     void runBoundRemote(int id){if(!workers_.at(id).remoteBound)throw std::runtime_error("Remote tensor not bound");requests_.at(id).infer();}
     void releaseRemoteBinding(int id){auto& worker=workers_.at(id);if(worker.remoteBound){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}}
     void submit(int id,std::function<void(std::exception_ptr)> cb) {
