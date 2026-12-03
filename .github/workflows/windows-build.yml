@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [v2.5.2-physical-motion-mask]
+    branches: [fix/v2.5.3-mask-startup]
   workflow_dispatch:
 permissions:
   contents: write
@@ -113,7 +113,7 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Run native V2.5.2 regression tests
+      - name: Run native V2.5.3.1 regression tests
         shell: pwsh
         run: |
           $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
@@ -185,7 +185,7 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V2.5.2 - Windows 11 x64
+          CSAssist V2.5.3.1 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
           Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is disabled in this comparison build. Crosshair tracking runs independently and falls back to ROI center when unseen. See V2.5.2-Guide.md for the experimental physical XY mask and safety prerequisites; see V2.1.14-Guide.md for prior features. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
@@ -344,7 +344,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V2.5.2 desktop and source archive
+      - name: Stage V2.5.3.1 desktop and source archive
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -373,7 +373,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V2.5.2-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V2.5.3.1-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -389,15 +389,15 @@ jobs:
           Copy-Item "V2.1.14-Guide.md","V2.5.1-Guide.md","V2.5.2-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $buildInfo = "version=2.5.2`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          $buildInfo = "version=2.5.3.1`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.5.2-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V2.5.3.1-Source.zip"
           Compress-Archive -Path (Join-Path $sourceRoot "*") -DestinationPath $sourceZip -Force
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
-      - name: Package V2.5.2 Windows application archive
+      - name: Package V2.5.3.1 Windows application archive
         shell: pwsh
-        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V2.5.2-Complete-Build.zip') -Force
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V2.5.3.1-Complete-Build.zip') -Force
       - name: Check release tag identity
         if: github.ref == 'refs/heads/v2.5.2-physical-motion-mask'
         shell: pwsh
@@ -405,31 +405,31 @@ jobs:
           $existing = git ls-remote origin refs/tags/v2.5.2
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
           if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v2.5.2 tag points to a different commit; refusing overwrite" }
-      - name: Publish V2.5.2 build and source release assets
+      - name: Publish V2.5.3.1 build and source release assets
         if: github.ref == 'refs/heads/v2.5.2-physical-motion-mask'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.5.2
           target_commitish: ${{ github.sha }}
-          name: CSAssist V2.5.2
+          name: CSAssist V2.5.3.1
           draft: false
           prerelease: true
           files: |
-            CSAssist-V2.5.2-Complete-Build.zip
-            CSAssist-V2.5.2-Source.zip
+            CSAssist-V2.5.3.1-Complete-Build.zip
+            CSAssist-V2.5.3.1-Source.zip
       - name: Upload Windows application
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.5.2-Complete-Build
+          name: CSAssist-V2.5.3.1-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V2.5.2 source archive
+      - name: Upload V2.5.3.1 source archive
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V2.5.2-Source
-          path: CSAssist-V2.5.2-Source.zip
+          name: CSAssist-V2.5.3.1-Source
+          path: CSAssist-V2.5.3.1-Source.zip
           if-no-files-found: error
 
   quantization-test:
