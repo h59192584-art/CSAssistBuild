@@ -3294,10 +3294,20 @@ int wmain(int argc,wchar_t** argv) {
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
-            if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask,physicalMaskHotkey);
-            else
-                e.configureUdp(udpIp,udpPort,pidSettings);
+            try {
+                if(outputMode==L"makcu")
+                    e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask,physicalMaskHotkey);
+                else
+                    e.configureUdp(udpIp,udpPort,pidSettings);
+            } catch(const PhysicalMaskSetupError& ex) {
+                // No unmasked output fallback: preserve the user's requested
+                // safety policy and continue inference without device output.
+                assistArm=false;
+                puzzleData.reset();
+                std::cerr<<"[INPUT MASK] output disabled: "<<ex.what()<<" Continuing read-only inference."<<std::endl;
+            }
+        }
+        if(assistArm) {
             const bool hookReady=startGlobalRmbFallback();
             if(!hookReady && !isMouseHotkey())
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
