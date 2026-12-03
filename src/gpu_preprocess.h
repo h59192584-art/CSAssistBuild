@@ -283,14 +283,14 @@ public:
     }
 
     // Independent second pattern. No D3D11 staging map before inference.
-    std::vector<float> writeAlternateTestPattern(std::mutex& mu,int id) {
+    std::vector<float> writeAlternateTestPattern(std::mutex& mu,int id,bool alternate=true) {
         constexpr UINT w=17,h=19;
         std::vector<uint8_t> src(w*h*4);
         for(UINT y=0;y<h;++y)for(UINT x=0;x<w;++x){
             const size_t p=(y*w+x)*4;
-            src[p]=static_cast<uint8_t>(255-x*11);
-            src[p+1]=static_cast<uint8_t>(255-y*13);
-            src[p+2]=static_cast<uint8_t>(255-(x*3+y*7)%256);
+            src[p]=static_cast<uint8_t>(alternate?255-x*11:x*11);
+            src[p+1]=static_cast<uint8_t>(alternate?255-y*13:y*13);
+            src[p+2]=static_cast<uint8_t>(alternate?255-(x*3+y*7)%256:(x*3+y*7)%256);
             src[p+3]=255;
         }
         auto t=makeTexture(w,h);

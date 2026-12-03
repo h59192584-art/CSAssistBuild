@@ -1,3 +1,7 @@
+# CSAssist V3.1.12 — Extreme persistent binding experiment
+
+The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
+
 # CSAssist V3.1.11 — per-request event synchronization
 
 The GPU bridge uses an independent in-order OpenCL queue for each request and checks the release event before the consuming inference. The host wait remains blocking; this is not an end-to-end asynchronous pipeline. `CSASSIST_GPU_BRIDGE_SYNC=finish` selects the compatibility wait on the private queue. Failure quarantines the affected slot and attempts resource cleanup. Existing application functions and startup two-pattern validation remain unchanged. Hardware performance and driver correctness are not yet verified. See V3.1.11-Guide.md.

@@ -1,3 +1,3 @@
-version=3.1.11
-base_version=3.1.10
+version=3.1.12
+base_version=3.1.11
 hardware_validation=pending

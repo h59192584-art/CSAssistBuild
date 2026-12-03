@@ -62,7 +62,7 @@ private:
     bool nativeInput_=false;
     cl_context sharedClContext_=nullptr;
     cl_device_id sharedClDevice_=nullptr;
-    bool interopInitialized_=false,bridgeFinishMode_=false;
+    bool interopInitialized_=false,bridgeFinishMode_=false,persistentBridgeBinding_=false;
     clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11Objects_=nullptr;
     clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11Objects_=nullptr;
     bool reuseBindings_=true,profileOps_=false;
@@ -140,6 +140,8 @@ private:
     }
 public:
     ~OpenVinoDetector() = default;
+    void setPersistentBridgeBinding(bool enabled) noexcept {persistentBridgeBinding_=enabled;}
+    const char* bridgeBindingMode() const noexcept {return persistentBridgeBinding_?"PERSISTENT":"PER_FRAME";}
     const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
@@ -409,7 +411,7 @@ public:
                 std::to_string(drain)+"/"+std::to_string(recovery));
         }
     }
-    uint64_t bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput) {
+    uint64_t bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput,std::vector<float>* referenceOutput=nullptr) {
         if(!buffer)throw std::runtime_error("Empty D3D11 input buffer");
         auto& w=workers_.at(id);
         if(!interopInitialized_)initializeD3D11Readback();
@@ -433,9 +435,9 @@ public:
         w.bridgeQueue=cl::CommandQueue(queue,false);
         auto clContext=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
         w.bridgeInput=clContext.create_tensor(ov::element::f32,w.hostInput.get_shape(),allocation);
-        return validateRemoteInput(id,expectedInput);
+        return validateRemoteInput(id,expectedInput,referenceOutput);
     }
-    uint64_t validateRemoteInput(int id,const std::vector<float>& expectedInput) {
+    uint64_t validateRemoteInput(int id,const std::vector<float>& expectedInput,std::vector<float>* referenceOutput=nullptr) {
         auto& w=workers_.at(id);auto& request=requests_.at(id);
         if(expectedInput.size()!=w.hostInput.get_size())throw std::runtime_error("GPU bridge reference size mismatch");
         try {
@@ -450,17 +452,32 @@ public:
             releaseRemoteBinding(id);
             std::copy(input.begin(),input.end(),w.hostInput.data<float>());
             request.infer();
-            const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,copyOutput(id));
+            const auto hostOutput=copyOutput(id);
+            const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
             if(!comparison.valid||!comparison.matches)throw std::runtime_error("GPU bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
             std::cout<<"[GPU-INPUT] GPU bridge startup pattern passed | slot="<<id<<" | input_hash="<<std::hex<<check.remoteHash<<" | output_hash="<<comparison.remoteHash<<std::dec<<std::endl;
+            if(referenceOutput)*referenceOutput=hostOutput;
             return comparison.remoteHash;
         }catch(...){releaseRemoteBinding(id);throw;}
     }
+    // Startup-only consecutive inference validation without input readback or rebinding.
+    void validatePersistentFrame(int id,const std::vector<float>& referenceOutput,bool callbackExecution) {
+        if(!persistentBridgeBinding_||referenceOutput.empty())throw std::runtime_error("Persistent binding validation not initialized");
+        YoloRunStats stats;
+        prepareRemote(id,std::chrono::steady_clock::now(),stats);
+        auto& request=requests_.at(id);
+        if(callbackExecution){request.start_async();request.wait();}
+        else request.infer();
+        const auto comparison=compareGpuRemoteAndHostOutputs(copyOutput(id),referenceOutput);
+        if(!comparison.valid||!comparison.matches)
+            throw std::runtime_error("Persistent bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
+    }
+    void completeRemoteFrame(int id){if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats,BridgeTimings* timing=nullptr) {
         auto& w=workers_.at(id);w.prepStart=start;
         transferRemoteInput(id,timing);
         const auto bindStart=std::chrono::steady_clock::now();
-        requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;
+        if(!persistentBridgeBinding_||!w.remoteBound){requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;}
         w.inferStart=std::chrono::steady_clock::now();
         if(timing)timing->bindMs=std::chrono::duration<double,std::milli>(w.inferStart-bindStart).count();
         stats.inputMean=stats.inputMax=-1.0f;
