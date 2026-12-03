@@ -44,7 +44,8 @@ private:
         ov::Tensor hostInput;
         ov::RemoteTensor remoteInput;
         cl::Buffer bridgeBuffer;
-        ov::RemoteTensor bridgeInput;
+        ov::RemoteTensor bridgeInput,directInput;
+        bool directHeld=false,directUncertain=false;
         cl_mem sharedMemory=nullptr;
         cl::CommandQueue bridgeQueue;
         bool bridgePoisoned=false;
@@ -62,7 +63,7 @@ private:
     bool nativeInput_=false;
     cl_context sharedClContext_=nullptr;
     cl_device_id sharedClDevice_=nullptr;
-    bool interopInitialized_=false,bridgeFinishMode_=false,persistentBridgeBinding_=false;
+    bool interopInitialized_=false,bridgeFinishMode_=false,persistentBridgeBinding_=false,directAliasMode_=false;
     clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11Objects_=nullptr;
     clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11Objects_=nullptr;
     bool reuseBindings_=true,profileOps_=false;
@@ -141,6 +142,19 @@ private:
 public:
     ~OpenVinoDetector() = default;
     void setPersistentBridgeBinding(bool enabled) noexcept {persistentBridgeBinding_=enabled;}
+    const char* bridgeInputMode() const noexcept {return directAliasMode_?"DIRECT_ALIAS":"COPY_BRIDGE";}
+    bool directOwnershipUnsafe() const noexcept {for(const auto& w:workers_)if(w.directHeld||w.directUncertain)return true;return false;}
+    void setDirectAliasMode(bool enabled) {if(directOwnershipUnsafe())throw std::runtime_error("Cannot switch input path: direct resource ownership unresolved");directAliasMode_=enabled;}
+    void createDirectAlias(int id) {
+        auto& w=workers_.at(id);
+        auto context=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
+        auto alias=context.create_tensor(ov::element::f32,w.hostInput.get_shape(),w.sharedMemory);
+        if(alias.get()!=w.sharedMemory)throw std::runtime_error("Direct alias handle mismatch");
+        const auto params=alias.get_params();
+        if(params.at(ov::intel_gpu::shared_mem_type.name()).as<std::string>()!=ov::Any(ov::intel_gpu::SharedMemType::OCL_BUFFER).as<std::string>())
+            throw std::runtime_error("Direct alias must be an OCL_BUFFER, not an automatically managed D3D tensor");
+        w.directInput=alias;
+    }
     const char* bridgeBindingMode() const noexcept {return persistentBridgeBinding_?"PERSISTENT":"PER_FRAME";}
     const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
@@ -361,6 +375,36 @@ public:
     // Keep the producer/consumer ownership boundary intact. Each request has
     // a private in-order queue. The normal path waits for its release event,
     // not for every command submitted to a shared queue.
+    // Only the application owns the interop lock in DIRECT_ALIAS mode.
+    // Keep it held until all inference work has completed; never expose an
+    // unreleased or uncertain resource to the D3D11 producer again.
+    void directHandoff(int id,bool acquire,BridgeTimings* timing=nullptr) {
+        using clock=std::chrono::steady_clock;
+        auto& w=workers_.at(id);
+        auto queue=w.bridgeQueue();auto mem=w.sharedMemory;
+        if(!queue||!mem||w.directUncertain||w.directHeld==acquire)
+            throw std::runtime_error("Invalid direct alias ownership state");
+        cl_event event=nullptr;
+        const auto begin=clock::now();
+        w.directUncertain=true;
+        const cl_int status=acquire?acquireD3D11Objects_(queue,1,&mem,0,nullptr,&event):releaseD3D11Objects_(queue,1,&mem,0,nullptr,&event);
+        cl::Event completion(event,false);
+        const auto enqueued=clock::now();
+        if(timing){
+            const double ms=std::chrono::duration<double,std::milli>(enqueued-begin).count();
+            if(acquire)timing->acquireEnqueueMs=ms;else timing->releaseEnqueueMs=ms;
+        }
+        cl_int execution=CL_INVALID_EVENT,waited=CL_INVALID_EVENT,queried=CL_INVALID_EVENT;
+        if(status==CL_SUCCESS&&event){
+            waited=clWaitForEvents(1,&event);
+            if(waited==CL_SUCCESS)queried=clGetEventInfo(event,CL_EVENT_COMMAND_EXECUTION_STATUS,sizeof(execution),&execution,nullptr);
+        }
+        if(timing)timing->waitMs=std::chrono::duration<double,std::milli>(clock::now()-enqueued).count();
+        if(status!=CL_SUCCESS||waited!=CL_SUCCESS||queried!=CL_SUCCESS||execution!=CL_COMPLETE)
+            throw std::runtime_error(std::string(acquire?"Direct acquire failed: ":"Direct release failed: ")+std::to_string(status)+"/"+std::to_string(waited)+"/"+std::to_string(queried)+"/"+std::to_string(execution));
+        w.directHeld=acquire;
+        w.directUncertain=false;
+    }
     void transferRemoteInput(int id,BridgeTimings* timing=nullptr) {
         using clock=std::chrono::steady_clock;
         const auto elapsed=[](clock::time_point t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
@@ -462,22 +506,25 @@ public:
     }
     // Startup-only consecutive inference validation without input readback or rebinding.
     void validatePersistentFrame(int id,const std::vector<float>& referenceOutput,bool callbackExecution) {
-        if(!persistentBridgeBinding_||referenceOutput.empty())throw std::runtime_error("Persistent binding validation not initialized");
+        if((!persistentBridgeBinding_&&!directAliasMode_)||referenceOutput.empty())throw std::runtime_error("Persistent binding validation not initialized");
         YoloRunStats stats;
         prepareRemote(id,std::chrono::steady_clock::now(),stats);
         auto& request=requests_.at(id);
         if(callbackExecution){request.start_async();request.wait();}
         else request.infer();
+        if(directAliasMode_)directHandoff(id,false);
         const auto comparison=compareGpuRemoteAndHostOutputs(copyOutput(id),referenceOutput);
         if(!comparison.valid||!comparison.matches)
             throw std::runtime_error("Persistent bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
     }
-    void completeRemoteFrame(int id){if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
+    void completeRemoteFrame(int id){if(directAliasMode_)directHandoff(id,false);if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
+    void completeDirectAfterWait(int id){if(directAliasMode_&&workers_.at(id).directHeld&&!workers_.at(id).directUncertain)directHandoff(id,false);}
+    bool directAliasEnabled() const noexcept{return directAliasMode_;}
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats,BridgeTimings* timing=nullptr) {
         auto& w=workers_.at(id);w.prepStart=start;
-        transferRemoteInput(id,timing);
+        if(directAliasMode_)directHandoff(id,true,timing);else transferRemoteInput(id,timing);
         const auto bindStart=std::chrono::steady_clock::now();
-        if(!persistentBridgeBinding_||!w.remoteBound){requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;}
+        if(!persistentBridgeBinding_||!w.remoteBound){requests_.at(id).set_input_tensor(directAliasMode_?w.directInput:w.bridgeInput);w.remoteBound=true;}
         w.inferStart=std::chrono::steady_clock::now();
         if(timing)timing->bindMs=std::chrono::duration<double,std::milli>(w.inferStart-bindStart).count();
         stats.inputMean=stats.inputMax=-1.0f;
@@ -490,7 +537,8 @@ public:
             if(status!=CL_SUCCESS||!sameD3D11Identity(imported,expectedBuffer))throw std::runtime_error("GPU bridge source identity mismatch");
         }
         std::vector<float> values(w.hostInput.get_size());
-        const cl_int error=clEnqueueReadBuffer(w.bridgeQueue(),w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
+        if(directAliasMode_&&(!w.directHeld||w.directUncertain))throw std::runtime_error("Direct alias readback outside ownership interval");
+        const cl_int error=clEnqueueReadBuffer(w.bridgeQueue(),directAliasMode_?w.sharedMemory:w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
         if(error!=CL_SUCCESS)throw std::runtime_error("GPU bridge readback: "+openClErrorText(error));
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;

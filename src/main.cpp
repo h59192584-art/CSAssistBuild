@@ -292,7 +292,7 @@ class Engine {
     std::atomic<bool> usingDxgiOutput1{false};
     std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuBridgeCopyBindLastMs{-1.0};
     std::atomic<double> gpuBridgeAcquireEnqueueMs{-1.0},gpuBridgeCopyEnqueueMs{-1.0},gpuBridgeReleaseEnqueueMs{-1.0},gpuBridgeWaitMs{-1.0},gpuBridgeBindMs{-1.0};
-    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0};
+    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0},gpuDirectFrames{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
@@ -302,7 +302,7 @@ class Engine {
     AsyncWakeChannels asyncWake;
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
-    bool remoteCallback=false,persistentGpuBinding=false;
+    bool remoteCallback=false,persistentGpuBinding=false,directGpuAlias=false;
     std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
@@ -1612,7 +1612,7 @@ class Engine {
                     gpuBridgeReleaseEnqueueMs.store(bridgeTiming.releaseEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeWaitMs.store(bridgeTiming.waitMs,std::memory_order_relaxed);
                     gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
-                    ++gpuBridgeCopies;
+                    if(ovDetector->directAliasEnabled())++gpuDirectFrames;else ++gpuBridgeCopies;
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
@@ -1667,7 +1667,7 @@ class Engine {
                 std::string message="Unknown async dispatch failure";
                 try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
                 // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
-                try{ovDetector->wait(id);}catch(...){}
+                try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}
                 {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
                 wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
@@ -1723,7 +1723,7 @@ class Engine {
                 }
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
                     job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
-            }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
+            }catch(const std::exception& e){try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}asyncFailure("completion",e);}catch(...){try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
             wakeAsyncDispatch();
         }
@@ -2048,6 +2048,7 @@ public:
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void setRemoteExecution(bool callback){remoteCallback=callback;}
     void setPersistentGpuBinding(bool enabled){persistentGpuBinding=enabled;}
+    void setDirectGpuAlias(bool enabled){directGpuAlias=enabled;}
     void setGpuRemoteDiagnostics(bool enabled,int every){gpuRemoteDiagnostics=enabled;gpuDiagEvery=std::clamp(every,1,100000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
@@ -2106,13 +2107,14 @@ public:
                         gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
                         gpuFramePool.reserve(4);
                         ovDetector->setPersistentBridgeBinding(persistentGpuBinding);
+                        std::vector<std::vector<float>> directFirst(inferenceWorkerCount),directSecond(inferenceWorkerCount);
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             std::vector<float> expectedInput;
                             gpuPreprocessor->selfTest(gpuMtx,id,&expectedInput);
                             std::vector<float> firstOutput,secondOutput;
-                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput,persistentGpuBinding?&firstOutput:nullptr);
+                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput,(persistentGpuBinding||directGpuAlias)?&firstOutput:nullptr);
                             const auto alternate=gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id);
-                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate,persistentGpuBinding?&secondOutput:nullptr);
+                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate,(persistentGpuBinding||directGpuAlias)?&secondOutput:nullptr);
                             if(firstHash==secondHash)throw std::runtime_error("GPU bridge startup output unchanged across independent patterns");
                             std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
                             if(persistentGpuBinding){
@@ -2125,14 +2127,41 @@ public:
                                 }
                                 std::cout<<"[GPU-INPUT] Persistent binding consecutive A/B test passed for slot "<<id<<std::endl;
                             }
+                            if(directGpuAlias){directFirst[id]=std::move(firstOutput);directSecond[id]=std::move(secondOutput);}
                         }
-                        preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        if(directGpuAlias){
+                            try{
+                                for(int id=0;id<inferenceWorkerCount;++id){
+                                    ovDetector->releaseRemoteBinding(id);
+                                    ovDetector->createDirectAlias(id);
+                                }
+                                ovDetector->setDirectAliasMode(true);
+                                for(int id=0;id<inferenceWorkerCount;++id){
+                                    const auto distinct=compareGpuRemoteAndHostOutputs(directFirst[id],directSecond[id]);
+                                    if(!distinct.valid||distinct.matches)throw std::runtime_error("Direct alias test requires distinguishable reference outputs");
+                                    for(int pass=0;pass<16;++pass){
+                                        const bool second=(pass%2)!=0;
+                                        (void)gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id,second);
+                                        ovDetector->validatePersistentFrame(id,second?directSecond[id]:directFirst[id],remoteCallback);
+                                    }
+                                    std::cout<<"[GPU-INPUT] Direct alias 16-frame A/B test passed for slot "<<id<<std::endl;
+                                }
+                            }catch(const std::exception& directError){
+                                if(ovDetector->directOwnershipUnsafe())throw;
+                                for(int id=0;id<inferenceWorkerCount;++id)ovDetector->releaseRemoteBinding(id);
+                                ovDetector->setDirectAliasMode(false);
+                                std::cerr<<"[GPU-INPUT] Direct alias rejected; verified copy bridge retained: "<<directError.what()<<std::endl;
+                            }
+                        }
+                        preprocessPathName=ovDetector->directAliasEnabled()?"D3D11_OPENCL_DIRECT_ALIAS_FP32":"D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        std::cout<<"[GPU-INPUT] Bridge path="<<ovDetector->bridgeInputMode()<<std::endl;
                         std::cout<<"[GPU-INPUT] Bridge binding="<<ovDetector->bridgeBindingMode()<<std::endl;
                         std::cout<<"[GPU-INPUT] Bridge sync="<<ovDetector->bridgeSyncMode()<<" | separate in-order OpenCL queue per request"<<std::endl;
                         std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
                         gpuPathEnabled.store(true,std::memory_order_release);
                         std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
                     } catch(const std::exception& remoteError) {
+                        if(ovDetector->directOwnershipUnsafe())throw std::runtime_error(std::string("Direct alias ownership unresolved; refusing to resume capture: ")+remoteError.what());
                         // Never leave a partially bound request or silently feed an
                         // unverified RemoteTensor. Keep OpenVINO GPU inference alive
                         // through its known-good host tensor input path instead.
@@ -2728,6 +2757,8 @@ public:
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
+                <<" | GpuDirectFrames="<<gpuDirectFrames.load(std::memory_order_relaxed)
+                <<" | GpuBridgePath="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeInputMode():"OFF")
                 <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeSync="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
@@ -3614,7 +3645,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
-        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false,directGpuAlias=false;
         bool gpuRemoteDiagnostics=false;
         int gpuDiagEvery=120;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
@@ -3746,6 +3777,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--gpu-persistent-binding")persistentGpuBinding=true;
+            else if(a==L"--gpu-direct-alias")directGpuAlias=true;
             else if(a==L"--remote-execution"&&i+1<argc){auto mode=lowerWide(argv[++i]);if(mode!=L"sync"&&mode!=L"callback")throw std::runtime_error("--remote-execution must be sync or callback");remoteCallback=mode==L"callback";}
             else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
@@ -3916,6 +3948,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
         e.setRemoteExecution(remoteCallback);
         e.setPersistentGpuBinding(persistentGpuBinding);
+        e.setDirectGpuAlias(directGpuAlias);
         e.setGpuRemoteDiagnostics(gpuRemoteDiagnostics,gpuDiagEvery);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);

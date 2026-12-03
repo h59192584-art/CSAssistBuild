@@ -1,3 +1,7 @@
+# CSAssist V3.1.13 — optional direct alias experiment
+
+The normal application offers a default-off experimental input mode that wraps the imported D3D11 cl_mem as an OCL_BUFFER tensor and explicitly holds the interop acquisition across inference. Sixteen alternating startup frames per request are compared against independent HOST reference outputs, without input readback in that direct test. Clean rejection retains the existing copy bridge; uncertain ownership stops startup. Explicit acquire/release waits remain; hidden driver copies are not ruled out. No B580 validation yet. See V3.1.13-Guide.md.
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
