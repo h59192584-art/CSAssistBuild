@@ -22,11 +22,17 @@
 #include <cmath>
 #include <vector>
 #include <array>
+#include <cwchar>
 
 // Native OpenVINO GPU backend. The input/output interface remains exactly the
 // same as the ONNX model: FP32 NCHW input, [1,300,6] result. OpenVINO controls
 // internal precision selection and kernels on Intel Arc graphics.
 class OpenVinoDetector {
+public:
+    struct BridgeTimings {
+        double acquireEnqueueMs=-1,copyEnqueueMs=-1,releaseEnqueueMs=-1,waitMs=-1,bindMs=-1;
+    };
+private:
     ov::Core core_;
     ov::CompiledModel compiled_;
     std::vector<ov::InferRequest> requests_;
@@ -40,6 +46,8 @@ class OpenVinoDetector {
         cl::Buffer bridgeBuffer;
         ov::RemoteTensor bridgeInput;
         cl_mem sharedMemory=nullptr;
+        cl::CommandQueue bridgeQueue;
+        bool bridgePoisoned=false;
         bool remoteBound=false;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
@@ -54,7 +62,7 @@ class OpenVinoDetector {
     bool nativeInput_=false;
     cl_context sharedClContext_=nullptr;
     cl_device_id sharedClDevice_=nullptr;
-    cl_command_queue remoteReadbackQueue_=nullptr;
+    bool interopInitialized_=false,bridgeFinishMode_=false;
     clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11Objects_=nullptr;
     clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11Objects_=nullptr;
     bool reuseBindings_=true,profileOps_=false;
@@ -111,9 +119,10 @@ class OpenVinoDetector {
             clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueReleaseD3D11ObjectsKHR"));
         if(!acquireD3D11Objects_||!releaseD3D11Objects_)
             throw std::runtime_error("OpenCL D3D11 acquire/release entry points are unavailable");
-        remoteReadbackQueue_=clCreateCommandQueue(sharedClContext_,sharedClDevice_,0,&error);
-        if(error!=CL_SUCCESS||!remoteReadbackQueue_)
-            throw std::runtime_error("Cannot create a diagnostic queue in the OpenVINO shared context: "+openClErrorText(error));
+        wchar_t mode[16]{};
+        const DWORD modeLength=GetEnvironmentVariableW(L"CSASSIST_GPU_BRIDGE_SYNC",mode,16);
+        bridgeFinishMode_=modeLength>0&&modeLength<16&&_wcsicmp(mode,L"finish")==0;
+        interopInitialized_=true;
         char deviceName[256]{};
         clGetDeviceInfo(sharedClDevice_,CL_DEVICE_NAME,sizeof(deviceName),deviceName,nullptr);
         std::cout<<"[GPU-INPUT] Explicit OpenCL/D3D11 interop readback enabled | Device="<<deviceName<<std::endl;
@@ -130,9 +139,8 @@ class OpenVinoDetector {
         return same;
     }
 public:
-    ~OpenVinoDetector() {
-        if(remoteReadbackQueue_)clReleaseCommandQueue(remoteReadbackQueue_);
-    }
+    ~OpenVinoDetector() = default;
+    const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
         reuseBindings_=reuseBindings;profileOps_=profileOps;
@@ -348,23 +356,63 @@ public:
         worker.inferStart=clock::now();
     }
     // Explicit GPU-only resource handoff; each request owns its destination.
-    void transferRemoteInput(int id) {
+    // Keep the producer/consumer ownership boundary intact. Each request has
+    // a private in-order queue. The normal path waits for its release event,
+    // not for every command submitted to a shared queue.
+    void transferRemoteInput(int id,BridgeTimings* timing=nullptr) {
+        using clock=std::chrono::steady_clock;
+        const auto elapsed=[](clock::time_point t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
         auto& w=workers_.at(id);
         cl_mem src=w.sharedMemory,dst=w.bridgeBuffer();
-        if(!src||!dst||!remoteReadbackQueue_)throw std::runtime_error("GPU bridge not initialized");
-        const size_t bytes=w.hostInput.get_size()*sizeof(float);
-        const cl_int acquired=acquireD3D11Objects_(remoteReadbackQueue_,1,&src,0,nullptr,nullptr);
-        if(acquired!=CL_SUCCESS)throw std::runtime_error("GPU bridge acquire: "+openClErrorText(acquired));
-        const cl_int copied=clEnqueueCopyBuffer(remoteReadbackQueue_,src,dst,0,0,bytes,0,nullptr,nullptr);
-        const cl_int released=releaseD3D11Objects_(remoteReadbackQueue_,1,&src,0,nullptr,nullptr);
-        const cl_int finished=clFinish(remoteReadbackQueue_);
-        if(copied!=CL_SUCCESS||released!=CL_SUCCESS||finished!=CL_SUCCESS)
-            throw std::runtime_error("GPU bridge copy/release/finish: "+std::to_string(copied)+"/"+std::to_string(released)+"/"+std::to_string(finished));
+        cl_command_queue queue=w.bridgeQueue();
+        if(!src||!dst||!queue||w.bridgePoisoned)throw std::runtime_error("GPU bridge unavailable or quarantined");
+        const size_t bytes=w.hostInput.get_byte_size();
+        // In-order queue: copy follows acquire, and release follows copy.
+        auto t=clock::now();
+        const cl_int acquired=acquireD3D11Objects_(queue,1,&src,0,nullptr,nullptr);
+        if(timing)timing->acquireEnqueueMs=elapsed(t);
+        if(acquired!=CL_SUCCESS){
+            w.bridgePoisoned=true;
+            throw std::runtime_error("GPU bridge acquire: "+openClErrorText(acquired));
+        }
+        t=clock::now();
+        const cl_int copied=clEnqueueCopyBuffer(queue,src,dst,0,0,bytes,0,nullptr,nullptr);
+        if(timing)timing->copyEnqueueMs=elapsed(t);
+        // Release even when copy enqueue fails. If release cannot be enqueued,
+        // drain and attempt recovery once; never reuse the slot on an error.
+        cl_event releaseEvent=nullptr;
+        t=clock::now();
+        const cl_int released=releaseD3D11Objects_(queue,1,&src,0,nullptr,&releaseEvent);
+        if(timing)timing->releaseEnqueueMs=elapsed(t);
+        cl::Event completion(releaseEvent,false);
+        t=clock::now();
+        cl_int waited=CL_INVALID_EVENT,execution=CL_INVALID_EVENT,queryStatus=CL_INVALID_EVENT;
+        if(released==CL_SUCCESS&&releaseEvent){
+            waited=bridgeFinishMode_?clFinish(queue):clWaitForEvents(1,&releaseEvent);
+            if(waited==CL_SUCCESS)
+                queryStatus=clGetEventInfo(releaseEvent,CL_EVENT_COMMAND_EXECUTION_STATUS,sizeof(execution),&execution,nullptr);
+        }
+        if(timing)timing->waitMs=elapsed(t);
+        if(copied!=CL_SUCCESS||released!=CL_SUCCESS||waited!=CL_SUCCESS||queryStatus!=CL_SUCCESS||execution!=CL_COMPLETE){
+            w.bridgePoisoned=true;
+            // Exceptional cleanup only. A successful release enqueue must not
+            // be repeated, even if its completion status was not established.
+            const cl_int drain=clFinish(queue);
+            cl_int recovery=CL_SUCCESS;
+            if(released!=CL_SUCCESS&&drain==CL_SUCCESS){
+                recovery=releaseD3D11Objects_(queue,1,&src,0,nullptr,nullptr);
+                if(recovery==CL_SUCCESS)recovery=clFinish(queue);
+            }
+            throw std::runtime_error("GPU bridge copy/release/wait/event/query/drain/recovery: "+
+                std::to_string(copied)+"/"+std::to_string(released)+"/"+std::to_string(waited)+"/"+
+                std::to_string(execution)+"/"+std::to_string(queryStatus)+"/"+
+                std::to_string(drain)+"/"+std::to_string(recovery));
+        }
     }
     uint64_t bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput) {
         if(!buffer)throw std::runtime_error("Empty D3D11 input buffer");
         auto& w=workers_.at(id);
-        if(!remoteReadbackQueue_)initializeD3D11Readback();
+        if(!interopInitialized_)initializeD3D11Readback();
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
         w.remoteInput=context.create_tensor(ov::element::f32,w.hostInput.get_shape(),buffer);
         auto importedTensor=w.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
@@ -380,6 +428,9 @@ public:
         cl_mem allocation=clCreateBuffer(sharedClContext_,CL_MEM_READ_WRITE,bytes,nullptr,&error);
         if(error!=CL_SUCCESS||!allocation)throw std::runtime_error("GPU bridge allocation: "+openClErrorText(error));
         w.bridgeBuffer=cl::Buffer(allocation,false);
+        cl_command_queue queue=clCreateCommandQueue(sharedClContext_,sharedClDevice_,0,&error);
+        if(error!=CL_SUCCESS||!queue)throw std::runtime_error("GPU bridge request queue: "+openClErrorText(error));
+        w.bridgeQueue=cl::CommandQueue(queue,false);
         auto clContext=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
         w.bridgeInput=clContext.create_tensor(ov::element::f32,w.hostInput.get_shape(),allocation);
         return validateRemoteInput(id,expectedInput);
@@ -405,11 +456,13 @@ public:
             return comparison.remoteHash;
         }catch(...){releaseRemoteBinding(id);throw;}
     }
-    void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
+    void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats,BridgeTimings* timing=nullptr) {
         auto& w=workers_.at(id);w.prepStart=start;
-        transferRemoteInput(id);
+        transferRemoteInput(id,timing);
+        const auto bindStart=std::chrono::steady_clock::now();
         requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;
         w.inferStart=std::chrono::steady_clock::now();
+        if(timing)timing->bindMs=std::chrono::duration<double,std::milli>(w.inferStart-bindStart).count();
         stats.inputMean=stats.inputMax=-1.0f;
     }
     std::vector<float> copyRemoteInput(int id,ID3D11Buffer* expectedBuffer=nullptr,double* elapsedMs=nullptr) {
@@ -420,7 +473,7 @@ public:
             if(status!=CL_SUCCESS||!sameD3D11Identity(imported,expectedBuffer))throw std::runtime_error("GPU bridge source identity mismatch");
         }
         std::vector<float> values(w.hostInput.get_size());
-        const cl_int error=clEnqueueReadBuffer(remoteReadbackQueue_,w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
+        const cl_int error=clEnqueueReadBuffer(w.bridgeQueue(),w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
         if(error!=CL_SUCCESS)throw std::runtime_error("GPU bridge readback: "+openClErrorText(error));
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;

@@ -291,6 +291,7 @@ class Engine {
     bool preferDxgiOutput1=true;
     std::atomic<bool> usingDxgiOutput1{false};
     std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuBridgeCopyBindLastMs{-1.0};
+    std::atomic<double> gpuBridgeAcquireEnqueueMs{-1.0},gpuBridgeCopyEnqueueMs{-1.0},gpuBridgeReleaseEnqueueMs{-1.0},gpuBridgeWaitMs{-1.0},gpuBridgeBindMs{-1.0};
     std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
@@ -1602,9 +1603,15 @@ class Engine {
                         }
                     }
                     const auto bridgeStart=Clock::now();
-                    try {ovDetector->prepareRemote(id,now,job.stats);}
+                    OpenVinoDetector::BridgeTimings bridgeTiming;
+                    try {ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming); }
                     catch(...){++gpuBridgeFailures;throw;}
                     gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bridgeStart).count(),std::memory_order_relaxed);
+                    gpuBridgeAcquireEnqueueMs.store(bridgeTiming.acquireEnqueueMs,std::memory_order_relaxed);
+                    gpuBridgeCopyEnqueueMs.store(bridgeTiming.copyEnqueueMs,std::memory_order_relaxed);
+                    gpuBridgeReleaseEnqueueMs.store(bridgeTiming.releaseEnqueueMs,std::memory_order_relaxed);
+                    gpuBridgeWaitMs.store(bridgeTiming.waitMs,std::memory_order_relaxed);
+                    gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
                     ++gpuBridgeCopies;
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
@@ -2107,6 +2114,7 @@ public:
                             std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
                         }
                         preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        std::cout<<"[GPU-INPUT] Bridge sync="<<ovDetector->bridgeSyncMode()<<" | separate in-order OpenCL queue per request"<<std::endl;
                         std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
                         gpuPathEnabled.store(true,std::memory_order_release);
                         std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
@@ -2708,6 +2716,12 @@ public:
                 <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
                 <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeSync="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
+                <<" | GpuBridgeAcquireEnqueueLastMs="<<gpuBridgeAcquireEnqueueMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeCopyEnqueueLastMs="<<gpuBridgeCopyEnqueueMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeReleaseEnqueueLastMs="<<gpuBridgeReleaseEnqueueMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeWaitLastMs="<<gpuBridgeWaitMs.load(std::memory_order_relaxed)
+                <<" | GpuBridgeBindLastMs="<<gpuBridgeBindMs.load(std::memory_order_relaxed)
                 <<" | AsyncWakeMode="<<(callbackPipeline?(splitAsyncWake?"SPLIT":"LEGACY"):"OFF")
                 <<" | AsyncDispatchPriority="<<asyncDispatchPriority.load()
                 <<" | AsyncCompletionPriority="<<asyncCompletionPriority.load()

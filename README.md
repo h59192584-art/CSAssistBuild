@@ -1,3 +1,7 @@
+# CSAssist V3.1.11 — per-request event synchronization
+
+The GPU bridge uses an independent in-order OpenCL queue for each request and checks the release event before the consuming inference. The host wait remains blocking; this is not an end-to-end asynchronous pipeline. `CSASSIST_GPU_BRIDGE_SYNC=finish` selects the compatibility wait on the private queue. Failure quarantines the affected slot and attempts resource cleanup. Existing application functions and startup two-pattern validation remain unchanged. Hardware performance and driver correctness are not yet verified. See V3.1.11-Guide.md.
+
 # CSAssist V3.1.10 — GPU bridge freshness and normal sessions
 
 Each request owns a persistent OpenCL GPU buffer. D3D11 acquire/copy/release is explicit on every frame, with no CPU pixel readback in the regular inference path. This is GPU-to-GPU copying, not literal zero-copy. Startup tests two different patterns, comparing the device input and inference against HOST. Deep diagnostic sessions remain separate. Normal GUI sessions retain the existing device configuration and lightweight PERF logs. See V3.1.10-Guide.md.

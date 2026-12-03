@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo CSAssist V3.1.10 - GPU Remote diagnostic (fixed read-only; no device output)
+echo CSAssist V3.1.11 - GPU Remote diagnostic (fixed read-only; no device output)
 echo.
 set /p MODEL=Enter ONNX model full path (leave blank to use the default model beside this EXE):
 set /p ROI=Capture ROI size (default 640):
