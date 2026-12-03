@@ -26,6 +26,7 @@
 
 struct WrittenMoveRecord { std::chrono::steady_clock::time_point at; int dx,dy; };
 #ifdef _WIN32
+class PhysicalMaskSetupError : public std::runtime_error { public: using std::runtime_error::runtime_error; };
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
     std::wstring portName_;
@@ -160,11 +161,12 @@ class MakcuSerialSender {
         // Require a firmware that explicitly confirms full-scope expiry clears
         // physical masks. Older button-only auto-release is insufficient.
         const auto before=binaryQuery(0x6e,{1});
-        if(before.size()!=5||before[0]||before[1]||before[2]||before[3]||before[4]||!verifyMask(false))return false;
+        if(before.size()!=5||before[0]||before[1]||before[2]||before[3]||before[4]){std::cerr<<"[INPUT MASK] warning: firmware full-scope lease baseline unavailable or already active; reply bytes="<<before.size()<<std::endl;return false;}
+        if(!verifyMask(false)){std::cerr<<"[INPUT MASK] warning: initial XY released snapshot not verified"<<std::endl;return false;}
         const auto reply=binaryQuery(0x6e,{static_cast<unsigned char>(maskLeaseMs_),0,0,0,1});
-        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1)return false;
+        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1){std::cerr<<"[INPUT MASK] warning: firmware did not confirm full-scope lease; reply bytes="<<reply.size()<<std::endl;return false;}
         lastLeaseWrite_=std::chrono::steady_clock::now();
-        return writeMask(false);
+        if(!writeMask(false)){std::cerr<<"[INPUT MASK] warning: initial XY release command not confirmed; stopping serial writes"<<std::endl;return false;}return true;
     }
     bool serviceMask() {
         const auto now=std::chrono::steady_clock::now();
@@ -374,7 +376,7 @@ public:
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         if(maskEnabled_&&!setupMaskLease()){
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
+            throw PhysicalMaskSetupError("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified.");
         }
         if(maskEnabled_)std::cout<<"[INPUT MASK] initial "<<(maskToggle_.enabled()?"ON":"OFF")<<" | toggle VK="<<maskKey_<<" modifiers="<<maskModifiers_<<std::endl;
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
