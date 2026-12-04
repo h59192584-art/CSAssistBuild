@@ -235,18 +235,24 @@ class MakcuSerialSender {
         return out;
     }
     bool writeMask(bool enabled) {
+        static constexpr std::string_view moveOn="km.move_mask(1,1,1,1)";
+        static constexpr std::string_view moveOff="km.move_mask(0,0,0,0)";
         static constexpr std::string_view lockXOn="km.lock_mx(1)";
         static constexpr std::string_view lockYOn="km.lock_my(1)";
         static constexpr std::string_view lockXOff="km.lock_mx(0)";
         static constexpr std::string_view lockYOff="km.lock_my(0)";
         const auto started=std::chrono::steady_clock::now();
+        const auto moveCommand=enabled?moveOn:moveOff;
         const auto xCommand=enabled?lockXOn:lockXOff;
         const auto yCommand=enabled?lockYOn:lockYOff;
+        const bool moveSent=writeTextCommand(moveCommand);
         const bool xSent=writeTextCommand(xCommand);
         const bool ySent=writeTextCommand(yCommand);
-        if(!xSent||!ySent) {
-            std::cerr<<"[INPUT MASK] axis lock write failed; attempting immediate release"<<std::endl;
-            if(enabled){(void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);}
+        if(!moveSent||!xSent||!ySent) {
+            std::cerr<<"[INPUT MASK] physical XY lock write failed; attempting immediate release"<<std::endl;
+            if(enabled){
+                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+            }
             return false;
         }
         const auto x=queryTextScalar("km.lock_mx()");
@@ -256,7 +262,9 @@ class MakcuSerialSender {
             std::cerr<<"[INPUT MASK] axis lock readback mismatch expected="<<expected
                      <<" x="<<(x?std::to_string(*x):"unavailable")
                      <<" y="<<(y?std::to_string(*y):"unavailable")<<std::endl;
-            if(enabled){(void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);}
+            if(enabled){
+                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+            }
             return false;
         }
         maskActive_=enabled;
