@@ -1,0 +1,22 @@
+#include "../src/makcu_text_protocol.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <iostream>
+
+int main(){
+    using MakcuTextProtocol::hasPrompt;
+    using MakcuTextProtocol::parseScalarReply;
+    assert(hasPrompt("0\r\n>>> "));
+    assert(!hasPrompt("km.ec"));
+    assert(parseScalarReply("km.echo()\r\n1\r\n>>> ")==1);
+    assert(parseScalarReply("1\r\n>>> ")==1);
+    assert(parseScalarReply("km.lock_mx()\r\n0\r\n>>> ")==0);
+    assert(parseScalarReply("250\r\n>>> ")==250);
+    assert(!parseScalarReply("km.ec"));
+    assert(!parseScalarReply("ERR\r\n>>> "));
+    assert(!parseScalarReply("km.lock_mx()\r\n>>> "));
+    assert(parseScalarReply("km.echo()\r\n1\r\nkm.lock_mx()\r\n0\r\n>>> ")==0);
+    std::cout<<"MAKCU text protocol parser tests passed\n";
+}
