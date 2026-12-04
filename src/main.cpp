@@ -16,6 +16,7 @@
 #include <d3d11.h>
 #include <dxgi1_5.h>
 #include "capture_geometry.h"
+#include "capture_timing.h"
 #include <windows.graphics.capture.interop.h>
 #include <Windows.Graphics.DirectX.Direct3D11.interop.h>
 #include <winrt/base.h>
@@ -292,8 +293,10 @@ class Engine {
     std::atomic<bool> usingDxgiOutput1{false};
     std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuBridgeCopyBindLastMs{-1.0};
     std::atomic<double> gpuBridgeAcquireEnqueueMs{-1.0},gpuBridgeCopyEnqueueMs{-1.0},gpuBridgeReleaseEnqueueMs{-1.0},gpuBridgeWaitMs{-1.0},gpuBridgeBindMs{-1.0};
-    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0};
+    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0},gpuDirectFrames{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
+    std::atomic<uint64_t> dxgiPollTimeouts{0},dxgiPointerOnlySkipped{0},dxgiDuplicatePresentSkipped{0},dxgiFramesAcquired{0},dxgiAccumulatedFramesMax{0};
+    std::atomic<uint64_t> wgcDuplicateFramesSkipped{0};
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
     std::condition_variable readbackWakeCv;
@@ -302,7 +305,7 @@ class Engine {
     AsyncWakeChannels asyncWake;
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
-    bool remoteCallback=false,persistentGpuBinding=false;
+    bool remoteCallback=false,persistentGpuBinding=false,directGpuAlias=false;
     std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
@@ -312,6 +315,11 @@ class Engine {
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
+    int captureMaxFps=0,inferenceMaxFps=0;
+    std::mutex captureRateMtx;
+    Clock::time_point lastCaptureAcceptedAt{};
+    std::atomic<uint64_t> captureRateSkipped{0};
+    std::atomic<int64_t> lastWgcCompositorTicks{0};
     struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;double captureLockMs=-1,captureFlushMs=-1;};
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
@@ -1100,16 +1108,29 @@ class Engine {
         }
     }
 
+    bool allowCaptureFrame(Clock::time_point capturedAt) {
+        if(captureMaxFps<=0)return true;
+        std::lock_guard<std::mutex> lock(captureRateMtx);
+        const auto period=std::chrono::nanoseconds(1000000000LL/std::max(1,captureMaxFps));
+        if(lastCaptureAcceptedAt.time_since_epoch().count()!=0&&capturedAt>=lastCaptureAcceptedAt&&
+           capturedAt-lastCaptureAcceptedAt<period) {
+            captureRateSkipped.fetch_add(1,std::memory_order_relaxed);
+            return false;
+        }
+        lastCaptureAcceptedAt=capturedAt;
+        return true;
+    }
     bool allowInferenceDispatch() {
         using clock=std::chrono::steady_clock;
         const bool active=assistHotkeyDown.load(std::memory_order_acquire);
-        const int requested=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
+        const int configured=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
             idleInferenceFps.load(std::memory_order_acquire),1,180);
+        const int requested=std::clamp(inferenceMaxFps>0?std::min(configured,inferenceMaxFps):configured,1,180);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
         const int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
         // The default maximum means the legacy unpaced mailbox in this A/B branch.
         // Explicit lower caps, adaptive control and read-only benchmark caps still apply.
-        if(benchmarkFps==0 && requested==180 && !resourceGovernor.settings().enabled) {
+        if(benchmarkFps==0 && requested==180 && inferenceMaxFps<=0 && !resourceGovernor.settings().enabled) {
             currentInferenceCapFps.store(0,std::memory_order_relaxed);
             return true;
         }
@@ -1612,7 +1633,7 @@ class Engine {
                     gpuBridgeReleaseEnqueueMs.store(bridgeTiming.releaseEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeWaitMs.store(bridgeTiming.waitMs,std::memory_order_relaxed);
                     gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
-                    ++gpuBridgeCopies;
+                    if(ovDetector->directAliasEnabled())++gpuDirectFrames;else ++gpuBridgeCopies;
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
@@ -1667,7 +1688,7 @@ class Engine {
                 std::string message="Unknown async dispatch failure";
                 try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
                 // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
-                try{ovDetector->wait(id);}catch(...){}
+                try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}
                 {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
                 wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
@@ -1723,7 +1744,7 @@ class Engine {
                 }
                 publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
                     job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
-            }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
+            }catch(const std::exception& e){try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}asyncFailure("completion",e);}catch(...){try{ovDetector->wait(id);ovDetector->completeDirectAfterWait(id);}catch(...){}std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
             {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
             wakeAsyncDispatch();
         }
@@ -1740,6 +1761,7 @@ class Engine {
         return (last==0||nowNs-last>=previewIntervalNs)&&lastGpuPreviewCopyNs.compare_exchange_strong(last,nowNs,std::memory_order_relaxed);
     }
     void submitDesktopTexture(ID3D11Texture2D* src, Clock::time_point capturedAt, Clock::time_point callbackWorkStart) {
+        if(stopping.load()||!allowCaptureFrame(capturedAt))return;
         D3D11_TEXTURE2D_DESC d{};
         src->GetDesc(&d);
         if(!d.Width||!d.Height||d.SampleDesc.Count!=1)return;
@@ -1861,14 +1883,34 @@ class Engine {
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             struct ApartmentGuard { ~ApartmentGuard(){winrt::uninit_apartment();} } apartment;
+            HANDLE pollTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+            if(!pollTimer)pollTimer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
+            struct TimerGuard { HANDLE h; ~TimerGuard(){if(h)CloseHandle(h);} } timerGuard{pollTimer};
+            auto pausePoll=[&] {
+                LARGE_INTEGER due{};due.QuadPart=-10000; // 1 ms
+                if(pollTimer&&SetWaitableTimer(pollTimer,&due,0,nullptr,nullptr,FALSE))
+                    WaitForSingleObject(pollTimer,5);
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            int64_t lastPresentTime=0;
             while(!stopping.load()) {
                 DXGI_OUTDUPL_FRAME_INFO info{};
                 winrt::com_ptr<IDXGIResource> resource;
-                const HRESULT hr=duplication->AcquireNextFrame(50,&info,resource.put());
-                if(hr==DXGI_ERROR_WAIT_TIMEOUT)continue;
+                // Non-blocking: capture cadence is driven by the display, not by
+                // AcquireNextFrame's wait timeout. Back off briefly when no frame exists.
+                const HRESULT hr=duplication->AcquireNextFrame(0,&info,resource.put());
+                if(hr==DXGI_ERROR_WAIT_TIMEOUT) {
+                    dxgiPollTimeouts.fetch_add(1,std::memory_order_relaxed);
+                    pausePoll();
+                    continue;
+                }
                 if(hr==DXGI_ERROR_ACCESS_LOST) {
                     // Desktop switches/mode changes invalidate the duplication object.
                     duplication=nullptr;
+                    lastPresentTime=0;
                     bool recovered=false;
                     for(int attempt=0;attempt<20&&!stopping.load();++attempt) {
                         try {setupDuplication(monitor);recovered=true;break;}
@@ -1879,13 +1921,25 @@ class Engine {
                     continue;
                 }
                 check_hresult(hr);
-                struct FrameGuard { IDXGIOutputDuplication* d; ~FrameGuard(){d->ReleaseFrame();} } guard{duplication.get()};
-                // Ignore pointer-only updates: no new desktop image was presented.
-                if(!info.LastPresentTime.QuadPart||!resource)continue;
-                LARGE_INTEGER frequency{};
-                QueryPerformanceFrequency(&frequency);
+                struct FrameGuard { IDXGIOutputDuplication* d; ~FrameGuard(){if(d)d->ReleaseFrame();} } guard{duplication.get()};
+                dxgiFramesAcquired.fetch_add(1,std::memory_order_relaxed);
+                uint64_t oldMax=dxgiAccumulatedFramesMax.load(std::memory_order_relaxed);
+                while(oldMax<info.AccumulatedFrames&&!dxgiAccumulatedFramesMax.compare_exchange_weak(
+                    oldMax,info.AccumulatedFrames,std::memory_order_relaxed)) {}
+                // LastPresentTime is zero for pointer-only updates. Do not call
+                // GetFramePointerShape: pointer changes are not model input.
+                if(info.LastPresentTime.QuadPart==0) {
+                    dxgiPointerOnlySkipped.fetch_add(1,std::memory_order_relaxed);
+                    continue;
+                }
+                if(!acceptDxgiPresentTimestamp(info.LastPresentTime.QuadPart,lastPresentTime)) {
+                    dxgiDuplicatePresentSkipped.fetch_add(1,std::memory_order_relaxed);
+                    continue;
+                }
+                if(!resource)continue;
                 const auto receivedAt=Clock::now();
-                const auto ticks=frequency.QuadPart>0?static_cast<int64_t>(static_cast<long double>(info.LastPresentTime.QuadPart)*10000000.0L/frequency.QuadPart):0;
+                const auto ticks=frequency.QuadPart>0
+                    ?static_cast<int64_t>(static_cast<long double>(info.LastPresentTime.QuadPart)*10000000.0L/frequency.QuadPart):0;
                 const auto capturedAt=qpc100nsToSteady(ticks);
                 recordDesktopFrame(capturedAt,receivedAt);
                 if(!diagnosticOnly.load()) {
@@ -1920,9 +1974,13 @@ class Engine {
             if(!g.mem)throw std::runtime_error("CreateCompatibleDC failed");
             g.timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
             if(!g.timer)g.timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
-            const auto period=std::chrono::milliseconds(wgcMinUpdateMs);
+            const auto period=std::chrono::milliseconds(std::max(1,wgcMinUpdateMs));
+            auto waitForNextTick=[&](Clock::time_point began) {
+                waitForNextTick(began);
+            };
             while(!stopping.load()) {
                 const auto began=Clock::now();
+                if(!allowCaptureFrame(began)){waitForNextTick(began);continue;}
                 MONITORINFO mi{};mi.cbSize=sizeof(mi);
                 if(!GetMonitorInfoW(monitor,&mi))throw std::runtime_error("GDI monitor removed; restart capture.");
                 const int sw=mi.rcMonitor.right-mi.rcMonitor.left,sh=mi.rcMonitor.bottom-mi.rcMonitor.top;
@@ -1980,8 +2038,24 @@ class Engine {
         try {
             auto f=sender.TryGetNextFrame();
             if(!f)return;
+            // Drain any queued frames and keep the newest lease. This avoids
+            // feeding stale WGC frames after a slow callback or a full frame pool.
+            for(;;) {
+                auto newer=sender.TryGetNextFrame();
+                if(!newer)break;
+                f=std::move(newer);
+            }
             const int64_t compositorTicks=f.SystemRelativeTime().count();
-            const auto capturedAt=qpc100nsToSteady(compositorTicks);
+            if(compositorTicks>0) {
+                int64_t previous=lastWgcCompositorTicks.load(std::memory_order_relaxed);
+                while(compositorTicks>previous&&!lastWgcCompositorTicks.compare_exchange_weak(
+                    previous,compositorTicks,std::memory_order_relaxed)) {}
+                if(compositorTicks<=previous) {
+                    wgcDuplicateFramesSkipped.fetch_add(1,std::memory_order_relaxed);
+                    return;
+                }
+            }
+            const auto capturedAt=compositorTicks>0?qpc100nsToSteady(compositorTicks):callbackNow;
             const double callbackLagMs=std::max(0.0,
                 std::chrono::duration<double,std::milli>(callbackNow-capturedAt).count());
             {
@@ -2048,17 +2122,18 @@ public:
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void setRemoteExecution(bool callback){remoteCallback=callback;}
     void setPersistentGpuBinding(bool enabled){persistentGpuBinding=enabled;}
+    void setDirectGpuAlias(bool enabled){directGpuAlias=enabled;}
     void setGpuRemoteDiagnostics(bool enabled,int every){gpuRemoteDiagnostics=enabled;gpuDiagEvery=std::clamp(every,1,100000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
     }
     Engine(int s,int ox,int oy,bool showPreview,int previewHz,int frameBuffers,
-           bool useEventDispatch,int minIntervalMs)
+           bool useEventDispatch,int minIntervalMs,int captureFpsLimit,int inferenceFpsLimit)
         :previewEnabled(showPreview),
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
          size(std::clamp(s,64,1440)),offx(ox),offy(oy),
-         wgcMinUpdateMs(std::clamp(minIntervalMs,1,16)),
-         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
+         wgcMinUpdateMs(minIntervalMs==0?0:std::clamp(minIntervalMs,1,16)),
+         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch),captureMaxFps(std::clamp(captureFpsLimit,0,360)),inferenceMaxFps(std::clamp(inferenceFpsLimit,0,180)){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,const std::wstring& captureMode,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
@@ -2106,13 +2181,14 @@ public:
                         gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
                         gpuFramePool.reserve(4);
                         ovDetector->setPersistentBridgeBinding(persistentGpuBinding);
+                        std::vector<std::vector<float>> directFirst(inferenceWorkerCount),directSecond(inferenceWorkerCount);
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             std::vector<float> expectedInput;
                             gpuPreprocessor->selfTest(gpuMtx,id,&expectedInput);
                             std::vector<float> firstOutput,secondOutput;
-                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput,persistentGpuBinding?&firstOutput:nullptr);
+                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput,(persistentGpuBinding||directGpuAlias)?&firstOutput:nullptr);
                             const auto alternate=gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id);
-                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate,persistentGpuBinding?&secondOutput:nullptr);
+                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate,(persistentGpuBinding||directGpuAlias)?&secondOutput:nullptr);
                             if(firstHash==secondHash)throw std::runtime_error("GPU bridge startup output unchanged across independent patterns");
                             std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
                             if(persistentGpuBinding){
@@ -2125,14 +2201,41 @@ public:
                                 }
                                 std::cout<<"[GPU-INPUT] Persistent binding consecutive A/B test passed for slot "<<id<<std::endl;
                             }
+                            if(directGpuAlias){directFirst[id]=std::move(firstOutput);directSecond[id]=std::move(secondOutput);}
                         }
-                        preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        if(directGpuAlias){
+                            try{
+                                for(int id=0;id<inferenceWorkerCount;++id){
+                                    ovDetector->releaseRemoteBinding(id);
+                                    ovDetector->createDirectAlias(id);
+                                }
+                                ovDetector->setDirectAliasMode(true);
+                                for(int id=0;id<inferenceWorkerCount;++id){
+                                    const auto distinct=compareGpuRemoteAndHostOutputs(directFirst[id],directSecond[id]);
+                                    if(!distinct.valid||distinct.matches)throw std::runtime_error("Direct alias test requires distinguishable reference outputs");
+                                    for(int pass=0;pass<16;++pass){
+                                        const bool second=(pass%2)!=0;
+                                        (void)gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id,second);
+                                        ovDetector->validatePersistentFrame(id,second?directSecond[id]:directFirst[id],remoteCallback);
+                                    }
+                                    std::cout<<"[GPU-INPUT] Direct alias 16-frame A/B test passed for slot "<<id<<std::endl;
+                                }
+                            }catch(const std::exception& directError){
+                                if(ovDetector->directOwnershipUnsafe())throw;
+                                for(int id=0;id<inferenceWorkerCount;++id)ovDetector->releaseRemoteBinding(id);
+                                ovDetector->setDirectAliasMode(false);
+                                std::cerr<<"[GPU-INPUT] Direct alias rejected; verified copy bridge retained: "<<directError.what()<<std::endl;
+                            }
+                        }
+                        preprocessPathName=ovDetector->directAliasEnabled()?"D3D11_OPENCL_DIRECT_ALIAS_FP32":"D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        std::cout<<"[GPU-INPUT] Bridge path="<<ovDetector->bridgeInputMode()<<std::endl;
                         std::cout<<"[GPU-INPUT] Bridge binding="<<ovDetector->bridgeBindingMode()<<std::endl;
                         std::cout<<"[GPU-INPUT] Bridge sync="<<ovDetector->bridgeSyncMode()<<" | separate in-order OpenCL queue per request"<<std::endl;
                         std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
                         gpuPathEnabled.store(true,std::memory_order_release);
                         std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
                     } catch(const std::exception& remoteError) {
+                        if(ovDetector->directOwnershipUnsafe())throw std::runtime_error(std::string("Direct alias ownership unresolved; refusing to resume capture: ")+remoteError.what());
                         // Never leave a partially bound request or silently feed an
                         // unverified RemoteTensor. Keep OpenVINO GPU inference alive
                         // through its known-good host tensor input path instead.
@@ -2179,6 +2282,10 @@ public:
         DEVMODEW dm{}; dm.dmSize=sizeof(dm);
         if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
+        if(wgcMinUpdateMs==0) {
+            wgcMinUpdateMs=captureBackend=="WGC"?adaptiveWgcMinUpdateIntervalMs(refreshHz):4;
+            std::cout<<"[CAPTURE] Adaptive interval="<<wgcMinUpdateMs<<"ms | DisplayRefresh="<<refreshHz<<"Hz"<<std::endl;
+        }
         if(captureBackend=="WGC") {
             auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
             if(captureWindow) {
@@ -2213,10 +2320,10 @@ public:
             session=pool.CreateCaptureSession(item);
             session.IsCursorCaptureEnabled(false);
 
-            // Windows 11 24H2+ exposes MinUpdateInterval. Without setting it,
-            // WGC may deliver frames at roughly 60 Hz even on high-refresh displays.
-            // 4 ms permits up to 250 updates/s; actual delivery remains bounded by
-            // the display/compositor and the source content's update cadence.
+            // MinUpdateInterval is available on Windows build 26100+.
+            // Auto mode targets roughly half the display frame interval minus 1 ms;
+            // this removes a conservative software ceiling but cannot force the
+            // compositor or source application to present faster than its own cadence.
             try {
                 if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
                     L"Windows.Graphics.Capture.GraphicsCaptureSession",L"MinUpdateInterval")) {
@@ -2686,6 +2793,15 @@ public:
                 <<" | ReadbackWaitMode="<<(gpuPathEnabled.load()?(needsGpuCpuSidecar()?"GPU_REMOTE_SIDECAR":"DISABLED_GPU_REMOTE"):captureBackend=="GDI"?"DIRECT_CPU":readbackWakeMode?"WAKE_QUERY_EXPERIMENT":"LEGACY_1MS")
                 <<" | GpuCpuSidecar="<<(gpuPathEnabled.load()&&needsGpuCpuSidecar()?1:0)
                 <<" | InferenceCapFPS="<<currentInferenceCapFps.load(std::memory_order_relaxed)
+                 <<" | CaptureMaxFPS="<<captureMaxFps
+                 <<" | InferenceMaxFPS="<<inferenceMaxFps
+                 <<" | CaptureRateSkipped="<<captureRateSkipped.load(std::memory_order_relaxed)
+                 <<" | DXGIFramesAcquired="<<dxgiFramesAcquired.load(std::memory_order_relaxed)
+                 <<" | DXGIPollTimeouts="<<dxgiPollTimeouts.load(std::memory_order_relaxed)
+                 <<" | DXGIPointerOnlySkipped="<<dxgiPointerOnlySkipped.load(std::memory_order_relaxed)
+                 <<" | DXGIDuplicatePresentSkipped="<<dxgiDuplicatePresentSkipped.load(std::memory_order_relaxed)
+                 <<" | DXGIAccumulatedFramesMax="<<dxgiAccumulatedFramesMax.load(std::memory_order_relaxed)
+                 <<" | WGCDuplicateFramesSkipped="<<wgcDuplicateFramesSkipped.load(std::memory_order_relaxed)
                 <<" | GPUObserved="<<observedGpuLoad.load()
                 <<" | GPUAdaptiveFresh="<<(governorFresh.load()?1:0)
                 <<" | InferenceRateSkipped="<<inferenceRateSkipped.load(std::memory_order_relaxed)
@@ -2728,6 +2844,8 @@ public:
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
+                <<" | GpuDirectFrames="<<gpuDirectFrames.load(std::memory_order_relaxed)
+                <<" | GpuBridgePath="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeInputMode():"OFF")
                 <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeSync="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
@@ -3609,12 +3727,12 @@ int wmain(int argc,wchar_t** argv) {
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
+        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=0,captureMaxFps=0,inferenceMaxFps=0;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
-        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false,directGpuAlias=false;
         bool gpuRemoteDiagnostics=false;
         int gpuDiagEvery=120;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
@@ -3673,9 +3791,23 @@ int wmain(int argc,wchar_t** argv) {
                     throw std::runtime_error("--wgc-buffers must be 1, 2, or 3");
             }
             else if(a==L"--wgc-min-interval-ms"&&i+1<argc) {
-                wgcMinIntervalMs=std::stoi(argv[++i]);
-                if(wgcMinIntervalMs<1||wgcMinIntervalMs>16)
-                    throw std::runtime_error("--wgc-min-interval-ms must be between 1 and 16");
+                const auto value=lowerWide(argv[++i]);
+                if(value==L"auto")wgcMinIntervalMs=0;
+                else {
+                    wgcMinIntervalMs=std::stoi(value);
+                    if(wgcMinIntervalMs<1||wgcMinIntervalMs>16)
+                        throw std::runtime_error("--wgc-min-interval-ms must be auto or between 1 and 16");
+                }
+            }
+            else if(a==L"--capture-max-fps"&&i+1<argc) {
+                captureMaxFps=std::stoi(argv[++i]);
+                if(captureMaxFps<0||captureMaxFps>360)
+                    throw std::runtime_error("--capture-max-fps must be between 0 and 360");
+            }
+            else if(a==L"--inference-max-fps"&&i+1<argc) {
+                inferenceMaxFps=std::stoi(argv[++i]);
+                if(inferenceMaxFps<0||inferenceMaxFps>180)
+                    throw std::runtime_error("--inference-max-fps must be between 0 and 180");
             }
             else if(a==L"--dispatch"&&i+1<argc) {
                 std::wstring mode=lowerWide(argv[++i]);
@@ -3746,6 +3878,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--gpu-persistent-binding")persistentGpuBinding=true;
+            else if(a==L"--gpu-direct-alias")directGpuAlias=true;
             else if(a==L"--remote-execution"&&i+1<argc){auto mode=lowerWide(argv[++i]);if(mode!=L"sync"&&mode!=L"callback")throw std::runtime_error("--remote-execution must be sync or callback");remoteCallback=mode==L"callback";}
             else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
@@ -3908,7 +4041,7 @@ int wmain(int argc,wchar_t** argv) {
         } else {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
-        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
+        Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs,captureMaxFps,inferenceMaxFps);engine=&e;
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
         e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
@@ -3916,6 +4049,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
         e.setRemoteExecution(remoteCallback);
         e.setPersistentGpuBinding(persistentGpuBinding);
+        e.setDirectGpuAlias(directGpuAlias);
         e.setGpuRemoteDiagnostics(gpuRemoteDiagnostics,gpuDiagEvery);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
@@ -3950,7 +4084,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.10] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.15] B580 capture pipeline; WGC adaptive cadence, DXGI non-blocking polling, GPU Direct Alias; independent capture/inference caps"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
