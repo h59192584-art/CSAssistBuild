@@ -186,23 +186,25 @@ class MakcuSerialSender {
         return writeAll(line.data(),static_cast<DWORD>(line.size()));
     }
     // Setters are silent when echo is disabled and return an echoed ACK/prompt
-    // when echo is enabled. In both cases consume the entire transaction before
-    // sending the next command, otherwise old prompts become the next query's
-    // apparent response.
+    // when echo is enabled. Drain after each single command or after a whole
+    // mask-command batch so replies cannot leak into the next query.
+    bool drainTextResponses(std::string_view context) {
+        std::string response;
+        if(!readTextResponse(response,180,20,false))return false;
+        if(response.find("ERR")!=std::string::npos||response.find("ERROR")!=std::string::npos) {
+            std::cerr<<"[MAKCU TEXT] command rejected context="<<context
+                     <<" response="<<response<<std::endl;
+            return false;
+        }
+        return true;
+    }
     bool sendTextCommand(std::string_view command) {
         if(!writeTextCommand(command)) {
             std::cerr<<"[MAKCU TEXT] command write failed command="<<command
                      <<" baud="<<baud_<<std::endl;
             return false;
         }
-        std::string response;
-        if(!readTextResponse(response,180,20,false))return false;
-        if(response.find("ERR")!=std::string::npos||response.find("ERROR")!=std::string::npos) {
-            std::cerr<<"[MAKCU TEXT] command rejected command="<<command
-                     <<" response="<<response<<std::endl;
-            return false;
-        }
-        return true;
+        return drainTextResponses(command);
     }
     std::optional<int> queryTextScalar(std::string_view command) {
         if(!writeTextCommand(command)) {
@@ -266,13 +268,18 @@ class MakcuSerialSender {
         const auto moveCommand=enabled?moveOn:moveOff;
         const auto xCommand=enabled?lockXOn:lockXOff;
         const auto yCommand=enabled?lockYOn:lockYOff;
-        const bool moveSent=sendTextCommand(moveCommand);
-        const bool xSent=sendTextCommand(xCommand);
-        const bool ySent=sendTextCommand(yCommand);
-        if(!moveSent||!xSent||!ySent) {
+        // Send all three mask setters back-to-back, then drain their combined
+        // ACK/prompt tail once. This avoids both stale replies and a 20 ms pause
+        // between each axis update on the 115200-baud path.
+        const bool moveSent=writeTextCommand(moveCommand);
+        const bool xSent=writeTextCommand(xCommand);
+        const bool ySent=writeTextCommand(yCommand);
+        const bool drained=drainTextResponses("physical XY mask transition");
+        if(!moveSent||!xSent||!ySent||!drained) {
             std::cerr<<"[INPUT MASK] physical XY lock write failed; attempting immediate release"<<std::endl;
             if(enabled){
-                (void)sendTextCommand(lockXOff);(void)sendTextCommand(lockYOff);(void)sendTextCommand(moveOff);
+                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+                (void)drainTextResponses("physical XY fail-safe release");
             }
             return false;
         }
@@ -284,7 +291,8 @@ class MakcuSerialSender {
                      <<" x="<<(x?std::to_string(*x):"unavailable")
                      <<" y="<<(y?std::to_string(*y):"unavailable")<<std::endl;
             if(enabled){
-                (void)sendTextCommand(lockXOff);(void)sendTextCommand(lockYOff);(void)sendTextCommand(moveOff);
+                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+                (void)drainTextResponses("physical XY readback-failure release");
             }
             return false;
         }
@@ -341,7 +349,10 @@ class MakcuSerialSender {
             return false;
         }
         if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.heartbeatDue(now)) {
-            if(!sendTextCommand("km.heartbeat()")) {
+            // Official V4 semantics: heartbeat is silent on success with echo
+            // disabled. Do not block the high-rate move worker waiting for a
+            // response that the firmware does not send.
+            if(!writeTextCommand("km.heartbeat()")) {
                 std::cerr<<"[INPUT MASK] heartbeat write failed; attempting XY unlock"<<std::endl;
                 (void)writeMask(false);
                 return false;
