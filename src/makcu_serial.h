@@ -38,7 +38,7 @@ class MakcuSerialSender {
     const bool maskEnabled_;
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
-    bool maskActive_=false,maskChordWasBoth_=false;
+    bool maskActive_=false,maskChordWasBoth_=false,echoDisabled_=false;
     HWND maskChordWindow_=nullptr;
     std::string firmware_="unknown";
     std::thread worker_;
@@ -251,6 +251,7 @@ class MakcuSerialSender {
             std::cerr<<"[MAKCU TEXT] failed while draining echo-disable response"<<std::endl;
             return false;
         }
+        echoDisabled_=true;
         std::cerr<<"[MAKCU TEXT] direct command path initialized at "<<baud_
                  <<" baud; no identity/version query required"<<std::endl;
         return true;
@@ -265,25 +266,32 @@ class MakcuSerialSender {
         return out;
     }
     bool writeMask(bool enabled) {
+        const auto started=std::chrono::steady_clock::now();
         const auto commands=MakcuTextProtocol::physicalMaskCommands(enabled);
         bool sent=true;
         for(const auto command:commands) {
             if(!writeTextCommand(command))sent=false;
         }
-        const bool drained=drainTextResponses("physical XY mask transition");
+        // km.echo(0) makes setters silent. Draining an empty RX stream here
+        // waits for the 20 ms COM read timeout on every mask edge, stalling the
+        // same worker that must send km.move. Only drain before echo is disabled.
+        const bool drained=echoDisabled_?true:drainTextResponses("physical XY mask transition");
         if(!sent||!drained) {
             std::cerr<<"[INPUT MASK] physical XY command batch write failed; attempting immediate release"<<std::endl;
             if(enabled) {
                 for(const auto command:MakcuTextProtocol::physicalMaskCommands(false))
                     (void)writeTextCommand(command);
-                (void)drainTextResponses("physical XY fail-safe release");
+                if(!echoDisabled_)(void)drainTextResponses("physical XY fail-safe release");
             }
             return false;
         }
         maskActive_=enabled;
+        const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         std::cerr<<"[INPUT MASK] physical XY "<<(enabled?"mask":"release")
                  <<" command batch written at "<<baud_
-                 <<" baud (host-side write only; firmware ACK/readback unavailable)"<<std::endl;
+                 <<" baud; transition-ms="<<elapsed
+                 <<" response-drain="<<(echoDisabled_?"skipped-echo-off":"startup-only")
+                 <<" (host-side write only; firmware ACK/readback unavailable)"<<std::endl;
         return true;
     }
     bool setupPhysicalMask() {
