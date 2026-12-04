@@ -393,7 +393,7 @@ jobs:
           Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.9-Guide.md","V3.1.10-Guide.md","V3.1.11-Guide.md","V3.1.12-Guide.md","V3.1.15-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\v3.1.15-build.yml" (Join-Path $sourceRoot ".github\workflows\v3.1.15-build.yml") -Force
-          $buildInfo = "version=3.1.14`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          $buildInfo = "version=3.1.15`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.15-Source.zip"
