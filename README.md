@@ -1,3 +1,9 @@
+# CSAssist V3.1.15 — MAKCU parser and non-device fallback fix
+
+V3.1.15 fixes the MAKCU text query parser to accept named scalar replies such as `km.echo(0)` and keeps inference, preview, crosshair sampling and global hotkeys active if device output initialization fails. The trajectory snapshot is retained, but playback is skipped until output is available. Physical XY masking uses `km.move_mask(left,right,down,up)` with `km.lock_mx/my` readback.
+
+See [V3.1.15 guide](V3.1.15-Guide.md). Compile and parser tests do not replace MAKCU hardware validation. The previously observed Windows `0xC0000409` Fail Fast exit remains a separate crash to diagnose if it recurs.
+
 # CSAssist V3.1.14 — MAKCU manual text connection and physical XY mask
 
 The mask path no longer requires a firmware identity string. It probes the configured COM/baud using `km.echo()`, consumes complete text prompts, sets physical X/Y locks through `km.lock_mx` and `km.lock_my`, and verifies their text readback. It removes the incorrect assumption that binary 0x6e is a general physical-mask lease: 0x6e is `km.autorelease`; physical mask auto-clear is only guaranteed by API v2 firmware (V4.131+). API v1/unknown firmware still supports direct XY locks but only orderly shutdown is guaranteed to release them. If MAKCU initialization fails, inference continues with device output disabled.
