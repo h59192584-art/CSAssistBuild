@@ -146,8 +146,6 @@ class MakcuSerialSender {
             return ok;
         });
     }
-    // Only used during opted-in startup or by the serial worker. Read the exact
-    // frame size, not a large buffer that waits out the COM read timeout.
     // Text protocol is used for mask control and queries. Each query consumes its
     // complete prompt before another command is sent, so echoed text can never be
     // mistaken for a DE AD binary response.
@@ -209,7 +207,7 @@ class MakcuSerialSender {
             std::string setterResponse;
             // With echo enabled the setter echoes itself and terminates at >>>.
             // With echo already disabled it is silent; either way verify by query.
-            (void)readTextResponse(setterResponse,250,60);
+            if(!readTextResponse(setterResponse,600))return false;
         }
         const auto echoAfter=queryTextScalar("km.echo()");
         if(!echoAfter||*echoAfter!=0) {
@@ -717,7 +715,7 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false,bool=false) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     void shutdownPhysicalMask() noexcept {}
     void publishPhysicalObservation(bool,std::chrono::steady_clock::time_point) noexcept {}
