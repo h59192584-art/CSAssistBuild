@@ -7,7 +7,7 @@ The MAKCU serial worker now has an exception boundary so a C++ exception escapin
 Direct command writes and host-side regression tests do not prove the device accepted or applied the mask. This branch still requires hardware validation on the user's MAKCU. See [V3.1.17 guide](V3.1.17-Guide.md).
 V3.1.15 fixes the MAKCU text query parser to accept named scalar replies such as `km.echo(0)` and keeps inference, preview, crosshair sampling and global hotkeys active if device output initialization fails. The trajectory snapshot is retained, but playback is skipped until output is available. Physical XY masking uses `km.move_mask(left,right,down,up)` with `km.lock_mx/my` readback.
 
-See [V3.1.15 guide](V3.1.15-Guide.md). Compile and parser tests do not replace MAKCU hardware validation. The previously observed Windows `0xC0000409` Fail Fast exit remains a separate crash to diagnose if it recurs.
+See [V3.1.15 guide](V3.1.15-Guide.md). Compile and parser tests do not replace MAKCU hardware validation. V3.1.17 adds a serial-worker exception boundary and best-effort mask release; this does not claim to identify or eliminate every possible cause of `0xC0000409`.
 
 # CSAssist V3.1.14 — MAKCU manual text connection and physical XY mask
 
