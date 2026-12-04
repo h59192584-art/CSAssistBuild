@@ -35,6 +35,18 @@ int main(){
     assert(!g.desired(t,true,false,false,false));
     g.publish(false,{});
     assert(!g.desired(t,true,true,false,false));
+
+    // A single no-target frame should not toggle the serial mask. A sustained
+    // dropout expires after a short grace, and a fresh positive frame recovers.
+    G dropout;
+    dropout.publish(true,t);
+    assert(dropout.desired(t,true,true,false,false));
+    dropout.publish(false,t+1ms);
+    assert(dropout.desired(t+30ms,true,true,false,false));
+    dropout.publish(false,t+20ms); // repeated misses do not extend the grace
+    assert(!dropout.desired(t+47ms,true,true,false,false));
+    dropout.publish(true,t+50ms);
+    assert(dropout.desired(t+50ms,true,true,false,false));
     assert(G::axesMasked((1u<<5)|(1u<<8)));
     assert(G::axesMasked((1u<<6)|(1u<<7)|(1u<<9)|(1u<<10)));
     assert(!G::axesMasked((1u<<5)|(1u<<9)));
