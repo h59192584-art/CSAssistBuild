@@ -205,9 +205,10 @@ class MakcuSerialSender {
         if(*echo!=0) {
             if(!writeTextCommand("km.echo(0)"))return false;
             std::string setterResponse;
-            // With echo enabled the setter echoes itself and terminates at >>>.
-            // With echo already disabled it is silent; either way verify by query.
-            if(!readTextResponse(setterResponse,600))return false;
+            // The echo-off setter may suppress its own ACK immediately. Drain
+            // either a prompt-terminated ACK or a short quiet period, then verify
+            // the new state with a separate km.echo() query.
+            (void)readTextResponse(setterResponse,250,60);
         }
         const auto echoAfter=queryTextScalar("km.echo()");
         if(!echoAfter||*echoAfter!=0) {
