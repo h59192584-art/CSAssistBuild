@@ -2,6 +2,9 @@
 #include "output_cancel_gate.h"
 #include "physical_motion_mask.h"
 #include "serial_write_all.h"
+#include "makcu_text_protocol.h"
+#include <optional>
+#include <string_view>
 #include <vector>
 #include <initializer_list>
 #include <iostream>
@@ -38,6 +41,7 @@ class MakcuSerialSender {
     bool maskActive_=false,maskChordWasBoth_=false;
     HWND maskChordWindow_=nullptr;
     PhysicalMaskLease maskLease_;
+    bool maskAutoreleaseSupported_=false;
     static constexpr uint32_t maskLeaseMs_=static_cast<uint32_t>(PhysicalMaskLease::duration.count());
     std::string firmware_="unknown";
     std::thread worker_;
@@ -144,33 +148,83 @@ class MakcuSerialSender {
     }
     // Only used during opted-in startup or by the serial worker. Read the exact
     // frame size, not a large buffer that waits out the COM read timeout.
-    bool readExact(unsigned char* out,DWORD n) {
-        DWORD total=0;
-        // ReadFile may successfully return zero bytes when the per-call COM timeout
-        // (20 ms in mask mode) expires. That is not the overall protocol deadline:
-        // keep waiting for a delayed/fragmented reply until the full frame deadline.
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(maskEnabled_?120:150);
-        while(total<n&&std::chrono::steady_clock::now()<deadline){
+    // Text protocol is used for mask control and queries. Each query consumes its
+    // complete prompt before another command is sent, so echoed text can never be
+    // mistaken for a DE AD binary response.
+    bool readTextResponse(std::string& response,DWORD timeoutMs,DWORD quietMs=0) {
+        response.clear();
+        const auto started=std::chrono::steady_clock::now();
+        auto lastByte=started;
+        const auto deadline=started+std::chrono::milliseconds(timeoutMs);
+        while(std::chrono::steady_clock::now()<deadline) {
+            char buffer[128]{};
             DWORD got=0;
-            if(!ReadFile(port_,out+total,n-total,&got,nullptr)){
+            if(!ReadFile(port_,buffer,sizeof(buffer),&got,nullptr)) {
                 const DWORD error=GetLastError();
-                std::wcerr<<L"[MAKCU SERIAL] ReadFile failed port="<<portName_
-                         <<L" baud="<<baud_<<L" win32="<<error
-                         <<L" received="<<total<<L"/"<<n<<std::endl;
+                std::wcerr<<L"[MAKCU TEXT] ReadFile failed port="<<portName_
+                         <<L" baud="<<baud_<<L" win32="<<error<<std::endl;
                 return false;
             }
-            if(!got){
+            if(got) {
+                response.append(buffer,buffer+got);
+                lastByte=std::chrono::steady_clock::now();
+                if(MakcuTextProtocol::hasPrompt(response))return true;
+            } else {
+                const auto now=std::chrono::steady_clock::now();
+                if(quietMs && now-lastByte>=std::chrono::milliseconds(quietMs))return true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
             }
-            if(got>n-total)return false;
-            total+=got;
         }
-        if(total!=n){
-            std::wcerr<<L"[MAKCU SERIAL] read timeout port="<<portName_
-                     <<L" baud="<<baud_<<L" received="<<total<<L"/"<<n<<std::endl;
+        return MakcuTextProtocol::hasPrompt(response);
+    }
+    bool writeTextCommand(std::string_view command) {
+        std::string line(command);
+        line+="\r\n";
+        return writeAll(line.data(),static_cast<DWORD>(line.size()));
+    }
+    std::optional<int> queryTextScalar(std::string_view command) {
+        if(!writeTextCommand(command)) {
+            std::cerr<<"[MAKCU TEXT] query write failed command="<<command
+                     <<" baud="<<baud_<<std::endl;
+            return std::nullopt;
+        }
+        std::string response;
+        if(!readTextResponse(response,600)) {
+            std::cerr<<"[MAKCU TEXT] query prompt timeout command="<<command
+                     <<" baud="<<baud_<<" bytes="<<response.size()<<std::endl;
+            return std::nullopt;
+        }
+        const auto value=MakcuTextProtocol::parseScalarReply(response);
+        if(!value) {
+            std::cerr<<"[MAKCU TEXT] query returned no scalar command="<<command
+                     <<" response="<<response<<std::endl;
+        }
+        return value;
+    }
+    bool initializeTextSession(bool requireMaskCommands) {
+        const auto echo=queryTextScalar("km.echo()");
+        if(!echo||(*echo!=0&&*echo!=1))return false;
+        if(*echo!=0) {
+            if(!writeTextCommand("km.echo(0)"))return false;
+            std::string setterResponse;
+            // With echo enabled the setter echoes itself and terminates at >>>.
+            // With echo already disabled it is silent; either way verify by query.
+            (void)readTextResponse(setterResponse,250,60);
+        }
+        const auto echoAfter=queryTextScalar("km.echo()");
+        if(!echoAfter||*echoAfter!=0) {
+            std::cerr<<"[MAKCU TEXT] unable to disable and verify command echo"<<std::endl;
             return false;
         }
+        if(requireMaskCommands) {
+            const auto x=queryTextScalar("km.lock_mx()");
+            const auto y=queryTextScalar("km.lock_my()");
+            if(!x||!y||(*x!=0&&*x!=1)||(*y!=0&&*y!=1)) {
+                std::cerr<<"[INPUT MASK] axis lock text commands are unavailable"<<std::endl;
+                return false;
+            }
+        }
+        std::cout<<"[MAKCU TEXT] command channel ready; identity string not required"<<std::endl;
         return true;
     }
     static std::string hexBytes(const unsigned char* data,std::size_t length) {
@@ -182,84 +236,59 @@ class MakcuSerialSender {
         }
         return out;
     }
-    std::vector<unsigned char> binaryQuery(unsigned char opcode,std::initializer_list<unsigned char> payload) {
-        std::vector<unsigned char> frame{0xde,0xad,static_cast<unsigned char>(payload.size()),0,opcode};
-        frame.insert(frame.end(),payload.begin(),payload.end());
-        PurgeComm(port_,PURGE_RXCLEAR);
-        if(!writeAll(reinterpret_cast<const char*>(frame.data()),static_cast<DWORD>(frame.size()))){
-            const DWORD error=GetLastError();
-            std::cerr<<"[MAKCU PROTO] query write failed opcode=0x"<<std::hex
-                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_
-                     <<" win32="<<error<<std::endl;
-            return {};
-        }
-        unsigned char h[5]{};
-        if(!readExact(h,5)){
-            std::cerr<<"[MAKCU PROTO] response header timeout opcode=0x"<<std::hex
-                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_<<std::endl;
-            return {};
-        }
-        if(h[0]!=0xde||h[1]!=0xad||h[4]!=opcode||h[3]!=0||h[2]>64||h[2]==0){
-            std::cerr<<"[MAKCU PROTO] invalid response header opcode=0x"<<std::hex
-                     <<static_cast<unsigned>(opcode)<<std::dec<<" bytes="<<hexBytes(h,sizeof(h))<<std::endl;
-            return {};
-        }
-        std::vector<unsigned char> reply(h[2]);
-        if(!readExact(reply.data(),static_cast<DWORD>(reply.size()))){
-            std::cerr<<"[MAKCU PROTO] incomplete response payload opcode=0x"<<std::hex
-                     <<static_cast<unsigned>(opcode)<<std::dec<<" expected="<<reply.size()<<std::endl;
-            return {};
-        }
-        return reply;
-    }
-    bool verifyMask(bool enabled) {
-        const auto reply=binaryQuery(0x56,{});
-        if(reply.size()==40){
-            const auto locks=static_cast<uint16_t>(reply[1]|(static_cast<uint16_t>(reply[2])<<8));
-            if(enabled?PhysicalMotionGate::axesMasked(locks):PhysicalMotionGate::axesClear(locks))return true;
-        }
-        // Do not guess a new firmware layout: unknown snapshots must fail closed.
-        std::string hex;
-        for(auto b:reply){char byte[4]{};std::snprintf(byte,sizeof(byte),"%02X ",static_cast<unsigned>(b));hex+=byte;}
-        std::cerr<<"[INPUT MASK] snapshot mismatch expected="<<(enabled?"masked":"clear")
-                 <<" bytes="<<reply.size()<<" reply="<<hex<<std::endl;
-        return false;
-    }
     bool writeMask(bool enabled) {
-        static constexpr char on[]="km.move_mask(1,1,1,1)\r\n";
-        static constexpr char off[]="km.move_mask(0,0,0,0)\r\n";
+        static constexpr std::string_view lockXOn="km.lock_mx(1)";
+        static constexpr std::string_view lockYOn="km.lock_my(1)";
+        static constexpr std::string_view lockXOff="km.lock_mx(0)";
+        static constexpr std::string_view lockYOff="km.lock_my(0)";
         const auto started=std::chrono::steady_clock::now();
-        if(!writeAll(enabled?on:off,static_cast<DWORD>(enabled?sizeof(on)-1:sizeof(off)-1)))return false;
-        if(!verifyMask(enabled))return false;
-        maskLease_.renewed(started); // use command start, not delayed snapshot completion
+        const auto xCommand=enabled?lockXOn:lockXOff;
+        const auto yCommand=enabled?lockYOn:lockYOff;
+        const bool xSent=writeTextCommand(xCommand);
+        const bool ySent=writeTextCommand(yCommand);
+        if(!xSent||!ySent) {
+            std::cerr<<"[INPUT MASK] axis lock write failed; attempting immediate release"<<std::endl;
+            if(enabled){(void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);}
+            return false;
+        }
+        const auto x=queryTextScalar("km.lock_mx()");
+        const auto y=queryTextScalar("km.lock_my()");
+        const int expected=enabled?1:0;
+        if(!x||!y||*x!=expected||*y!=expected) {
+            std::cerr<<"[INPUT MASK] axis lock readback mismatch expected="<<expected
+                     <<" x="<<(x?std::to_string(*x):"unavailable")
+                     <<" y="<<(y?std::to_string(*y):"unavailable")<<std::endl;
+            if(enabled){(void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);}
+            return false;
+        }
         maskActive_=enabled;
-        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")<<" (device snapshot confirmed)"<<std::endl;
+        if(maskAutoreleaseSupported_)maskLease_.renewed(started);
+        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")
+                 <<" (text command readback confirmed)"<<std::endl;
         return true;
     }
     bool setupMaskLease() {
-        // Require a firmware that explicitly confirms full-scope expiry clears
-        // physical masks. Older button-only auto-release is insufficient.
-        const auto clean=[](const std::vector<unsigned char>& r){
-            return r.size()==5&&std::all_of(r.begin(),r.end(),[](unsigned char b){return b==0;});
-        };
-        auto before=binaryQuery(0x6e,{1});
-        if(!clean(before)||!verifyMask(false)){
-            // Allow a previous full-scope lease to expire before changing it.
-            std::cerr<<"[INPUT MASK] startup lease/snapshot not clean; retry after expiry"<<std::endl;
-            std::this_thread::sleep_for(PhysicalMaskLease::duration+std::chrono::milliseconds(20));
-            before=binaryQuery(0x6e,{1});
-            if(!verifyMask(false))return false;
-            if(!clean(before)){
-                if(before.size()!=5||before[4]!=1)return false;
-                // Only disable a known full-scope lease after XY is confirmed clear.
-                if(!clean(binaryQuery(0x6e,{0,0,0,0,1}))||!verifyMask(false))return false;
+        // Start from a verified clear state. The binary 0x6e command is NOT a
+        // physical-mask lease on older firmware; it is km.autorelease for
+        // injected mouse buttons. API v2 (V4.131+) additionally clears locks.
+        if(!writeMask(false)&&!writeMask(false))return false;
+        const auto apiVersion=queryTextScalar("km.api_version()");
+        if(apiVersion&&*apiVersion>=2) {
+            if(!writeTextCommand("km.autorelease("+std::to_string(maskLeaseMs_)+")"))return false;
+            const auto timeout=queryTextScalar("km.autorelease()");
+            if(!timeout||*timeout!=static_cast<int>(maskLeaseMs_)) {
+                std::cerr<<"[INPUT MASK] API v2 autorelease configuration could not be verified"<<std::endl;
+                return false;
             }
+            maskAutoreleaseSupported_=true;
+            maskLease_.renewed(std::chrono::steady_clock::now());
+            std::cout<<"[INPUT MASK] firmware API v2 auto-release enabled ("<<maskLeaseMs_<<" ms)"<<std::endl;
+        } else {
+            std::cerr<<"[INPUT MASK] firmware API v1/unknown: direct XY locks are supported, "
+                     <<"but firmware auto-clear on process crash is unavailable; orderly shutdown releases the locks"
+                     <<std::endl;
         }
-        const auto started=std::chrono::steady_clock::now();
-        const auto reply=binaryQuery(0x6e,{static_cast<unsigned char>(maskLeaseMs_),0,0,0,1});
-        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1)return false;
-        maskLease_.renewed(started);
-        return writeMask(false);
+        return true;
     }
     bool desiredMask(std::chrono::steady_clock::time_point now) {
         const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000);
@@ -272,33 +301,33 @@ class MakcuSerialSender {
     bool serviceMask() {
         auto now=std::chrono::steady_clock::now();
         const bool desired=desiredMask(now);
-        // If a masked worker stalled for a complete lease, do not re-arm.
-        if(maskActive_&&maskLease_.expired(now)){
-            std::cerr<<"[INPUT MASK] lease deadline exceeded; stopping output and releasing XY"<<std::endl;
+        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.expired(now)) {
+            std::cerr<<"[INPUT MASK] firmware auto-release deadline exceeded; attempting XY unlock"<<std::endl;
+            (void)writeMask(false);
             return false;
         }
         if(desired!=maskActive_&&!writeMask(desired))return false;
         now=std::chrono::steady_clock::now();
-        if(maskActive_&&maskLease_.expired(now)){
-            std::cerr<<"[INPUT MASK] lease expired during state verification"<<std::endl;
+        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.expired(now)) {
+            std::cerr<<"[INPUT MASK] lease expired during mask transition; attempting XY unlock"<<std::endl;
+            (void)writeMask(false);
             return false;
         }
-        if(maskLease_.heartbeatDue(now)){
-            static constexpr char beat[]="km.heartbeat()\r\n";
-            if(!writeAll(beat,static_cast<DWORD>(sizeof(beat)-1)))return false;
-            const auto completed=std::chrono::steady_clock::now();
-            if(maskActive_&&maskLease_.expired(completed)){
-                std::cerr<<"[INPUT MASK] heartbeat completed after lease deadline"<<std::endl;
+        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.heartbeatDue(now)) {
+            if(!writeTextCommand("km.heartbeat()")) {
+                std::cerr<<"[INPUT MASK] heartbeat write failed; attempting XY unlock"<<std::endl;
+                (void)writeMask(false);
                 return false;
             }
-            maskLease_.renewed(now);
+            maskLease_.renewed(std::chrono::steady_clock::now());
         }
         return true;
     }
-    bool maskReadyToWrite(){
+    bool maskReadyToWrite() {
         if(!maskEnabled_)return true;
         const auto now=std::chrono::steady_clock::now();
-        return maskLease_.mayWrite(now,true,maskActive_,desiredMask(now));
+        if(!maskActive_||!desiredMask(now))return false;
+        return !maskAutoreleaseSupported_||!maskLease_.expired(now);
     }
     // Worker owns all mask transitions. Drop both lanes across mask transitions
     // so an older batch cannot survive a release and replay on the next chord.
@@ -317,15 +346,17 @@ class MakcuSerialSender {
         cv_.notify_all();
     }
     void finishMask() {
-        // If verification fails, stop sending commands and leave the device
-        // lease enabled. It will expire rather than being renewed by moves.
-        if(!writeMask(false)&&!writeMask(false)){
-            std::cerr<<"[INPUT MASK] release unconfirmed after retry; stopping serial writes for firmware lease expiry"<<std::endl;
+        if(!writeMask(false)&&!writeMask(false)) {
+            std::cerr<<"[INPUT MASK] XY unlock unconfirmed after retry; "
+                     <<(maskAutoreleaseSupported_?"firmware API v2 auto-release remains enabled":"firmware has no mask auto-release")
+                     <<std::endl;
             return;
         }
-        const auto reply=binaryQuery(0x6e,{0,0,0,0,1});
-        if(reply.size()!=5||reply[0]||reply[1]||reply[2]||reply[3])
-            std::cerr<<"[INPUT MASK] lease disable unconfirmed; physical XY already released"<<std::endl;
+        if(maskAutoreleaseSupported_) {
+            if(!writeTextCommand("km.autorelease(0)"))
+                std::cerr<<"[INPUT MASK] could not disable firmware auto-release after verified XY unlock"<<std::endl;
+            maskAutoreleaseSupported_=false;
+        }
     }
     std::string queryVersion() {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
@@ -507,37 +538,53 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false)
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false,bool manualConnect=false)
         : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskEnabled) {
         if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
             throw std::runtime_error("MAKCU baud must be auto, 4000000 or 115200");
         const uint32_t rates[2]={4000000,115200};
-        bool identified=false;
+        const bool commandMode=manualConnect||maskEnabled_;
+        bool connected=false;
         for(uint32_t rate:rates) {
-            if(baud!=0 && baud!=rate) continue;
-            if(!openAt(rate)) continue;
-            const std::string reply=queryVersion();
-            if(looksLikeMakcu(reply)) {
-                firmware_=reply;
-                identified=true;
-                break;
+            if(baud!=0 && baud!=rate)continue;
+            if(!openAt(rate))continue;
+            if(commandMode) {
+                if(initializeTextSession(maskEnabled_)) {
+                    firmware_="manual-text-command-api";
+                    connected=true;
+                    break;
+                }
+                std::wcerr<<L"[MAKCU SERIAL] no usable text command API on port="<<portName_
+                         <<L" baud="<<rate<<std::endl;
+            } else {
+                const std::string reply=queryVersion();
+                if(looksLikeMakcu(reply)) {
+                    firmware_=reply;
+                    static constexpr char echoOff[]="km.echo(0)\r\n";
+                    if(!writeAll(echoOff,static_cast<DWORD>(sizeof(echoOff)-1))) {
+                        std::cerr<<"[MAKCU SERIAL] identified, but echo-disable write failed"<<std::endl;
+                    } else {
+                        std::string setterResponse;
+                        (void)readTextResponse(setterResponse,250,60);
+                        PurgeComm(port_,PURGE_RXCLEAR);
+                        connected=true;
+                        break;
+                    }
+                }
             }
-            CloseHandle(port_); port_=INVALID_HANDLE_VALUE;
-        }
-        if(!identified)
-            throw std::runtime_error("MAKCU identification failed. Check USB2 COM port, CH343 driver, firmware mode and baud (4M/115200). No movement commands were sent.");
-        // Disable text echo so high-rate move commands do not create a receive backlog.
-        static constexpr char echoOff[]="km.echo(0)\r\n";
-        if(!writeAll(echoOff,(DWORD)(sizeof(echoOff)-1))) {
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("MAKCU identified but could not configure command echo");
         }
-        PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
-        if(maskEnabled_&&!setupMaskLease()){
+        if(!connected) {
+            const std::string mode=commandMode?"manual text command probe":"identity probe";
+            throw std::runtime_error("MAKCU "+mode+" failed. Check USB2 COM port, baud and firmware command interface. No movement commands were sent.");
+        }
+        if(maskEnabled_&&!setupMaskLease()) {
+            (void)writeTextCommand("km.lock_mx(0)");
+            (void)writeTextCommand("km.lock_my(0)");
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
+            throw std::runtime_error("Physical motion mask unavailable: text axis-lock commands could not be verified.");
         }
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
         catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
