@@ -104,7 +104,11 @@ class MakcuSerialSender {
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
             return false;
         };
-        if(!SetupComm(port_,4096,4096))return fail(L"SetupComm");
+        if(!SetupComm(port_,4096,4096)){
+            const DWORD error=GetLastError();
+            std::wcerr<<L"[MAKCU SERIAL] SetupComm warning port="<<portName_
+                     <<L" win32="<<error<<std::endl;
+        }
         DCB dcb{}; dcb.DCBlength=sizeof(dcb);
         if(!GetCommState(port_,&dcb))return fail(L"GetCommState");
         dcb.BaudRate=baud; dcb.ByteSize=8; dcb.Parity=NOPARITY; dcb.StopBits=ONESTOPBIT;
@@ -118,8 +122,11 @@ class MakcuSerialSender {
         t.ReadIntervalTimeout=20; t.ReadTotalTimeoutMultiplier=0; t.ReadTotalTimeoutConstant=maskEnabled_?20:40;
         t.WriteTotalTimeoutMultiplier=0; t.WriteTotalTimeoutConstant=maskEnabled_?40:150;
         if(!SetCommTimeouts(port_,&t))return fail(L"SetCommTimeouts");
-        if(!PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT))
-            return fail(L"PurgeComm");
+        if(!PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT)){
+            const DWORD error=GetLastError();
+            std::wcerr<<L"[MAKCU SERIAL] PurgeComm warning port="<<portName_
+                     <<L" win32="<<error<<std::endl;
+        }
         baud_=baud;
         std::wcerr<<L"[MAKCU SERIAL] opened port="<<portName_<<L" baud="<<baud_<<std::endl;
         return true;
@@ -180,8 +187,10 @@ class MakcuSerialSender {
         frame.insert(frame.end(),payload.begin(),payload.end());
         PurgeComm(port_,PURGE_RXCLEAR);
         if(!writeAll(reinterpret_cast<const char*>(frame.data()),static_cast<DWORD>(frame.size()))){
+            const DWORD error=GetLastError();
             std::cerr<<"[MAKCU PROTO] query write failed opcode=0x"<<std::hex
-                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_<<std::endl;
+                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_
+                     <<" win32="<<error<<std::endl;
             return {};
         }
         unsigned char h[5]{};
@@ -322,8 +331,9 @@ class MakcuSerialSender {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         static constexpr char query[]="km.version()\r\n";
         if(!writeAll(query,(DWORD)(sizeof(query)-1))){
+            const DWORD error=GetLastError();
             std::wcerr<<L"[MAKCU SERIAL] version query write failed port="<<portName_
-                     <<L" baud="<<baud_<<std::endl;
+                     <<L" baud="<<baud_<<L" win32="<<error<<std::endl;
             return {};
         }
         std::string response; response.reserve(128);
