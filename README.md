@@ -1,3 +1,9 @@
+# CSAssist V3.1.14 — MAKCU manual text connection and physical XY mask
+
+The mask path no longer requires a firmware identity string. It probes the configured COM/baud using `km.echo()`, consumes complete text prompts, sets physical X/Y locks through `km.lock_mx` and `km.lock_my`, and verifies their text readback. It removes the incorrect assumption that binary 0x6e is a general physical-mask lease: 0x6e is `km.autorelease`; physical mask auto-clear is only guaranteed by API v2 firmware (V4.131+). API v1/unknown firmware still supports direct XY locks but only orderly shutdown is guaranteed to release them. If MAKCU initialization fails, inference continues with device output disabled.
+
+See [V3.1.14 guide](V3.1.14-Guide.md). Software tests and Windows CI do not replace MAKCU hardware validation.
+
 # CSAssist V3.1.13 — MAKCU serial read timeout fix and diagnostics
 
 Based on V3.1.12. Fixes the serial exact-read path so a zero-byte `ReadFile` timeout is retried until the overall frame deadline. Adds COM open/configuration errors, baud and firmware response byte diagnostics, plus explicit binary protocol response-stage logs. The mask remains fail-closed: unsupported or unverified `0x56`/`0x6e` firmware responses do not bypass physical-mask checks. See [V3.1.13 guide](V3.1.13-Guide.md). Compilation and actual MAKCU hardware validation are separate.
