@@ -7,6 +7,14 @@
 
 int main(){
     using MakcuTextProtocol::hasPrompt;
+    const auto enableMask=MakcuTextProtocol::physicalMaskCommands(true);
+    assert(enableMask[0]=="km.move_mask(1,1,1,1)");
+    assert(enableMask[1]=="km.lock_mx(1)");
+    assert(enableMask[2]=="km.lock_my(1)");
+    const auto releaseMask=MakcuTextProtocol::physicalMaskCommands(false);
+    assert(releaseMask[0]=="km.lock_mx(0)");
+    assert(releaseMask[1]=="km.lock_my(0)");
+    assert(releaseMask[2]=="km.move_mask(0,0,0,0)");
     using MakcuTextProtocol::parseScalarReply;
     assert(hasPrompt("0\r\n>>> "));
     assert(!hasPrompt("km.ec"));
