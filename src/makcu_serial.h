@@ -223,10 +223,10 @@ class MakcuSerialSender {
         }
         return value;
     }
-    bool initializeTextSession() {
-        // Direct-command mode deliberately does not query device identity, echo
-        // state, firmware version, or axis-lock readback. The device's supported
-        // commands are sent as commands; a quiet RX line is valid with echo off.
+    bool initializeTextSession(bool requireMaskCommands) {
+        // Release any stale lock before changing echo mode. No device identity,
+        // firmware-version, or axis-lock scalar query is used in this path.
+        if(requireMaskCommands&&!writeMask(false))return false;
         if(!writeTextCommand("km.echo(0)"))return false;
         if(!drainTextResponses("disable command echo"))return false;
         std::cout<<"[MAKCU TEXT] direct command path ready; identity/version/readback probes skipped"<<std::endl;
@@ -533,7 +533,7 @@ public:
             if(baud!=0 && baud!=rate)continue;
             if(!openAt(rate))continue;
             if(commandMode) {
-                if(initializeTextSession()) {
+                if(initializeTextSession(maskEnabled_)) {
                     firmware_="manual-direct-command";
                     connected=true;
                     break;
