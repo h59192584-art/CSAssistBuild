@@ -2291,18 +2291,18 @@ public:
                  <<" | deadzone="<<settings.deadzone<<" | smooth="<<settings.smooth
                  <<" | classes=7 | prediction="<<(settings.predictionEnabled?"ON":"OFF")<<std::endl;
     }
-    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool maskEnabled=false) {
+    void configureMakcu(const std::string& comPort,uint32_t baud,const PidSettings& settings,unsigned pidRateHz=100,bool maskEnabled=false,bool manualConnect=false) {
         {
             std::lock_guard<std::mutex> lock(settingsMtx);
             runtimePidSettings=settings;
         }
-        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled);
+        controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled,manualConnect||maskEnabled);
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
                  <<" | baud="<<controlSender->makcuBaud()
                  <<" | host-rate-cap-hz="<<controlSender->makcuPidRateHz()
-                 <<" | firmware=identity verified"
+                 <<" | connection="<<(manualConnect||maskEnabled?"manual text API":"identity verified")
                  <<" | PID shared with UDP backend"
                  <<" | serial worker=ON"<<std::endl;
     }
@@ -3617,7 +3617,7 @@ int wmain(int argc,wchar_t** argv) {
         bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
         bool gpuRemoteDiagnostics=false;
         int gpuDiagEvery=120;
-        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
+        bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false,makcuManualConnect=false;
         int benchmarkFps=0;
         std::wstring outputMode=L"udp",makcuPort=L"COM5";
         std::filesystem::path puzzlePath;
@@ -3705,6 +3705,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             else if(a==L"--physical-motion-mask")physicalMotionMask=true;
             else if(a==L"--makcu-test")makcuTest=true;
+            else if(a==L"--makcu-no-identify")makcuManualConnect=true;
             else if(a==L"--udp-ip"&&i+1<argc)udpIp=wideToUtf8(argv[++i]);
             else if(a==L"--udp-port"&&i+1<argc)udpPort=std::stoi(argv[++i]);
             else if(a==L"--benchmark-fps"&&i+1<argc){benchmarkFps=std::stoi(argv[++i]);if(benchmarkFps!=60&&benchmarkFps!=120&&benchmarkFps!=180)throw std::runtime_error("Benchmark FPS must be 60, 120 or 180");}
@@ -3840,7 +3841,7 @@ int wmain(int argc,wchar_t** argv) {
         else if(assistHotkeyMode==L"toggle")gAssistHotkey.toggle=true;
         else throw std::runtime_error("--assist-hotkey-mode must be hold or toggle");
         if(makcuTest) {
-            MakcuSerialSender test(wideToUtf8(makcuPort),makcuBaud);
+            MakcuSerialSender test(wideToUtf8(makcuPort),makcuBaud,100,false,makcuManualConnect);
             std::cout<<"[MAKCU TEST] Device identity verified; COM="<<wideToUtf8(makcuPort)
                      <<" baud="<<test.baud()
                      <<". No mouse movement was sent."<<std::endl;
@@ -3922,10 +3923,23 @@ int wmain(int argc,wchar_t** argv) {
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
         GlobalRmbFallbackGuard rmbFallbackGuard;
         if(assistArm) {
-            if(outputMode==L"makcu")
-                e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,physicalMotionMask);
-            else
+            if(outputMode==L"makcu") {
+                try {
+                    // Physical-mask sessions use the direct text API path: COM/baud
+                    // plus command capability, not a firmware identity string.
+                    e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,
+                                     physicalMotionMask,makcuManualConnect||physicalMotionMask);
+                } catch(const std::exception& ex) {
+                    std::cerr<<"[OUTPUT INIT] MAKCU unavailable: "<<ex.what()
+                             <<". Inference will continue with device output DISABLED."<<std::endl;
+                    assistArm=false;
+                    puzzleData.reset();
+                }
+            } else {
                 e.configureUdp(udpIp,udpPort,pidSettings);
+            }
+        }
+        if(assistArm) {
             const bool hookReady=startGlobalRmbFallback();
             if(!hookReady && !isMouseHotkey())
                 throw std::runtime_error("Global keyboard hook unavailable; keyboard hotkeys cannot fall back to Raw Input.");
@@ -3950,7 +3964,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.13] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.14] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
