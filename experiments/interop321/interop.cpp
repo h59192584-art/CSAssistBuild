@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,6 +37,18 @@ struct Handle {
 static void timeout(const char* where){
     std::cerr<<"FAIL: timeout, ownership not proven: "<<where<<std::endl;
     std::_Exit(3); // isolated process; never continue with potentially active resources
+}
+static void listAdapters(){
+    ComPtr<IDXGIFactory1> f;hr(CreateDXGIFactory1(IID_PPV_ARGS(&f)),"CreateDXGIFactory1");
+    for(UINT i=0;;++i){
+        ComPtr<IDXGIAdapter1> a;auto r=f->EnumAdapters1(i,&a);
+        if(r==DXGI_ERROR_NOT_FOUND)break;
+        hr(r,"EnumAdapters1");
+        DXGI_ADAPTER_DESC1 d{};hr(a->GetDesc1(&d),"GetDesc1");
+        std::wcout<<i<<L": "<<d.Description<<L" | vendor=0x"<<std::hex<<d.VendorId
+            <<L" | LUID="<<static_cast<unsigned long>(d.AdapterLuid.HighPart)<<L":"<<d.AdapterLuid.LowPart
+            <<std::dec<<L" | software="<<((d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)?1:0)<<std::endl;
+    }
 }
 static ComPtr<IDXGIAdapter1> adapter(unsigned index){
     ComPtr<IDXGIFactory1> f;hr(CreateDXGIFactory1(IID_PPV_ARGS(&f)),"CreateDXGIFactory1");
@@ -98,16 +111,54 @@ struct D12 {
             if(FAILED(fence->SetEventOnCompletion(value,event.h)))timeout("D3D12 fence setup");
             if(WaitForSingleObject(event.h,10000)!=WAIT_OBJECT_0)timeout("D3D12 fence");
         }
-        ensure(fence->GetCompletedValue()!=UINT64_MAX,"D3D12 device removed");
+        const auto completed=fence->GetCompletedValue();
+        if(completed==UINT64_MAX)throw std::runtime_error("D3D12 device removed");
+        if(completed<value)timeout("D3D12 fence signaled before requested value");
     }
 };
 static std::vector<float> pattern(size_t n,unsigned i){
-    std::vector<float> v(n);for(size_t j=0;j<n;++j)v[j]=float(j%17)*0.25f+(i%2?3.0f:0.5f);return v;
+    // Unique per-pass values: a two-pass-old result must not match the current pass.
+    // Multiples of 1/4 are exactly representable in FP32 and FP16 at this range.
+    std::vector<float> v(n);
+    for(size_t j=0;j<n;++j)v[j]=float((j*13u+size_t(i)*7u)%17u)*0.25f+float(i)*0.25f+float(i/4u)*8.0f;
+    return v;
 }
 static void check(const float* got,const std::vector<float>& ref,float bias){
     for(size_t i=0;i<ref.size();++i)
         if(!std::isfinite(got[i])||std::abs(got[i]-(ref[i]+bias))>0.0001f)
             throw std::runtime_error("numerical mismatch index="+std::to_string(i)+" actual="+std::to_string(got[i])+" expected="+std::to_string(ref[i]+bias));
+}
+static unsigned long long decimal(const char* raw,const char* name,unsigned long long lo,unsigned long long hi){
+    std::string s(raw);
+    if(s.empty()||s.find_first_not_of("0123456789")!=std::string::npos)throw std::runtime_error(std::string("Invalid decimal ")+name);
+    auto value=std::stoull(s);
+    if(value<lo||value>hi)throw std::runtime_error(std::string("Out of range ")+name);
+    return value;
+}
+static void selfTest(){
+    constexpr size_t n=257;
+    for(unsigned i=0;i<128;++i){
+        auto ref=pattern(n,i);auto out=ref;
+        for(auto& x:out)x+=2.0f;
+        check(out.data(),ref,2.f);
+        if(i>=2){
+            auto stale=pattern(n,i-2);for(auto& x:stale)x+=2.0f;
+            bool rejected=false;try{check(stale.data(),ref,2.f);}catch(const std::runtime_error&){rejected=true;}
+            ensure(rejected,"self-test failed to reject stale result");
+        }
+    }
+    auto ref=pattern(n,0);auto out=ref;out[n/2]=std::numeric_limits<float>::quiet_NaN();
+    bool rejected=false;try{check(out.data(),ref,0.f);}catch(const std::runtime_error&){rejected=true;}
+    ensure(rejected,"self-test failed to reject NaN");
+    out=ref;out.back()+=1.0f;rejected=false;
+    try{check(out.data(),ref,0.f);}catch(const std::runtime_error&){rejected=true;}
+    ensure(rejected,"self-test failed to reject corrupted element");
+    ensure(decimal("65536","elements",16384,4194304)==65536,"valid decimal rejected");
+    for(const char* x:{"-1","1abc"," 3","18446744073709551616","129"}){
+        rejected=false;try{(void)decimal(x,"passes",2,128);}catch(const std::exception&){rejected=true;}
+        ensure(rejected,"invalid decimal accepted");
+    }
+    std::cout<<"PASS host-only synthetic validation self-test; no GPU used"<<std::endl;
 }
 static std::shared_ptr<ov::Model> model(size_t n){
     auto p=std::make_shared<ov::opset8::Parameter>(ov::element::f32,ov::Shape{1,n});
@@ -179,6 +230,7 @@ struct L0 {
         zecheck(p_zeCommandListCreateImmediate(ctx,dev,&q,&cmd),"zeCommandListCreateImmediate");
     }
     void verify(const std::vector<float>& expected){
+        std::fill_n(static_cast<float*>(host),expected.size(),std::numeric_limits<float>::quiet_NaN());
         const auto result=p_zeCommandListAppendMemoryCopy(cmd,host,external,expected.size()*sizeof(float),nullptr,0,nullptr);
         if(result!=ZE_RESULT_SUCCESS){std::cerr<<"FAIL Level Zero copy ZE="<<unsigned(result)<<std::endl;std::_Exit(3);}
         check(static_cast<const float*>(host),expected,0.f);
@@ -188,14 +240,19 @@ struct L0 {
 #endif
 int main(int argc,char** argv){
     try{
+        if(argc==2&&std::string(argv[1])=="--self-test"){selfTest();return 0;}
+        if(argc==2&&std::string(argv[1])=="--list-adapters"){listAdapters();return 0;}
         if(argc<2||std::string(argv[1])=="--help"){
-            std::cout<<"InteropLab321.exe d3d11|d3d12|levelzero [adapter=0] [elements=65536] [passes=8]\n";
+            std::cout<<"InteropLab322.exe d3d11|d3d12|levelzero [adapter=0] [elements=65536] [passes=8]\nInteropLab322.exe --self-test | --list-adapters\n";
             return argc<2?2:0;
         }
         std::string mode=argv[1];ensure(mode=="d3d11"||mode=="d3d12"||mode=="levelzero","Unknown mode");
-        unsigned idx=argc>2?std::stoul(argv[2]):0;
-        size_t n=argc>3?std::stoull(argv[3]):65536;unsigned passes=argc>4?std::stoul(argv[4]):8;
-        ensure(n>=16384&&n<=4194304&&n%16384==0&&passes>=2&&passes<=128&&argc<=5,"Invalid parameters: elements must be multiple of 16384; passes 2..128");
+        ensure(argc<=5,"Too many arguments");
+        unsigned idx=argc>2?static_cast<unsigned>(decimal(argv[2],"adapter",0,1024)):0;
+        size_t n=argc>3?static_cast<size_t>(decimal(argv[3],"elements",16384,4194304)):65536;
+        unsigned passes=argc>4?static_cast<unsigned>(decimal(argv[4],"passes",2,128)):8;
+        ensure(n%16384==0,"Elements must be multiple of 16384");
+        std::cout<<"Mode="<<mode<<" elements="<<n<<" passes="<<passes<<std::endl;
         auto a=adapter(idx);
         if(mode=="levelzero"){
 #ifndef HAVE_LEVEL_ZERO
@@ -222,6 +279,6 @@ int main(int argc,char** argv){
             auto req=compiled.create_infer_request();req.set_input_tensor(tensor);
             for(unsigned i=0;i<passes;++i){auto v=pattern(n,i);source.write(v);infer(req,v);}
         }
-        std::cout<<"PASS "<<mode<<" shared synthetic input / output A-B comparison; driver implicit copies not measured\n";return 0;
+        std::cout<<"PASS "<<mode<<" shared synthetic input / output unique-pattern comparison; driver implicit copies not measured\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<std::endl;return 1;}
 }

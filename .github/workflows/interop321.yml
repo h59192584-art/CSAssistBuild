@@ -1,11 +1,11 @@
-name: V3.2.1 isolated interop lab compile
+name: V3.2.2 isolated interop lab compile
 on:
   push:
-    branches: [v3.2.1-interop-lab]
+    branches: [v3.2.2-interop-lab]
     paths: ['experiments/interop321/**', '.github/workflows/interop321.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   compile:
     runs-on: windows-2022
@@ -80,10 +80,23 @@ jobs:
         run: cmake -S experiments/interop321 -B lab-build -G "Visual Studio 17 2022" -A x64 -DOpenVINO_DIR="$env:OpenVINO_DIR" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DLEVEL_ZERO_HEADERS_DIR="$env:LEVEL_ZERO_HEADERS_DIR"
       - name: Compile standalone lab
         run: cmake --build lab-build --config Release --parallel
-      - name: Upload lab executable
-        uses: actions/upload-artifact@v4
-        with:
-          name: V3.2.1-InteropLab-exe
-          path: lab-build/Release/InteropLab321.exe
-          retention-days: 7
-          if-no-files-found: error
+      - name: Run host-only synthetic validation tests
+        shell: pwsh
+        run: |
+          $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
+          $env:Path="$env:OV_BIN_DIR;$($tbb.DirectoryName);$env:Path"
+          & .\lab-build\Release\InteropLab322.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Validation self-test failed" }
+          & .\lab-build\Release\InteropLab322.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "CLI help failed" }
+      - name: Publish standalone lab prerelease
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v3.2.2-interop-lab'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag="v3.2.2-interop-lab"
+          $out=Join-Path $PWD "InteropLab322-Windows-x64.zip"
+          Compress-Archive -Path "lab-build/Release/InteropLab322.exe","experiments/interop321/README.md" -DestinationPath $out
+          gh release create $tag $out --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "V3.2.2 standalone interop lab" --notes "Synthetic data only. Windows compile and host self-test; B580 hardware unverified. OpenVINO SDK runtime and GPU drivers required."
+          if ($LASTEXITCODE -ne 0) { throw "Lab prerelease creation failed" }
