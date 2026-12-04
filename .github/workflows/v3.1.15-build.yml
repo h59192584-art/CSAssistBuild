@@ -146,6 +146,7 @@ jobs:
           Copy-Item "build\Release\*" $stage -Recurse -Force
           Remove-Item (Join-Path $stage "capture_geometry_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "physical_motion_mask_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "makcu_text_protocol_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "gpu_preprocess_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "gpu_remote_diagnostics_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "async_wake_channels_tests.exe") -ErrorAction SilentlyContinue
