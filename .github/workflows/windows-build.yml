@@ -1,7 +1,8 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [v3.1.4-xy-mask]
+    branches: [v3.1.4-dxgi-r2]
+    paths: ['CSAssist-V3.1.4-DXGI-R2-Source.zip']
   workflow_dispatch:
 permissions:
   contents: write
@@ -11,6 +12,16 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Verify and extract exact R2 source archive
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.4-DXGI-R2-Source.zip"
+          if (!(Test-Path -LiteralPath $zip)) { throw "Upload the R2 source ZIP to this branch before running." }
+          $expected = "32cacf71046fadd325ef984e4cf84fb584f6cc62ec33bec0c22b478b3abec524"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne $expected) { throw "Wrong source archive SHA256." }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:GITHUB_WORKSPACE -Force
+          if (!(Test-Path "src/remote_input_validation.h") -or !(Test-Path "V3.1.4-DXGI-R2-Guide.md")) { throw "R2 sources missing." }
+
       - name: Download ONNX Runtime DirectML NuGet package
         shell: pwsh
         run: |
@@ -146,6 +157,7 @@ jobs:
           Copy-Item "build\Release\*" $stage -Recurse -Force
           Remove-Item (Join-Path $stage "capture_geometry_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "physical_motion_mask_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "remote_input_validation_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "gpu_preprocess_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "ov_callback_tests.exe") -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $stage "preprocess_tests.exe") -ErrorAction SilentlyContinue
@@ -187,9 +199,9 @@ jobs:
             throw "ONNX frontend missing from staged application"
           }
           @"
-          CSAssist V3.1.4 - Windows 11 x64
+          CSAssist V3.1.4-DXGI-R2 - Windows 11 x64
           Extract the complete package and keep each EXE beside its required DLL files.
-          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is experimental and available only in the fixed read-only CLI test. Physical XY mask is opt-in, defaults off, and requires verified full-scope firmware release lease. Crosshair tracking runs independently and falls back to ROI center when unseen. See V3.1.2-Guide.md for trajectory JSON, playback scaling, two-button cancellation and shared-output limitations. INT8 tools are optional advanced features.
+          Independent capture/inference caps: 0 is unlimited. GPU remote input is experimental and read-only. Physical XY mask is opt-in, defaults off, and requires verified full-scope firmware release lease. Crosshair tracking runs independently and falls back to ROI center when unseen. See V3.1.2-Guide.md for trajectory JSON, playback scaling, two-button cancellation and shared-output limitations. INT8 tools are optional advanced features.
           The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
           Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB), each with an optional custom global toggle hotkey.
           PID, per-class participation/priority/box-relative X/Y/confidence and per-class hotkeys, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference. Category hotkeys toggle target-selection eligibility only; YOLO inference remains active.
@@ -363,7 +375,7 @@ jobs:
           Copy-Item "desktop-out\*" $stage -Force
           Copy-Item "Tools" $stage -Recurse -Force
           Copy-Item "V1.39.0-Guide.md" $stage -Force
-          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.14-Guide.md","V2.5.1-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V3.1.2-Guide.md","V3.1.4-XY-Guide.md" $stage -Force
+          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.14-Guide.md","V2.5.1-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V3.1.2-Guide.md","V3.1.4-XY-Guide.md","V3.1.4-DXGI-R1-Guide.md","V3.1.4-DXGI-R2-Guide.md" $stage -Force
           if (-not (Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Missing desktop EXE" }
           # Host keeps its own runtime files; root is the desktop launcher only.
           Get-ChildItem $stage -File | Where-Object { $_.Extension -in @('.dll','.lib') -or $_.Name -eq 'WGCMonitorROI.exe' -or $_.Name -eq 'cache.json' -or $_.Name -like 'Run_*.bat' } | Remove-Item -Force
@@ -375,7 +387,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V3.1.4-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V3.1.4-DXGI-R2-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -388,13 +400,13 @@ jobs:
           Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
           Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
-          Copy-Item "V2.1.14-Guide.md","V2.5.1-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V3.1.2-Guide.md","V3.1.4-XY-Guide.md" $sourceRoot -Force
+          Copy-Item "V2.1.14-Guide.md","V2.5.1-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V3.1.2-Guide.md","V3.1.4-XY-Guide.md","V3.1.4-DXGI-R1-Guide.md","V3.1.4-DXGI-R2-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $buildInfo = "version=3.1.4`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          $buildInfo = "version=3.1.4-DXGI-R2`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.4-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.4-DXGI-R2-Source.zip"
           if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory($sourceRoot,$sourceZip,[System.IO.Compression.CompressionLevel]::Optimal,$false)
@@ -402,43 +414,53 @@ jobs:
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
       - name: Package V3.1.4 Windows application archive
         shell: pwsh
-        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V3.1.4-Complete-Build.zip') -Force
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V3.1.4-DXGI-R2-Complete-Build.zip') -Force
       - name: Check release tag identity
-        if: github.ref == 'refs/heads/v3.1.4-xy-mask'
+        if: github.ref == 'refs/heads/v3.1.4-dxgi-r2'
         shell: pwsh
         run: |
-          $existing = git ls-remote origin refs/tags/v3.1.4-xy-mask
+          $existing = git ls-remote origin refs/tags/v3.1.4-dxgi-r2
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
-          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v3.1.4-xy-mask tag points to a different commit; refusing overwrite" }
+          if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) { throw "v3.1.4-dxgi-r2 tag points to a different commit; refusing overwrite" }
       - name: Publish V3.1.4 build and source release assets
-        if: github.ref == 'refs/heads/v3.1.4-xy-mask'
+        if: github.ref == 'refs/heads/v3.1.4-dxgi-r2'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1.4-xy-mask
+          tag_name: v3.1.4-dxgi-r2
           target_commitish: ${{ github.sha }}
-          name: CSAssist V3.1.4
+          name: CSAssist V3.1.4-DXGI-R2
           draft: false
           prerelease: true
           files: |
-            CSAssist-V3.1.4-Complete-Build.zip
-            CSAssist-V3.1.4-Source.zip
+            CSAssist-V3.1.4-DXGI-R2-Complete-Build.zip
+            CSAssist-V3.1.4-DXGI-R2-Source.zip
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.4-Complete-Build
+          name: CSAssist-V3.1.4-DXGI-R2-Complete-Build
           path: package/*
           if-no-files-found: error
       - name: Upload V3.1.4 source archive
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.4-Source
-          path: CSAssist-V3.1.4-Source.zip
+          name: CSAssist-V3.1.4-DXGI-R2-Source
+          path: CSAssist-V3.1.4-DXGI-R2-Source.zip
           if-no-files-found: error
 
   quantization-test:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - name: Verify and extract exact R2 source archive
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.4-DXGI-R2-Source.zip"
+          if (!(Test-Path -LiteralPath $zip)) { throw "Upload the R2 source ZIP to this branch before running." }
+          $expected = "32cacf71046fadd325ef984e4cf84fb584f6cc62ec33bec0c22b478b3abec524"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() -ne $expected) { throw "Wrong source archive SHA256." }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:GITHUB_WORKSPACE -Force
+          if (!(Test-Path "src/remote_input_validation.h") -or !(Test-Path "V3.1.4-DXGI-R2-Guide.md")) { throw "R2 sources missing." }
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
