@@ -149,10 +149,14 @@ class MakcuSerialSender {
     // Text protocol is used for mask control and queries. Each query consumes its
     // complete prompt before another command is sent, so echoed text can never be
     // mistaken for a DE AD binary response.
-    bool readTextResponse(std::string& response,DWORD timeoutMs,DWORD quietMs=0) {
+    // Read a whole serial transaction. Do not return on the first prompt:
+    // firmware/USB serial may deliver several prompt fragments in one RX burst.
+    // Wait for a quiet tail so the next command cannot inherit stale replies.
+    bool readTextResponse(std::string& response,DWORD timeoutMs,DWORD quietMs=20,bool requirePrompt=true) {
         response.clear();
         const auto started=std::chrono::steady_clock::now();
         auto lastByte=started;
+        bool sawPrompt=false;
         const auto deadline=started+std::chrono::milliseconds(timeoutMs);
         while(std::chrono::steady_clock::now()<deadline) {
             char buffer[128]{};
@@ -166,19 +170,39 @@ class MakcuSerialSender {
             if(got) {
                 response.append(buffer,buffer+got);
                 lastByte=std::chrono::steady_clock::now();
-                if(MakcuTextProtocol::hasPrompt(response))return true;
+                sawPrompt=sawPrompt||MakcuTextProtocol::hasPrompt(response);
             } else {
                 const auto now=std::chrono::steady_clock::now();
-                if(quietMs && now-lastByte>=std::chrono::milliseconds(quietMs))return true;
+                const bool quiet=now-lastByte>=std::chrono::milliseconds(quietMs);
+                if(quiet&&(!requirePrompt||sawPrompt))return true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
-        return MakcuTextProtocol::hasPrompt(response);
+        return !requirePrompt || sawPrompt;
     }
     bool writeTextCommand(std::string_view command) {
         std::string line(command);
         line+="\r\n";
         return writeAll(line.data(),static_cast<DWORD>(line.size()));
+    }
+    // Setters are silent when echo is disabled and return an echoed ACK/prompt
+    // when echo is enabled. In both cases consume the entire transaction before
+    // sending the next command, otherwise old prompts become the next query's
+    // apparent response.
+    bool sendTextCommand(std::string_view command) {
+        if(!writeTextCommand(command)) {
+            std::cerr<<"[MAKCU TEXT] command write failed command="<<command
+                     <<" baud="<<baud_<<std::endl;
+            return false;
+        }
+        std::string response;
+        if(!readTextResponse(response,180,20,false))return false;
+        if(response.find("ERR")!=std::string::npos||response.find("ERROR")!=std::string::npos) {
+            std::cerr<<"[MAKCU TEXT] command rejected command="<<command
+                     <<" response="<<response<<std::endl;
+            return false;
+        }
+        return true;
     }
     std::optional<int> queryTextScalar(std::string_view command) {
         if(!writeTextCommand(command)) {
@@ -187,9 +211,10 @@ class MakcuSerialSender {
             return std::nullopt;
         }
         std::string response;
-        if(!readTextResponse(response,600)) {
+        if(!readTextResponse(response,600,20,true)) {
             std::cerr<<"[MAKCU TEXT] query prompt timeout command="<<command
-                     <<" baud="<<baud_<<" bytes="<<response.size()<<std::endl;
+                     <<" baud="<<baud_<<" bytes="<<response.size()
+                     <<" response="<<response<<std::endl;
             return std::nullopt;
         }
         const auto value=MakcuTextProtocol::parseScalarReply(response);
@@ -203,12 +228,7 @@ class MakcuSerialSender {
         const auto echo=queryTextScalar("km.echo()");
         if(!echo||(*echo!=0&&*echo!=1))return false;
         if(*echo!=0) {
-            if(!writeTextCommand("km.echo(0)"))return false;
-            std::string setterResponse;
-            // The echo-off setter may suppress its own ACK immediately. Drain
-            // either a prompt-terminated ACK or a short quiet period, then verify
-            // the new state with a separate km.echo() query.
-            (void)readTextResponse(setterResponse,250,60);
+            if(!sendTextCommand("km.echo(0)"))return false;
         }
         const auto echoAfter=queryTextScalar("km.echo()");
         if(!echoAfter||*echoAfter!=0) {
@@ -246,13 +266,13 @@ class MakcuSerialSender {
         const auto moveCommand=enabled?moveOn:moveOff;
         const auto xCommand=enabled?lockXOn:lockXOff;
         const auto yCommand=enabled?lockYOn:lockYOff;
-        const bool moveSent=writeTextCommand(moveCommand);
-        const bool xSent=writeTextCommand(xCommand);
-        const bool ySent=writeTextCommand(yCommand);
+        const bool moveSent=sendTextCommand(moveCommand);
+        const bool xSent=sendTextCommand(xCommand);
+        const bool ySent=sendTextCommand(yCommand);
         if(!moveSent||!xSent||!ySent) {
             std::cerr<<"[INPUT MASK] physical XY lock write failed; attempting immediate release"<<std::endl;
             if(enabled){
-                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+                (void)sendTextCommand(lockXOff);(void)sendTextCommand(lockYOff);(void)sendTextCommand(moveOff);
             }
             return false;
         }
@@ -264,7 +284,7 @@ class MakcuSerialSender {
                      <<" x="<<(x?std::to_string(*x):"unavailable")
                      <<" y="<<(y?std::to_string(*y):"unavailable")<<std::endl;
             if(enabled){
-                (void)writeTextCommand(lockXOff);(void)writeTextCommand(lockYOff);(void)writeTextCommand(moveOff);
+                (void)sendTextCommand(lockXOff);(void)sendTextCommand(lockYOff);(void)sendTextCommand(moveOff);
             }
             return false;
         }
@@ -281,7 +301,7 @@ class MakcuSerialSender {
         if(!writeMask(false)&&!writeMask(false))return false;
         const auto apiVersion=queryTextScalar("km.api_version()");
         if(apiVersion&&*apiVersion>=2) {
-            if(!writeTextCommand("km.autorelease("+std::to_string(maskLeaseMs_)+")"))return false;
+            if(!sendTextCommand("km.autorelease("+std::to_string(maskLeaseMs_)+")"))return false;
             const auto timeout=queryTextScalar("km.autorelease()");
             if(!timeout||*timeout!=static_cast<int>(maskLeaseMs_)) {
                 std::cerr<<"[INPUT MASK] API v2 autorelease configuration could not be verified"<<std::endl;
@@ -321,7 +341,7 @@ class MakcuSerialSender {
             return false;
         }
         if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.heartbeatDue(now)) {
-            if(!writeTextCommand("km.heartbeat()")) {
+            if(!sendTextCommand("km.heartbeat()")) {
                 std::cerr<<"[INPUT MASK] heartbeat write failed; attempting XY unlock"<<std::endl;
                 (void)writeMask(false);
                 return false;
@@ -360,7 +380,7 @@ class MakcuSerialSender {
             return;
         }
         if(maskAutoreleaseSupported_) {
-            if(!writeTextCommand("km.autorelease(0)"))
+            if(!sendTextCommand("km.autorelease(0)"))
                 std::cerr<<"[INPUT MASK] could not disable firmware auto-release after verified XY unlock"<<std::endl;
             maskAutoreleaseSupported_=false;
         }
@@ -574,7 +594,7 @@ public:
                         std::cerr<<"[MAKCU SERIAL] identified, but echo-disable write failed"<<std::endl;
                     } else {
                         std::string setterResponse;
-                        (void)readTextResponse(setterResponse,250,60);
+                        (void)readTextResponse(setterResponse,250,60,false);
                         PurgeComm(port_,PURGE_RXCLEAR);
                         connected=true;
                         break;
@@ -588,8 +608,8 @@ public:
             throw std::runtime_error("MAKCU "+mode+" failed. Check USB2 COM port, baud and firmware command interface. No movement commands were sent.");
         }
         if(maskEnabled_&&!setupPhysicalMask()) {
-            (void)writeTextCommand("km.lock_mx(0)");
-            (void)writeTextCommand("km.lock_my(0)");
+            (void)sendTextCommand("km.lock_mx(0)");
+            (void)sendTextCommand("km.lock_my(0)");
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
             throw std::runtime_error("Physical motion mask unavailable: text axis-lock commands could not be verified.");
         }
