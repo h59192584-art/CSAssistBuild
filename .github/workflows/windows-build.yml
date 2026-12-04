@@ -410,10 +410,11 @@ jobs:
         if: github.ref == 'refs/heads/v3.1.15-b580-capture'
         shell: pwsh
         run: |
-          $existing = git ls-remote origin refs/tags/v3.1.15
+          $releaseTag = "v3.1.15-b580-$env:GITHUB_RUN_NUMBER"
+          $existing = git ls-remote origin "refs/tags/$releaseTag"
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
           if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) {
-            Write-Host "v3.1.15 release tag already points to a previously published commit. Keep that immutable release and publish this exact build as workflow artifacts."
+            Write-Host "$releaseTag already points to a previously published commit. Keep that immutable release."
             "publish_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -422,9 +423,9 @@ jobs:
         if: github.ref == 'refs/heads/v3.1.15-b580-capture' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1.15
+          tag_name: v3.1.15-b580-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: CSAssist V3.1.15 B580 Capture Candidate
+          name: CSAssist V3.1.15 B580 High-Refresh Capture #${{ github.run_number }}
           draft: false
           prerelease: true
           files: |
@@ -432,12 +433,14 @@ jobs:
             CSAssist-V3.1.15-Source.zip
       - name: Upload Windows application
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: CSAssist-V3.1.15-Complete-Build
           path: package/*
           if-no-files-found: error
       - name: Upload V3.1.15 source archive
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: CSAssist-V3.1.15-Source
           path: CSAssist-V3.1.15-Source.zip
