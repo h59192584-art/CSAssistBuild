@@ -1977,7 +1977,12 @@ class Engine {
             if(!g.timer)g.timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
             const auto period=std::chrono::milliseconds(std::max(1,wgcMinUpdateMs));
             auto waitForNextTick=[&](Clock::time_point began) {
-                waitForNextTick(began);
+                const auto left=std::chrono::duration_cast<std::chrono::nanoseconds>(began+period-Clock::now());
+                if(left.count()>0) {
+                    LARGE_INTEGER due{};due.QuadPart=-std::max<int64_t>(1,left.count()/100);
+                    if(g.timer&&SetWaitableTimer(g.timer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(g.timer,50);
+                    else std::this_thread::sleep_for(left);
+                }
             };
             while(!stopping.load()) {
                 const auto began=Clock::now();
@@ -2041,7 +2046,7 @@ class Engine {
             if(!f)return;
             // Drain any queued frames and keep the newest lease. This avoids
             // feeding stale WGC frames after a slow callback or a full frame pool.
-            for(;;) {
+            for(int drained=1;drained<wgcBufferCount&&!stopping.load();++drained) {
                 auto newer=sender.TryGetNextFrame();
                 if(!newer)break;
                 f=std::move(newer);
