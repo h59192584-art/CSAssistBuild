@@ -30,3 +30,21 @@ private:
     std::atomic<Clock::duration::rep> observation_{0};
     bool blocked_=false; // single serial worker only
 };
+
+ // Host-side conservative lease tracking. Ordinary data writes must never
+ // renew this clock; only explicit successful mask/lease/heartbeat commands do.
+class PhysicalMaskLease {
+public:
+    using Clock=std::chrono::steady_clock;
+    static constexpr auto duration=std::chrono::milliseconds(250);
+    static constexpr auto heartbeatInterval=std::chrono::milliseconds(80);
+    void renewed(Clock::time_point commandStarted) noexcept { lastRenew_=commandStarted; initialized_=true; }
+    bool expired(Clock::time_point now) const noexcept { return !initialized_||now-lastRenew_>=duration; }
+    bool heartbeatDue(Clock::time_point now) const noexcept { return !initialized_||now-lastRenew_>=heartbeatInterval; }
+    bool mayWrite(Clock::time_point now,bool enabled,bool active,bool desired) const noexcept {
+        return !enabled||(active&&desired&&!expired(now));
+    }
+private:
+    Clock::time_point lastRenew_{};
+    bool initialized_=false;
+};

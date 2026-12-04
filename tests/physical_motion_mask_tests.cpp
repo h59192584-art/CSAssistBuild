@@ -1,4 +1,6 @@
 #include "../src/physical_motion_mask.h"
+#include "../src/serial_write_all.h"
+#include <string>
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -29,5 +31,31 @@ int main(){
     assert(!G::axesMasked((1u<<5)|(1u<<9)));
     assert(G::axesClear(0x001fu));
     assert(!G::axesClear(1u<<10));
-    std::cout<<"physical motion gate tests passed\n";
+    PhysicalMaskLease lease;
+    assert(lease.expired(t));
+    assert(lease.mayWrite(t,false,false,false));
+    lease.renewed(t);
+    assert(!lease.heartbeatDue(t+79ms));
+    // Continuous move writes cannot move the explicit-renewal deadline.
+    for(int i=1;i<80;++i)assert(lease.mayWrite(t+std::chrono::milliseconds(i),true,true,true));
+    assert(lease.heartbeatDue(t+80ms));
+    assert(!lease.mayWrite(t+80ms,true,false,true));
+    assert(!lease.mayWrite(t+80ms,true,true,false));
+    assert(!lease.expired(t+249ms));
+    assert(lease.expired(t+250ms));
+    assert(!lease.mayWrite(t+250ms,true,true,true));
+    lease.renewed(t+80ms);
+    assert(!lease.expired(t+250ms));
+    assert(lease.expired(t+330ms));
+
+    std::string written;
+    const std::string command="abcdef";
+    assert(completeSerialWrite(command.data(),command.size(),[&](const char* p,std::size_t n,std::size_t& sent){
+        sent=n>2?2:n;written.append(p,sent);return true;
+    }));
+    assert(written==command);
+    assert(!completeSerialWrite(command.data(),command.size(),[](const char*,std::size_t,std::size_t& sent){sent=0;return true;}));
+    assert(!completeSerialWrite(command.data(),command.size(),[](const char*,std::size_t n,std::size_t& sent){sent=n+1;return true;}));
+    assert(!completeSerialWrite(command.data(),command.size(),[](const char*,std::size_t,std::size_t&){return false;}));
+    std::cout<<"physical motion gate and lease/partial write tests passed\n";
 }
