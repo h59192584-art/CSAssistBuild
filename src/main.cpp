@@ -3922,6 +3922,7 @@ int wmain(int argc,wchar_t** argv) {
         e.configureRuntimeDefaults(startupSettings);
         e.configureCrosshair(crosshairConfigPath,crosshairEnable);
         GlobalRmbFallbackGuard rmbFallbackGuard;
+        bool outputReady=false;
         if(assistArm) {
             if(outputMode==L"makcu") {
                 try {
@@ -3929,14 +3930,16 @@ int wmain(int argc,wchar_t** argv) {
                     // plus command capability, not a firmware identity string.
                     e.configureMakcu(wideToUtf8(makcuPort),makcuBaud,pidSettings,makcuPidRateHz,
                                      physicalMotionMask,makcuManualConnect||physicalMotionMask);
+                    outputReady=true;
                 } catch(const std::exception& ex) {
+                    // Keep inference, global hotkeys, crosshair tracking and class
+                    // toggles alive. Only the unavailable hardware output is disarmed.
                     std::cerr<<"[OUTPUT INIT] MAKCU unavailable: "<<ex.what()
-                             <<". Inference will continue with device output DISABLED."<<std::endl;
-                    assistArm=false;
-                    puzzleData.reset();
+                             <<". Inference and non-device features will continue; output remains disabled."<<std::endl;
                 }
             } else {
                 e.configureUdp(udpIp,udpPort,pidSettings);
+                outputReady=true;
             }
         }
         if(assistArm) {
@@ -3962,7 +3965,9 @@ int wmain(int argc,wchar_t** argv) {
         e.start(window,captureMonitor,targetWindow,captureWindow,captureMode,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
-        if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
+        if(puzzleData&&outputReady)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
+        else if(puzzleData&&!outputReady)
+            std::cerr<<"[PUZZLE] Trajectory output is unavailable; saved trajectory is preserved and not started."<<std::endl;
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
         std::cout<<"[V3.1.14] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
@@ -3972,7 +3977,7 @@ int wmain(int argc,wchar_t** argv) {
             <<" | WGC buffers="<<wgcBuffers
             <<" | OpenVINO requests="<<ovWorkers
             <<" | Global hotkey tracking="<<(assistArm?"ARMED":"DISABLED")
-            <<" | Output="<<(assistArm?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
+            <<" | Output="<<(outputReady?(outputMode==L"makcu"?"MAKCU SERIAL":"UDP"):"DISABLED")<<std::endl;
         SetTimer(window,1,350,nullptr);
         MSG msg{};
         while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
