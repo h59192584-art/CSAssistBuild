@@ -19,6 +19,10 @@ int main(){
     assert(parseScalarReply("km.echo()\r\nkm.echo(0)\r\n>>> ")==0);
     assert(parseScalarReply("1\r\n>>> ")==1);
     assert(parseScalarReply("km.lock_mx()\r\n0\r\n>>> ")==0);
+    assert(parseScalarReply(">>> >>> 0\r\n\r\n>>> ")==0);
+    assert(parseScalarReply(">>> 0\r\n>>> ")==0);
+    assert(parseScalarReply("km.lock_mx()\r\n>>> 0\r\n>>> ")==0);
+    assert(parseScalarReply(">>> >>> 1\r\n>>> ")==1);
     assert(parseScalarReply("250\r\n>>> ")==250);
     assert(!parseScalarReply("km.ec"));
     assert(!parseScalarReply("ERR\r\n>>> "));
