@@ -91,23 +91,37 @@ class MakcuSerialSender {
         if(port_!=INVALID_HANDLE_VALUE) { CloseHandle(port_); port_=INVALID_HANDLE_VALUE; }
         port_=CreateFileW(devicePath(portName_).c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,
                           OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(port_==INVALID_HANDLE_VALUE) return false;
-        SetupComm(port_,4096,4096);
+        if(port_==INVALID_HANDLE_VALUE) {
+            const DWORD error=GetLastError();
+            std::wcerr<<L"[MAKCU SERIAL] CreateFile failed port="<<portName_
+                     <<L" baud="<<baud<<L" win32="<<error<<std::endl;
+            return false;
+        }
+        const auto fail=[&](const wchar_t* stage) {
+            const DWORD error=GetLastError();
+            std::wcerr<<L"[MAKCU SERIAL] "<<stage<<L" failed port="<<portName_
+                     <<L" baud="<<baud<<L" win32="<<error<<std::endl;
+            CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
+            return false;
+        };
+        if(!SetupComm(port_,4096,4096))return fail(L"SetupComm");
         DCB dcb{}; dcb.DCBlength=sizeof(dcb);
-        if(!GetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
+        if(!GetCommState(port_,&dcb))return fail(L"GetCommState");
         dcb.BaudRate=baud; dcb.ByteSize=8; dcb.Parity=NOPARITY; dcb.StopBits=ONESTOPBIT;
         dcb.fBinary=TRUE; dcb.fParity=FALSE;
         dcb.fOutxCtsFlow=FALSE; dcb.fOutxDsrFlow=FALSE; dcb.fDtrControl=DTR_CONTROL_DISABLE;
         dcb.fDsrSensitivity=FALSE; dcb.fTXContinueOnXoff=TRUE;
         dcb.fOutX=FALSE; dcb.fInX=FALSE; dcb.fErrorChar=FALSE; dcb.fNull=FALSE;
         dcb.fRtsControl=RTS_CONTROL_DISABLE; dcb.fAbortOnError=FALSE;
-        if(!SetCommState(port_,&dcb)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
+        if(!SetCommState(port_,&dcb))return fail(L"SetCommState");
         COMMTIMEOUTS t{};
         t.ReadIntervalTimeout=20; t.ReadTotalTimeoutMultiplier=0; t.ReadTotalTimeoutConstant=maskEnabled_?20:40;
         t.WriteTotalTimeoutMultiplier=0; t.WriteTotalTimeoutConstant=maskEnabled_?40:150;
-        if(!SetCommTimeouts(port_,&t)) { CloseHandle(port_);port_=INVALID_HANDLE_VALUE;return false; }
-        PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT);
+        if(!SetCommTimeouts(port_,&t))return fail(L"SetCommTimeouts");
+        if(!PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT))
+            return fail(L"PurgeComm");
         baud_=baud;
+        std::wcerr<<L"[MAKCU SERIAL] opened port="<<portName_<<L" baud="<<baud_<<std::endl;
         return true;
     }
     bool writeAll(const char* data,DWORD length) {
@@ -125,23 +139,68 @@ class MakcuSerialSender {
     // frame size, not a large buffer that waits out the COM read timeout.
     bool readExact(unsigned char* out,DWORD n) {
         DWORD total=0;
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(maskEnabled_?60:100);
+        // ReadFile may successfully return zero bytes when the per-call COM timeout
+        // (20 ms in mask mode) expires. That is not the overall protocol deadline:
+        // keep waiting for a delayed/fragmented reply until the full frame deadline.
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(maskEnabled_?120:150);
         while(total<n&&std::chrono::steady_clock::now()<deadline){
             DWORD got=0;
-            if(!ReadFile(port_,out+total,n-total,&got,nullptr)||!got)return false;
+            if(!ReadFile(port_,out+total,n-total,&got,nullptr)){
+                const DWORD error=GetLastError();
+                std::wcerr<<L"[MAKCU SERIAL] ReadFile failed port="<<portName_
+                         <<L" baud="<<baud_<<L" win32="<<error
+                         <<L" received="<<total<<L"/"<<n<<std::endl;
+                return false;
+            }
+            if(!got){
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            if(got>n-total)return false;
             total+=got;
         }
-        return total==n;
+        if(total!=n){
+            std::wcerr<<L"[MAKCU SERIAL] read timeout port="<<portName_
+                     <<L" baud="<<baud_<<L" received="<<total<<L"/"<<n<<std::endl;
+            return false;
+        }
+        return true;
+    }
+    static std::string hexBytes(const unsigned char* data,std::size_t length) {
+        std::string out;
+        char byte[4]{};
+        for(std::size_t i=0;i<length;++i){
+            std::snprintf(byte,sizeof(byte),"%02X ",static_cast<unsigned>(data[i]));
+            out+=byte;
+        }
+        return out;
     }
     std::vector<unsigned char> binaryQuery(unsigned char opcode,std::initializer_list<unsigned char> payload) {
         std::vector<unsigned char> frame{0xde,0xad,static_cast<unsigned char>(payload.size()),0,opcode};
         frame.insert(frame.end(),payload.begin(),payload.end());
         PurgeComm(port_,PURGE_RXCLEAR);
-        if(!writeAll(reinterpret_cast<const char*>(frame.data()),static_cast<DWORD>(frame.size())))return {};
+        if(!writeAll(reinterpret_cast<const char*>(frame.data()),static_cast<DWORD>(frame.size()))){
+            std::cerr<<"[MAKCU PROTO] query write failed opcode=0x"<<std::hex
+                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_<<std::endl;
+            return {};
+        }
         unsigned char h[5]{};
-        if(!readExact(h,5)||h[0]!=0xde||h[1]!=0xad||h[4]!=opcode||h[3]!=0||h[2]>64||h[2]==0)return {};
+        if(!readExact(h,5)){
+            std::cerr<<"[MAKCU PROTO] response header timeout opcode=0x"<<std::hex
+                     <<static_cast<unsigned>(opcode)<<std::dec<<" baud="<<baud_<<std::endl;
+            return {};
+        }
+        if(h[0]!=0xde||h[1]!=0xad||h[4]!=opcode||h[3]!=0||h[2]>64||h[2]==0){
+            std::cerr<<"[MAKCU PROTO] invalid response header opcode=0x"<<std::hex
+                     <<static_cast<unsigned>(opcode)<<std::dec<<" bytes="<<hexBytes(h,sizeof(h))<<std::endl;
+            return {};
+        }
         std::vector<unsigned char> reply(h[2]);
-        if(!readExact(reply.data(),static_cast<DWORD>(reply.size())))return {};
+        if(!readExact(reply.data(),static_cast<DWORD>(reply.size()))){
+            std::cerr<<"[MAKCU PROTO] incomplete response payload opcode=0x"<<std::hex
+                     <<static_cast<unsigned>(opcode)<<std::dec<<" expected="<<reply.size()<<std::endl;
+            return {};
+        }
         return reply;
     }
     bool verifyMask(bool enabled) {
@@ -262,16 +321,35 @@ class MakcuSerialSender {
     std::string queryVersion() {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         static constexpr char query[]="km.version()\r\n";
-        if(!writeAll(query,(DWORD)(sizeof(query)-1))) return {};
+        if(!writeAll(query,(DWORD)(sizeof(query)-1))){
+            std::wcerr<<L"[MAKCU SERIAL] version query write failed port="<<portName_
+                     <<L" baud="<<baud_<<std::endl;
+            return {};
+        }
         std::string response; response.reserve(128);
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(450);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(600);
         while(std::chrono::steady_clock::now()<deadline && response.size()<512) {
             char buf[128]{}; DWORD got=0;
-            if(!ReadFile(port_,buf,sizeof(buf),&got,nullptr)) break;
+            if(!ReadFile(port_,buf,sizeof(buf),&got,nullptr)){
+                const DWORD error=GetLastError();
+                std::wcerr<<L"[MAKCU SERIAL] version query ReadFile failed port="<<portName_
+                         <<L" baud="<<baud_<<L" win32="<<error<<std::endl;
+                break;
+            }
             if(got) {
                 response.append(buf,buf+got);
                 if(response.find(">>>")!=std::string::npos) break;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+        }
+        if(response.empty()){
+            std::wcerr<<L"[MAKCU SERIAL] version query received no bytes port="<<portName_
+                     <<L" baud="<<baud_<<std::endl;
+        }else{
+            std::cerr<<"[MAKCU SERIAL] version response bytes="<<response.size()
+                     <<" hex="<<hexBytes(reinterpret_cast<const unsigned char*>(response.data()),response.size())
+                     <<std::endl;
         }
         return response;
     }
