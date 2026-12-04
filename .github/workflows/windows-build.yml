@@ -478,7 +478,7 @@ jobs:
           path: package/*
           if-no-files-found: error
       - name: Upload V3.1.18 source archive
-        if: github.ref != 'refs/heads/v3.1.12-fix' && github.ref != 'refs/heads/fix/v3.1.17-makcu-direct-command'
+        if: github.ref != 'refs/heads/v3.1.12-fix' && github.ref != 'refs/heads/fix/v3.1.17-makcu-direct-command' && github.ref != 'refs/heads/fix/v3.1.18-restore-normal-output'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
