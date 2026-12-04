@@ -2,6 +2,19 @@
 
 See [V3.1.15-Guide.md](V3.1.15-Guide.md). Windows CI and hardware validation are separate.
 
+## V3.1.15 B580 high-refresh capture
+
+- WGC MinUpdateInterval auto mode uses about half the display refresh interval minus 1 ms, with an explicit Windows build 26100+ availability check. This is a requested cadence, not a promise of a fixed FPS.
+- WGC drains queued frames to the newest lease and filters repeated compositor timestamps.
+- DXGI uses AcquireNextFrame(0), high-resolution 1 ms timeout backoff, pointer-only and duplicate timestamp filtering, and accumulated-frame telemetry.
+- Independent capture_max_fps (0–360) and inference_max_fps (0–180) controls default to 0 (no additional global cap).
+- GPU Direct Alias is tried only when GPU remote input is enabled. It uses per-request ownership and Acquire/Release event synchronization with 16 alternating A/B startup validations. Safe rejection falls back to GPU COPY_BRIDGE.
+- The normal inference path avoids CPU pixel readback. The captured ROI is copied GPU-to-GPU into an owned D3D11 texture before the capture lease is released; Direct Alias removes the subsequent D3D11-to-OpenCL bridge-buffer copy when validation succeeds. This is not literal end-to-end zero-copy.
+
+No unsupported ARC_DRIVER_RESERVE_GB tweak, global cursor hiding, or forced Level Zero USM import is applied. See the guide for exact behavior and measurement steps.
+
+---
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
