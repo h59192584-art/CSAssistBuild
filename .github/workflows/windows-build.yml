@@ -418,13 +418,13 @@ jobs:
             CSAssist-V2.5.4-Complete-Build.zip
             CSAssist-V2.5.4-Source.zip
       - name: Upload Windows application
-                uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4
         with:
           name: CSAssist-V2.5.4-Complete-Build
           path: package/*
           if-no-files-found: error
       - name: Upload V2.5.4 source archive
-                uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4
         with:
           name: CSAssist-V2.5.4-Source
           path: CSAssist-V2.5.4-Source.zip
