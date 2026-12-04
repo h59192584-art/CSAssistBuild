@@ -133,15 +133,28 @@ class MakcuSerialSender {
         return true;
     }
     bool writeAll(const char* data,DWORD length) {
-        if(port_==INVALID_HANDLE_VALUE) return false;
+        if(port_==INVALID_HANDLE_VALUE) {
+            std::cerr<<"[MAKCU SERIAL] write rejected: port handle is closed"<<std::endl;
+            return false;
+        }
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(maskEnabled_?40:150);
-        return completeSerialWrite(data,length,[&](const char* part,std::size_t remaining,std::size_t& written){
+        DWORD writeError=ERROR_SUCCESS;
+        bool apiFailed=false;
+        const bool completed=completeSerialWrite(data,length,[&](const char* part,std::size_t remaining,std::size_t& written){
             if(std::chrono::steady_clock::now()>=deadline)return false;
             DWORD sent=0;
             const bool ok=WriteFile(port_,part,static_cast<DWORD>(remaining),&sent,nullptr)!=FALSE;
+            if(!ok){writeError=GetLastError();apiFailed=true;}
             written=sent;
             return ok;
         });
+        if(!completed) {
+            std::wcerr<<L"[MAKCU SERIAL] write incomplete port="<<portName_
+                     <<L" baud="<<baud_<<L" requested="<<length
+                     <<L" win32="<<(apiFailed?writeError:ERROR_SUCCESS)
+                     <<L" (0 indicates zero progress/deadline)"<<std::endl;
+        }
+        return completed;
     }
     // Text protocol is used for mask control and queries. Each query consumes its
     // complete prompt before another command is sent, so echoed text can never be
@@ -226,10 +239,20 @@ class MakcuSerialSender {
     bool initializeTextSession(bool requireMaskCommands) {
         // Release any stale lock before changing echo mode. No device identity,
         // firmware-version, or axis-lock scalar query is used in this path.
-        if(requireMaskCommands&&!writeMask(false))return false;
-        if(!writeTextCommand("km.echo(0)"))return false;
-        if(!drainTextResponses("disable command echo"))return false;
-        std::cout<<"[MAKCU TEXT] direct command path ready; identity/version/readback probes skipped"<<std::endl;
+        if(requireMaskCommands&&!writeMask(false)) {
+            std::cerr<<"[MAKCU TEXT] startup release command batch failed"<<std::endl;
+            return false;
+        }
+        if(!writeTextCommand("km.echo(0)")) {
+            std::cerr<<"[MAKCU TEXT] failed to write km.echo(0) at baud="<<baud_<<std::endl;
+            return false;
+        }
+        if(!drainTextResponses("disable command echo")) {
+            std::cerr<<"[MAKCU TEXT] failed while draining echo-disable response"<<std::endl;
+            return false;
+        }
+        std::cerr<<"[MAKCU TEXT] direct command path initialized at "<<baud_
+                 <<" baud; no identity/version query required"<<std::endl;
         return true;
     }
     static std::string hexBytes(const unsigned char* data,std::size_t length) {
@@ -258,8 +281,9 @@ class MakcuSerialSender {
             return false;
         }
         maskActive_=enabled;
-        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"mask commands sent":"release commands sent")
-                 <<" (direct serial writes; no firmware query/readback)"<<std::endl;
+        std::cerr<<"[INPUT MASK] physical XY "<<(enabled?"mask":"release")
+                 <<" command batch written at "<<baud_
+                 <<" baud (host-side write only; firmware ACK/readback unavailable)"<<std::endl;
         return true;
     }
     bool setupPhysicalMask() {
@@ -268,7 +292,7 @@ class MakcuSerialSender {
         // MAKCU command path is known to accept these commands, and some firmware
         // revisions do not return query prompts with echo disabled.
         if(!writeMask(false)&&!writeMask(false))return false;
-        std::cout<<"[INPUT MASK] direct XY command mode initialized; API/version/lease probes disabled"<<std::endl;
+        std::cerr<<"[INPUT MASK] direct XY command path initialized; API/version/lease probes disabled"<<std::endl;
         return true;
     }
     bool desiredMask(std::chrono::steady_clock::time_point now) {
@@ -287,9 +311,16 @@ class MakcuSerialSender {
     }
     bool maskReadyToWrite() {
         if(!maskEnabled_)return true;
+        const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&
+                        (GetAsyncKeyState(VK_RBUTTON)&0x8000);
+        // Do not turn the optional physical-mask feature into a global output
+        // interlock. Normal one-button/keyboard operation must remain unchanged.
+        // When the chord is held, fail closed until the mask is active and the
+        // selected target/focus/arming conditions are still valid.
+        if(!both)return PhysicalMotionGate::mayWriteMove(maskEnabled_,false,maskActive_,false);
         const auto now=std::chrono::steady_clock::now();
-        if(!maskActive_||!desiredMask(now))return false;
-        return true;
+        const bool desired=desiredMask(now);
+        return PhysicalMotionGate::mayWriteMove(maskEnabled_,true,maskActive_,desired);
     }
     // Worker owns all mask transitions. Drop both lanes across mask transitions
     // so an older batch cannot survive a release and replay on the next chord.
@@ -358,6 +389,7 @@ class MakcuSerialSender {
     void workerMainImpl() {
         BalancedMotionScheduler fusion;
         FixedOutputRate pidRate(pidRateHz_);
+        bool firstMoveLogged=false;
         for(;;) {
             int px=0,py=0;
             bool havePid=false,havePuzzle=false;
@@ -448,12 +480,21 @@ class MakcuSerialSender {
             }
             if(havePid)pidRate.markWriteStart(writeStarted);
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
+                std::cerr<<"[MAKCU OUTPUT] km.move host write failed dx="<<x<<" dy="<<y
+                         <<" command-bytes="<<n<<" baud="<<baud_<<std::endl;
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 cv_.notify_all();
                 break;
             }
             const auto writeCompleted=std::chrono::steady_clock::now();
+            if(!firstMoveLogged) {
+                std::cerr<<"[MAKCU OUTPUT] first km.move host write completed dx="<<x
+                         <<" dy="<<y<<" baud="<<baud_
+                         <<" physical-mask-active="<<(maskActive_?"yes":"no")
+                         <<" (host write is not a device ACK)"<<std::endl;
+                firstMoveLogged=true;
+            }
             // A motion write is not evidence that the mask lease was renewed.
 #ifdef CSASSIST_V3_CONTROL
             // A successful host write is not a physical device acknowledgement.
