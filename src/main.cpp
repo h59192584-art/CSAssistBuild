@@ -3842,7 +3842,7 @@ int wmain(int argc,wchar_t** argv) {
         else throw std::runtime_error("--assist-hotkey-mode must be hold or toggle");
         if(makcuTest) {
             MakcuSerialSender test(wideToUtf8(makcuPort),makcuBaud,100,false,makcuManualConnect);
-            std::cout<<"[MAKCU TEST] Device identity verified; COM="<<wideToUtf8(makcuPort)
+            std::cout<<"[MAKCU TEST] "<<(makcuManualConnect?"Text command API verified":"Device identity verified")<<"; COM="<<wideToUtf8(makcuPort)
                      <<" baud="<<test.baud()
                      <<". No mouse movement was sent."<<std::endl;
             return 0;
