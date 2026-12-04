@@ -462,7 +462,7 @@ jobs:
         with:
           tag_name: v3.1.19-mask-transition-latency-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: CSAssist V3.1.19 Restore Normal Output + MAKCU Mask
+          name: CSAssist V3.1.19 Mask Transition Latency Fix
           draft: false
           prerelease: true
           files: |
