@@ -23,11 +23,24 @@ inline std::optional<int> parseScalarReply(std::string_view response) noexcept {
         response=end==std::string_view::npos?std::string_view{}:response.substr(end+1);
         while(!line.empty()&&(line.front()==' '||line.front()=='\t'||line.front()=='\r'))line.remove_prefix(1);
         while(!line.empty()&&(line.back()==' '||line.back()=='\t'||line.back()=='\r'))line.remove_suffix(1);
-        if(line.empty()||line.starts_with("km."))continue;
+        if(line.empty())continue;
         if(line=="ERR"||line=="ERROR")return std::nullopt;
+
+        // MAKCU V4 text queries can return a scalar either as a bare decimal
+        // line ("1") or as a named result ("km.echo(0)", "km.lock_mx(1)").
+        // Do not discard the latter: it is the actual response shape seen on
+        // devices with the legacy-compatible text API.
+        std::string_view scalar=line;
+        if(line.starts_with("km.")) {
+            const auto open=line.find('(');
+            const auto close=line.rfind(')');
+            if(open==std::string_view::npos||close!=line.size()-1||close<=open+1)
+                continue; // command echo / non-scalar result
+            scalar=line.substr(open+1,close-open-1);
+        }
         int parsed=0;
-        const auto result=std::from_chars(line.data(),line.data()+line.size(),parsed);
-        if(result.ec==std::errc{}&&result.ptr==line.data()+line.size())value=parsed;
+        const auto result=std::from_chars(scalar.data(),scalar.data()+scalar.size(),parsed);
+        if(result.ec==std::errc{}&&result.ptr==scalar.data()+scalar.size())value=parsed;
     }
     return value;
 }
