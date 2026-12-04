@@ -9,13 +9,34 @@ class PhysicalMotionGate {
 public:
     using Clock=std::chrono::steady_clock;
     static constexpr auto maxAge=std::chrono::milliseconds(100);
+    // A single missed detection must not release/reapply the physical mask.
+    // Keep the last positive observation for a short dropout grace only; a
+    // sustained no-target period still releases the physical axes promptly.
+    static constexpr auto noTargetGrace=std::chrono::milliseconds(45);
     void publish(bool found,Clock::time_point captured) noexcept {
-        observation_.store(found?captured.time_since_epoch().count():0,std::memory_order_release);
+        const auto stamp=captured.time_since_epoch().count();
+        if(found&&stamp>0) {
+            observation_.store(stamp,std::memory_order_release);
+            noTargetSince_.store(0,std::memory_order_release);
+        } else if(!found) {
+            if(stamp<=0) {
+                observation_.store(0,std::memory_order_release);
+                noTargetSince_.store(0,std::memory_order_release);
+            } else {
+                Clock::duration::rep expected=0;
+                noTargetSince_.compare_exchange_strong(expected,stamp,std::memory_order_acq_rel,std::memory_order_acquire);
+            }
+        }
     }
     bool desired(Clock::time_point now,bool armed,bool both,bool emergency,bool foregroundChanged) noexcept {
         if(!both) blocked_=false;
         else if(emergency||foregroundChanged) blocked_=true;
         if(!armed||!both||emergency||blocked_)return false;
+        const auto missing=noTargetSince_.load(std::memory_order_acquire);
+        if(missing) {
+            const auto missingAt=Clock::time_point(Clock::duration(missing));
+            if(now<missingAt||now-missingAt>noTargetGrace)return false;
+        }
         const auto ticks=observation_.load(std::memory_order_acquire);
         if(!ticks)return false;
         const auto captured=Clock::time_point(Clock::duration(ticks));
@@ -33,6 +54,7 @@ public:
     static bool axesClear(uint16_t locks) noexcept {return (locks&0x07e0u)==0;}
 private:
     std::atomic<Clock::duration::rep> observation_{0};
+    std::atomic<Clock::duration::rep> noTargetSince_{0};
     bool blocked_=false; // single serial worker only
 };
 
