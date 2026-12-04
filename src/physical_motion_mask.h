@@ -21,6 +21,11 @@ public:
         const auto captured=Clock::time_point(Clock::duration(ticks));
         return now>=captured&&now-captured<=maxAge;
     }
+    // The physical mask is only required while the user holds the two-button chord.
+    // Outside that chord, preserve the pre-existing software movement output path.
+    static bool mayWriteMove(bool maskEnabled,bool bothButtons,bool maskActive,bool maskDesired) noexcept {
+        return !maskEnabled||!bothButtons||(maskActive&&maskDesired);
+    }
     static bool axesMasked(uint16_t locks) noexcept {
         constexpr uint16_t x=1u<<5, xp=1u<<6, xn=1u<<7, y=1u<<8, yp=1u<<9, yn=1u<<10;
         return ((locks&x)||((locks&xp)&&(locks&xn)))&&((locks&y)||((locks&yp)&&(locks&yn)));
