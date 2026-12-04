@@ -1,0 +1,433 @@
+name: Build Windows YOLO26s EXE
+on:
+  push:
+    branches: [fix/v3.1.16-serial-response-framing]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    needs: quantization-test
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download ONNX Runtime DirectML NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "ort-directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "ort-directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.22.0/microsoft.ml.onnxruntime.directml.1.22.0.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime_cxx_api.h" -Recurse | Select-Object -First 1
+          $lib = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.lib") -ErrorAction SilentlyContinue
+          if (-not $lib) { $lib = Get-Item (Join-Path $pkgRoot "build\native\lib\win-x64\onnxruntime.lib") -ErrorAction SilentlyContinue }
+          $dll = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.dll") -ErrorAction SilentlyContinue
+          if (-not $inc) { throw "onnxruntime_cxx_api.h not found in NuGet package" }
+          if (-not $lib) { throw "onnxruntime.lib not found in NuGet package" }
+          if (-not $dll) { throw "x64 onnxruntime.dll not found in NuGet package" }
+          "ORT_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_RUNTIME_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "ORT include: $($inc.DirectoryName)"
+          Write-Host "ORT library: $($lib.FullName)"
+          Write-Host "ORT runtime: $($dll.DirectoryName)"
+          Get-ChildItem $dll.DirectoryName -Filter "*.dll" | ForEach-Object { Write-Host $_.Name }
+      - name: Download DirectML redistributable NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "DirectML.h" -Recurse | Select-Object -First 1
+          $lib = Get-ChildItem -Path $pkgRoot -Filter "DirectML.lib" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          $dll = Get-ChildItem -Path $pkgRoot -Filter "DirectML.dll" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $inc) { throw "DirectML.h not found in NuGet package" }
+          if (-not $lib) { throw "x64 DirectML.lib not found in NuGet package" }
+          if (-not $dll) { throw "x64 DirectML.dll not found in NuGet package" }
+          "DML_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_RUNTIME_DLL=$($dll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "DirectML include: $($inc.DirectoryName)"
+          Write-Host "DirectML library: $($lib.FullName)"
+          Write-Host "DirectML runtime: $($dll.FullName)"
+      - name: Download Khronos OpenCL headers required by D3D11 interop
+        shell: pwsh
+        run: |
+          $headers = Join-Path $env:RUNNER_TEMP "OpenCL-Headers"
+          $clhpp = Join-Path $env:RUNNER_TEMP "OpenCL-CLHPP"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git $headers
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-Headers checkout failed" }
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-CLHPP.git $clhpp
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-CLHPP checkout failed" }
+          "OPENCL_HEADERS_DIR=$headers" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENCL_CPP_INCLUDE_DIR=$(Join-Path $clhpp 'include')" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if (-not (Test-Path (Join-Path $headers "CL\cl.h"))) { throw "Khronos cl.h missing" }
+          if (-not (Test-Path (Join-Path $clhpp "include\CL\cl2.hpp"))) { throw "Khronos cl2.hpp missing" }
+      - name: Build Khronos OpenCL ICD loader import library
+        shell: pwsh
+        run: |
+          $loader = Join-Path $env:RUNNER_TEMP "OpenCL-ICD-Loader"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git $loader
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader checkout failed" }
+          $build = Join-Path $loader "build"
+          cmake -S $loader -B $build -G "Visual Studio 17 2022" -A x64 -DOPENCL_ICD_LOADER_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_ICD_LOADER_BUILD_SHARED_LIBS=ON -DENABLE_OPENCL_LAYERS=OFF -DENABLE_OPENCL_LAYERINFO=OFF
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader configure failed" }
+          cmake --build $build --config Release --target OpenCL --parallel
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader build failed" }
+          $lib = Get-ChildItem $build -Filter "OpenCL.lib" -File -Recurse | Select-Object -First 1
+          if (-not $lib) { throw "OpenCL.lib import library not found" }
+          "OPENCL_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "OpenCL import library: $($lib.FullName)"
+      - name: Download official OpenVINO 2026.4.1 native Windows C++ runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          Write-Host "Downloading official OpenVINO Windows C++ archive..."
+          & curl.exe -fL --retry 3 --connect-timeout 30 --output $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive download failed" }
+          Write-Host "Extracting OpenVINO archive..."
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive extract failed" }
+          $config = Get-ChildItem $folder -Filter "OpenVINOConfig.cmake" -File -Recurse |
+            Select-Object -First 1
+          $runtime = Get-ChildItem $folder -Filter "openvino.dll" -File -Recurse |
+            Where-Object { $_.DirectoryName -match "Release" } |
+            Select-Object -First 1
+          if (-not $config) { throw "OpenVINOConfig.cmake not found in official archive" }
+          if (-not $runtime) { throw "openvino.dll Release not found in official archive" }
+          "OpenVINO_DIR=$($config.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_BIN_DIR=$($runtime.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_ARCHIVE_ROOT=$folder" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "OpenVINO CMake: $($config.DirectoryName)"
+          Write-Host "OpenVINO runtime: $($runtime.DirectoryName)"
+          Get-ChildItem $runtime.DirectoryName -File | Select-Object Name,Length
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Run native V3.1.15 regression tests
+        shell: pwsh
+        run: |
+          $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
+          $env:Path="$env:OV_BIN_DIR;$($tbb.DirectoryName);$env:Path"
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Native regression failed" }
+      - name: Build WPF desktop control panel
+        shell: pwsh
+        run: |
+          dotnet build Desktop/CSAssist.Desktop.csproj -c Release -o desktop-out
+          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
+          $p = Start-Process -FilePath (Join-Path $PWD "desktop-out/CSAssist.exe") -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { if(Test-Path "desktop-out/logs/desktop-errors.log"){Get-Content "desktop-out/logs/desktop-errors.log"}; throw "Desktop self-tests failed: $($p.ExitCode)" }
+      - name: Verify OpenVINO GPU and ONNX plugin binaries
+        shell: pwsh
+        run: |
+          $gpu=Get-ChildItem $env:OV_BIN_DIR -Filter "openvino_intel_gpu_plugin.dll" -Recurse |
+            Select-Object -First 1
+          $onnx=Get-ChildItem $env:OV_BIN_DIR -Filter "openvino_onnx_frontend.dll" -Recurse |
+            Select-Object -First 1
+          if (-not $gpu) { throw "OpenVINO GPU plugin missing from official runtime" }
+          if (-not $onnx) { throw "OpenVINO ONNX frontend missing from official runtime" }
+          Write-Host "GPU plugin: $($gpu.FullName)"
+          Write-Host "ONNX frontend: $($onnx.FullName)"
+      - name: Stage application package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "package"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build\Release\*" $stage -Recurse -Force
+          Remove-Item (Join-Path $stage "capture_geometry_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "physical_motion_mask_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "makcu_text_protocol_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "gpu_preprocess_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "gpu_remote_diagnostics_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "async_wake_channels_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "ov_callback_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "preprocess_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "resource_governor_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "v3_adapter_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "latency_stats_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "crosshair_tracker_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $stage "observation_gap_tests.exe") -ErrorAction SilentlyContinue
+          Write-Host "Copying ONLY required OpenVINO GPU/ONNX runtime components..."
+          $ovRequired=@(
+            "openvino.dll",
+            "openvino_intel_gpu_plugin.dll",
+            "openvino_onnx_frontend.dll",
+            "openvino_ir_frontend.dll",
+            "cache.json"
+          )
+          foreach($name in $ovRequired) {
+            $path=Join-Path $env:OV_BIN_DIR $name
+            if(-not (Test-Path $path)) {
+              if($name -eq "cache.json") { continue }
+              throw "Missing required OpenVINO file: $name"
+            }
+            Copy-Item $path $stage -Force
+          }
+          # CPU/NPU plugins and other unused frontends are intentionally omitted
+          # to keep the GPU-only download practical. DirectML remains a fallback.
+          Remove-Item (Join-Path $stage "*.lib") -ErrorAction SilentlyContinue
+          foreach ($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
+            if (Test-Path (Join-Path $stage $lib)) { continue }
+            $found = Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse |
+              Where-Object { $_.DirectoryName -notmatch "Debug" } | Select-Object -First 1
+            if ($found) { Copy-Item $found.FullName $stage -Force }
+          }
+          if (-not (Test-Path (Join-Path $stage "openvino_intel_gpu_plugin.dll"))) {
+            throw "GPU plugin missing from staged application"
+          }
+          if (-not (Test-Path (Join-Path $stage "openvino_onnx_frontend.dll"))) {
+            throw "ONNX frontend missing from staged application"
+          }
+          @"
+          CSAssist V3.1.16 - Windows 11 x64
+          Extract the complete package and keep each EXE beside its required DLL files.
+          Default 180 FPS option with GPU auto-throttling off means unpaced legacy dispatch. GPU remote input is selectable for WGC/DXGI with OpenVINO FP32; startup verifies D3D11 resource identity and two-pattern GPU bridge freshness with same-input HOST/GPU inference. Normal sessions use GPU-to-GPU copies without deep diagnostic readback; each request has a private OpenCL queue and waits on its release event. The host wait is still blocking. B580 validation is pending. Failed remote validation falls back to OpenVINO GPU host input. Auto GPU synchronization prefers fence events, and DXGI auto prefers DuplicateOutput1 BGRA8. Preview and reticle features may use independent CPU readback. Physical motion mask is opt-in and uses the MAKCU text lock API with readback; firmware API v2 auto-release is enabled only when advertised. Crosshair tracking runs independently and falls back to ROI center when unseen. See V3.1.16-Guide.md for MAKCU serial response framing and diagnostics; V3.1.12-Guide.md documents the prior GPU binding experiment. Trajectory JSON, playback scaling, two-button cancellation, GPU Remote diagnostic A/B and shared-output limitations. Run Host\\Run_GPU_Remote_Diagnostic.bat for sampled D3D11 input readback, GPU bridge device input validation and same-input HOST/GPU inference comparison. Remote input is rejected and OpenVINO GPU HOST input is retained if startup checks fail. INT8 tools are optional advanced features.
+          The private ONNX model is not bundled. Copy your ONNX model beside Host\\WGCMonitorROI.exe or browse to it in the Host GUI.
+          Start with CSAssist.exe (new WPF desktop app); legacy Host GUI remains available. The GUI supports model selection, OpenVINO/DirectML selection, ROI size selection, and seven model classes (BODY, HEAD, TEAMMATE, AI, TOOL, DOWN, FYB), each with an optional custom global toggle hotkey.
+          PID, per-class participation/priority/box-relative X/Y/confidence and per-class hotkeys, ROI, HSV/RGB crosshair settings and idle/active inference FPS caps can be edited while inference is running. Click 实时应用参数; runtime_params.ini applies validated settings without restarting inference. Category hotkeys toggle target-selection eligibility only; YOLO inference remains active.
+          Model path, model-size profile, inference backend, OpenVINO queue priority/throttle and Request count are startup settings. OpenVINO defaults to MEDIUM queue priority and MEDIUM throttle hint; unsupported driver properties fall back to runtime defaults. Model input is fixed FP32 [1,3,S,S], S=256/320/416/512/640, output [1,N,6]. Class IDs must match the seven labels above.
+          Model input profiles are restricted to 256, 320, 416, 512, or 640. The GUI checks the selected profile against the fixed ONNX input shape; ROI is a separate capture-crop setting. Use a matching ONNX export for each profile.
+          Crosshair tracking is OFF by default. The GUI supports sampled HSV with a configurable sampling hotkey (default F8), manual HSV range and manual RGB tolerance. The sampling hotkey remains available with device output disarmed and can be changed live. Confirm CrosshairConfigured=1 and CrosshairFound=1 in logs before relying on it. If tracking is not found, output remains fail-closed.
+          For dual-PC UDP mode, configure the receiver IPv4/port and run Receiver\\Run_Receiver_GUI.bat on the secondary PC. For direct MAKCU mode, select the USB2 COM port and test the device before enabling output. Do not run the secondary receiver in direct mode.
+          Logs are written to Host\\logs\\perf_*.txt. Review WGCFrame/s, Inference/s, InferenceCapFPS, InferenceRateSkipped, InferenceP95, InferEndAge, CrosshairFound, CrosshairPixels, TargetFound, and MAKCU write/expiry counters after each test.
+          Keep your V1.39.0 package for rollback. The model and personal device configuration are not included in this package.
+          "@ | Set-Content -Path (Join-Path $stage "README_FIRST.txt") -Encoding UTF8
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch poll --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Poll3_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event2_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 1
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event1_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3 --no-preview
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_NoPreview_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend openvino --ov-requests 2 --dispatch event --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Monitor_Event3_2Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture window --window-process DeltaForceClient-Win64-Shipping.exe --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_Window_Event3_1Req.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --list-windows
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_ListWindows.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          echo V1.20 global RMB assist: EVENT + 2 WGC buffers + OpenVINO GPU + 1 request.
+          WGCMonitorROI.exe --capture monitor --roi 416 --backend openvino --ov-requests 1 --dispatch event --wgc-buffers 2 --assist-arm --udp-ip 192.168.77.2 --udp-port 46792 --pid-max 0 --pid-smooth 0.45 --aim-head-enabled 1 --aim-body-enabled 1 --aim-head-priority 1 --aim-body-priority 2
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_CS16_RawInput_RMB.bat") -Encoding ASCII
+          @"
+          @echo off
+          cd /d "%~dp0"
+          WGCMonitorROI.exe --capture monitor --backend directml --dml-queue normal --dispatch poll --wgc-buffers 3
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_Monitor_Poll3.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Read-only DirectML A/B: ROI=256, model=256, EVENT, 2 WGC buffers, no preview, no device output.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend directml --dml-queue normal --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_DirectML_256_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to the 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Read-only OpenVINO baseline: ROI=256, model=256, EVENT, 2 WGC buffers, no preview, no device output.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to the 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo WGC cadence A/B: 1 ms requested minimum interval; this is not a forced capture FPS.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 1 --no-preview --fixed-read-only
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_WGC1ms_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Fixed read-only OpenVINO FP16 input comparison.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp16 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_FP16_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Read-only capture wake comparison, FP32, 4ms WGC.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only --readback-wake
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_ReadbackWake_ReadOnly.bat") -Encoding ASCII
+          @"
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set /p MODEL=Enter the full path to your 256x256 ONNX model:
+          if not exist "%MODEL%" (
+            echo Model file not found.
+            pause
+            exit /b 1
+          )
+          echo Fixed read-only native OpenVINO host tensor comparison.
+          WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
+          pause
+          "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
+      - name: Stage V3.1.16 desktop and source archive
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "package"
+          $hostStage = Join-Path $stage "Host"
+          $receiverStage = Join-Path $stage "Receiver"
+          New-Item -ItemType Directory -Force -Path $hostStage,$receiverStage | Out-Null
+          # The root package contains the built EXE, DLLs and legacy test launchers.
+          # Copy those runtime files beside the host GUI so its relative paths resolve.
+          Get-ChildItem $stage -File | Copy-Item -Destination $hostStage -Force
+          Remove-Item (Join-Path $hostStage "pid_udp_tests.exe") -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $hostStage "crosshair_tracker_tests.exe") -ErrorAction SilentlyContinue
+          Copy-Item "Host\*" $hostStage -Recurse -Force
+          Copy-Item "Receiver\*" $receiverStage -Recurse -Force
+          Copy-Item "desktop-out\*" $stage -Force
+          Copy-Item "Tools" $stage -Recurse -Force
+          Copy-Item "V1.39.0-Guide.md" $stage -Force
+          Copy-Item "V1.43.1-Guide.md","V1.47.2-Guide.md","V1.47.3-Guide.md","V1.47.4-Guide.md","V1.47.5-Guide.md","V1.47.6-Guide.md","V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.9-Guide.md","V3.1.10-Guide.md","V3.1.11-Guide.md","V3.1.12-Guide.md","V3.1.15-Guide.md","V3.1.16-Guide.md" $stage -Force
+          if (-not (Test-Path (Join-Path $stage "CSAssist.exe"))) { throw "Missing desktop EXE" }
+          # Host keeps its own runtime files; root is the desktop launcher only.
+          Get-ChildItem $stage -File | Where-Object { $_.Extension -in @('.dll','.lib') -or $_.Name -eq 'WGCMonitorROI.exe' -or $_.Name -eq 'cache.json' -or $_.Name -like 'Run_*.bat' } | Remove-Item -Force
+          # Parse-check both PowerShell UIs before publishing the artifact.
+          foreach($scriptPath in @("Host\MainConsole.ps1","Host\Run_Admin.ps1","Host\Test-GpuInput.ps1","Receiver\ReceiverConsole.ps1")) {
+            $tokens=$null; $parseErrors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $env:GITHUB_WORKSPACE $scriptPath),[ref]$tokens,[ref]$parseErrors) | Out-Null
+            if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
+          }
+          # Keep the complete buildable source and GUI scripts in a separate archive.
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V3.1.16-Source"
+          New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
+          Copy-Item "src" $sourceRoot -Recurse -Force
+          Copy-Item "tests" $sourceRoot -Recurse -Force
+          Copy-Item "Tools" $sourceRoot -Recurse -Force
+          Copy-Item "test_shims" $sourceRoot -Recurse -Force
+          Copy-Item "docs" $sourceRoot -Recurse -Force
+          Copy-Item "Host" $sourceRoot -Recurse -Force
+          Copy-Item "Receiver" $sourceRoot -Recurse -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot "Desktop") | Out-Null
+          Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
+          Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
+          Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
+          Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.9-Guide.md","V3.1.10-Guide.md","V3.1.11-Guide.md","V3.1.12-Guide.md","V3.1.15-Guide.md","V3.1.16-Guide.md" $sourceRoot -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
+          Copy-Item ".github\workflows\v3.1.16-build.yml" (Join-Path $sourceRoot ".github\workflows\v3.1.16-build.yml") -Force
+          $buildInfo = "version=3.1.16`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
+          Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.16-Source.zip"
+          if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($sourceRoot,$sourceZip,[System.IO.Compression.CompressionLevel]::Optimal,$false)
+          if (-not (Test-Path -LiteralPath $sourceZip)) { throw "Source archive creation failed" }
+          Write-Host "Staged Host + Receiver and source archive: $sourceZip"
+      - name: Package V3.1.16 Windows application archive
+        shell: pwsh
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V3.1.16-Complete-Build.zip') -Force
+      - name: Publish V3.1.16 MAKCU serial response framing release
+        if: github.ref == 'refs/heads/fix/v3.1.16-serial-response-framing'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.1.16-serial-framing-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: CSAssist V3.1.16 MAKCU Serial Response Framing Fix
+          draft: false
+          prerelease: true
+          files: |
+            CSAssist-V3.1.16-Complete-Build.zip
+            CSAssist-V3.1.16-Source.zip
+          fail_on_unmatched_files: true
+
+  quantization-test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline PTQ tool dependencies
+        run: python -m pip install -r Tools/requirements.txt
+      - name: Synthetic NNCF calibration and serialization regression
+        run: python Tools/quantize_int8.py --self-test-ptq
