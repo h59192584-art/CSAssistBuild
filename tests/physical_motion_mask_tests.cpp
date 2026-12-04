@@ -9,6 +9,15 @@
 int main(){
     using G=PhysicalMotionGate;using namespace std::chrono_literals;
     G g;const auto t=G::Clock::time_point(1s);
+    // Enabling the mask feature must not disable normal movement when the
+    // two-button physical-mask chord is not held.
+    assert(G::mayWriteMove(false,false,false,false));
+    assert(G::mayWriteMove(true,false,false,false));
+    assert(G::mayWriteMove(true,false,true,false));
+    assert(G::mayWriteMove(true,true,true,true));
+    assert(!G::mayWriteMove(true,true,false,false));
+    assert(!G::mayWriteMove(true,true,true,false));
+
     assert(!g.desired(t,true,true,false,false));
     g.publish(true,t);
     assert(!g.desired(t,false,true,false,false));
