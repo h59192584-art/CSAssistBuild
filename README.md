@@ -1,6 +1,6 @@
 # CSAssist V3.1.16 — MAKCU serial response framing fix
 
-V3.1.16 fixes stale/repeated prompt handling in the MAKCU text protocol. Query parsing accepts values surrounded by repeated `>>>` prompts, mutating commands are serialized and drained before the next command, and query reads wait for the complete response tail. This addresses the V3.1.15 log pattern `>>> >>> 0` being misread as an unavailable axis-lock state.
+V3.1.16 fixes stale/repeated prompt handling in the MAKCU text protocol. Query parsing accepts values surrounded by repeated `>>>` prompts, mask setters are serialized as a batch and drained before readback, single setters drain their responses, and query reads wait for the complete response tail. This addresses the V3.1.15 log pattern `>>> >>> 0` being misread as an unavailable axis-lock state.
 
 See [V3.1.16 guide](V3.1.16-Guide.md). Windows build and parser regression tests do not replace MAKCU hardware validation. The earlier Windows `0xC0000409` Fail Fast exit is a separate issue requiring its matching Windows crash event if it recurs.
 
