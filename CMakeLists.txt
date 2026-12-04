@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 3.1.13 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 3.1.14 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -45,6 +45,7 @@ add_executable(WGCMonitorROI
   src/runtime_config.h
   src/resource_governor.h
   src/makcu_serial.h
+  src/makcu_text_protocol.h
   src/latency_stats.h
   src/yolo_detector.h
   src/preprocess.h
@@ -137,6 +138,11 @@ add_test(NAME capture_geometry COMMAND capture_geometry_tests)
 add_executable(physical_motion_mask_tests tests/physical_motion_mask_tests.cpp)
 target_compile_features(physical_motion_mask_tests PRIVATE cxx_std_20)
 add_test(NAME physical_motion_mask_gate COMMAND physical_motion_mask_tests)
+
+# MAKCU text prompt/scalar parser regression (echo on/off and delayed text residue).
+add_executable(makcu_text_protocol_tests tests/makcu_text_protocol_tests.cpp src/makcu_text_protocol.h)
+target_compile_features(makcu_text_protocol_tests PRIVATE cxx_std_20)
+add_test(NAME makcu_text_protocol_parser COMMAND makcu_text_protocol_tests)
 
 # Portable split/shared async notification regression.
 find_package(Threads REQUIRED)
