@@ -1,10 +1,16 @@
 #pragma once
+#include <array>
 #include <charconv>
 #include <optional>
 #include <string_view>
 #include <system_error>
 
 namespace MakcuTextProtocol {
+inline std::array<std::string_view,3> physicalMaskCommands(bool enabled) noexcept {
+    if(enabled)return {"km.move_mask(1,1,1,1)","km.lock_mx(1)","km.lock_my(1)"};
+    // Match the known-good release sequence: unlock both axes, then clear move mask.
+    return {"km.lock_mx(0)","km.lock_my(0)","km.move_mask(0,0,0,0)"};
+}
 inline bool hasPrompt(std::string_view response) noexcept {
     return response.find(">>>") != std::string_view::npos;
 }
