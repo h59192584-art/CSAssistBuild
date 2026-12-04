@@ -561,10 +561,10 @@ public:
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
             throw std::runtime_error("MAKCU baud must be auto, 4000000 or 115200");
+        const bool commandMode=manualConnect||maskEnabled_;
         // The known direct-command connection is 115200 baud. Probe it first
         // in manual/mask mode; keep 4M-first only for identity-based legacy mode.
         const uint32_t rates[2]={commandMode?115200u:4000000u,commandMode?4000000u:115200u};
-        const bool commandMode=manualConnect||maskEnabled_;
         bool connected=false;
         for(uint32_t rate:rates) {
             if(baud!=0 && baud!=rate)continue;
@@ -575,7 +575,7 @@ public:
                     connected=true;
                     break;
                 }
-                std::wcerr<<L"[MAKCU SERIAL] no usable text command API on port="<<portName_
+                std::wcerr<<L"[MAKCU SERIAL] direct command write setup failed on port="<<portName_
                          <<L" baud="<<rate<<std::endl;
             } else {
                 const std::string reply=queryVersion();
@@ -596,14 +596,13 @@ public:
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
         }
         if(!connected) {
-            const std::string mode=commandMode?"manual text command probe":"identity probe";
-            throw std::runtime_error("MAKCU "+mode+" failed. Check USB2 COM port, baud and firmware command interface. No movement commands were sent.");
+            const std::string mode=commandMode?"manual direct-command connection":"identity probe";
+            throw std::runtime_error("MAKCU "+mode+" failed. Check the COM port and configured baud. No mouse movement commands were sent.");
         }
         if(maskEnabled_&&!setupPhysicalMask()) {
-            (void)sendTextCommand("km.lock_mx(0)");
-            (void)sendTextCommand("km.lock_my(0)");
+            (void)writeMask(false);
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("Physical motion mask unavailable: text axis-lock commands could not be verified.");
+            throw std::runtime_error("Physical motion mask unavailable: direct XY release/initialization command batch could not be written.");
         }
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
         catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
