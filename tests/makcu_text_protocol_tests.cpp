@@ -11,6 +11,12 @@ int main(){
     assert(hasPrompt("0\r\n>>> "));
     assert(!hasPrompt("km.ec"));
     assert(parseScalarReply("km.echo()\r\n1\r\n>>> ")==1);
+    assert(parseScalarReply("km.echo(0)\r\n>>> ")==0);
+    assert(parseScalarReply("km.echo(1)\r\n>>> ")==1);
+    assert(parseScalarReply("km.lock_mx(1)\r\n>>> ")==1);
+    assert(parseScalarReply("km.lock_my(0)\r\n>>> ")==0);
+    assert(parseScalarReply("km.api_version(2)\r\n>>> ")==2);
+    assert(parseScalarReply("km.echo()\r\nkm.echo(0)\r\n>>> ")==0);
     assert(parseScalarReply("1\r\n>>> ")==1);
     assert(parseScalarReply("km.lock_mx()\r\n0\r\n>>> ")==0);
     assert(parseScalarReply("250\r\n>>> ")==250);
