@@ -31,8 +31,9 @@ private:
     bool blocked_=false; // single serial worker only
 };
 
- // Host-side conservative lease tracking. Ordinary data writes must never
- // renew this clock; only explicit successful mask/lease/heartbeat commands do.
+ // Host-side deadline guard used only after firmware API v2 autorelease has
+ // been configured and read back. It does not itself release device state;
+ // the firmware lease is the crash-recovery mechanism on API v2.
 class PhysicalMaskLease {
 public:
     using Clock=std::chrono::steady_clock;
