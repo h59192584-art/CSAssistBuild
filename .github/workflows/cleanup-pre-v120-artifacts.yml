@@ -1,0 +1,49 @@
+name: One-time cleanup of authorized pre-V1.20 artifacts
+on:
+  push:
+    branches: [maintenance/cleanup-pre-v1.20-artifacts]
+    paths: [.github/workflows/cleanup-pre-v120-artifacts.yml]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cleanup:
+    if: github.repository == 'h59192584-art/CSAssistBuild'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate exact artifact allowlist and delete only old builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ids=(14940596858 14925988139 14922481914 14921227987 14920799032 14919377933 14917406130 14916523055 14913340442 14912946448 14911739256 14908866110 14908416768 14908048741 14907927032 14907228522 14906300240 14904644745 14850125380 14849061097 14848332299 14848143923 14847825667 14847580961 14846648475 14845926878 14845364470 14845280095 14844835888 14844760631 14842615916 14842615493 14841742960 14841568018 14841543165 14841537864 14841070042 14839930369 14839211605 14839191157 14838359073 14837545113 14837479382 14837420740 14837209709 14837095460)
+          declare -a checked=()
+          for id in "${ids[@]}"; do
+            if ! item=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" 2>/tmp/artifact-error); then
+              if grep -q 'HTTP 404' /tmp/artifact-error; then
+                echo "Already absent: $id"
+                continue
+              fi
+              cat /tmp/artifact-error >&2
+              exit 1
+            fi
+            name=$(jq -r '.name' <<< "$item")
+            if [[ ! "$name" =~ ^WGCMonitorROI-.*V1\.([0-9]+)(\.[0-9]+)?(-|$) ]] && [[ ! "$name" =~ ^WGCMonitorROI-V1\.([0-9]+)(\.[0-9]+)?(-|$) ]]; then
+              echo "Unexpected artifact name for $id; refusing deletion" >&2
+              exit 1
+            fi
+            minor=${BASH_REMATCH[1]}
+            if (( 10#$minor >= 20 )); then
+              echo "Protected version: $name" >&2
+              exit 1
+            fi
+            echo "Validated $id $name"
+            checked+=("$id")
+          done
+          for id in "${checked[@]}"; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
+            echo "Deleted $id"
+          done
+          echo "Deleted ${#checked[@]} artifacts. No releases, source files or version branches were deleted."
