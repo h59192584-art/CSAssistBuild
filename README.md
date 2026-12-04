@@ -1,4 +1,9 @@
-# CSAssist V3.1.15 — MAKCU parser and non-device fallback fix
+# CSAssist V3.1.16 — MAKCU serial response framing fix
+
+V3.1.16 fixes stale/repeated prompt handling in the MAKCU text protocol. Query parsing accepts values surrounded by repeated `>>>` prompts, mutating commands are serialized and drained before the next command, and query reads wait for the complete response tail. This addresses the V3.1.15 log pattern `>>> >>> 0` being misread as an unavailable axis-lock state.
+
+See [V3.1.16 guide](V3.1.16-Guide.md). Windows build and parser regression tests do not replace MAKCU hardware validation. The earlier Windows `0xC0000409` Fail Fast exit is a separate issue requiring its matching Windows crash event if it recurs.
+
 
 V3.1.15 fixes the MAKCU text query parser to accept named scalar replies such as `km.echo(0)` and keeps inference, preview, crosshair sampling and global hotkeys active if device output initialization fails. The trajectory snapshot is retained, but playback is skipped until output is available. Physical XY masking uses `km.move_mask(left,right,down,up)` with `km.lock_mx/my` readback.
 
