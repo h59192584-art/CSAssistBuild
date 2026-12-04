@@ -440,24 +440,37 @@ jobs:
           draft: false
           prerelease: true
           files: |
-            CSAssist-V3.1.12-Complete-Build.zip
-            CSAssist-V3.1.12-Source.zip
+            CSAssist-V3.1.13-Complete-Build.zip
+            CSAssist-V3.1.13-Source.zip
+          fail_on_unmatched_files: true
+      - name: Publish V3.1.13 MAKCU serial timeout fix release
+        if: github.ref == 'refs/heads/fix/v3.1.13-makcu-serial-timeout'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3.1.13-makcu-fix-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: CSAssist V3.1.13 MAKCU Serial Fix
+          draft: false
+          prerelease: true
+          files: |
+            CSAssist-V3.1.13-Complete-Build.zip
+            CSAssist-V3.1.13-Source.zip
           fail_on_unmatched_files: true
       - name: Upload Windows application
-        if: github.ref != 'refs/heads/v3.1.12-fix'
+        if: github.ref != 'refs/heads/v3.1.12-fix' && github.ref != 'refs/heads/fix/v3.1.13-makcu-serial-timeout'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.12-Complete-Build
+          name: CSAssist-V3.1.13-Complete-Build
           path: package/*
           if-no-files-found: error
-      - name: Upload V3.1.12 source archive
+      - name: Upload V3.1.13 source archive
         if: github.ref != 'refs/heads/v3.1.12-fix'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: CSAssist-V3.1.12-Source
-          path: CSAssist-V3.1.12-Source.zip
+          name: CSAssist-V3.1.13-Source
+          path: CSAssist-V3.1.13-Source.zip
           if-no-files-found: error
 
   quantization-test:
