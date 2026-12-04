@@ -1,10 +1,10 @@
-# CSAssist V3.1.16 — MAKCU serial response framing fix
+# CSAssist V3.1.17 — direct MAKCU command path and serial worker containment
 
-V3.1.16 fixes stale/repeated prompt handling in the MAKCU text protocol. Query parsing accepts values surrounded by repeated `>>>` prompts, mask setters are serialized as a batch and drained before readback, single setters drain their responses, and query reads wait for the complete response tail. This addresses the V3.1.15 log pattern `>>> >>> 0` being misread as an unavailable axis-lock state.
+V3.1.17 corrects the V3.1.16 implementation mismatch: the physical-motion-mask path now sends the known MAKCU commands directly, without querying device identity, km.echo(), km.api_version(), or X/Y lock scalar readback. In manual/mask mode, automatic baud selection tries 115200 first. Mask enable sends km.move_mask(1,1,1,1), km.lock_mx(1), and km.lock_my(1); release sends km.lock_mx(0), km.lock_my(0), and km.move_mask(0,0,0,0).
 
-See [V3.1.16 guide](V3.1.16-Guide.md). Windows build and parser regression tests do not replace MAKCU hardware validation. The earlier Windows `0xC0000409` Fail Fast exit is a separate issue requiring its matching Windows crash event if it recurs.
+The MAKCU serial worker now has an exception boundary so a C++ exception escaping that thread is logged locally and triggers a best-effort mask release rather than immediately escaping through std::terminate. This is a defensive fix for one possible native fail-fast path, not proof that every cause of Windows 0xC0000409 has been eliminated. The serial log will identify a caught worker exception if that thread is responsible.
 
-
+Direct command writes and host-side regression tests do not prove the device accepted or applied the mask. This branch still requires hardware validation on the user's MAKCU. See [V3.1.17 guide](V3.1.17-Guide.md).
 V3.1.15 fixes the MAKCU text query parser to accept named scalar replies such as `km.echo(0)` and keeps inference, preview, crosshair sampling and global hotkeys active if device output initialization fails. The trajectory snapshot is retained, but playback is skipped until output is available. Physical XY masking uses `km.move_mask(left,right,down,up)` with `km.lock_mx/my` readback.
 
 See [V3.1.15 guide](V3.1.15-Guide.md). Compile and parser tests do not replace MAKCU hardware validation. The previously observed Windows `0xC0000409` Fail Fast exit remains a separate crash to diagnose if it recurs.
