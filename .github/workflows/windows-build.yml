@@ -462,7 +462,7 @@ jobs:
         with:
           tag_name: v3.1.18-restore-normal-output-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: CSAssist V3.1.18 MAKCU Direct Command Fix
+          name: CSAssist V3.1.18 Restore Normal Output + MAKCU Mask
           draft: false
           prerelease: true
           files: |
