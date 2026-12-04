@@ -1,7 +1,7 @@
 name: Build Windows YOLO26s EXE
 on:
   push:
-    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v3.1.12-fix, fix/v3.1.13-makcu-serial-timeout, fix/v3.1.18-restore-normal-output]
+    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v3.1.12-fix, fix/v3.1.13-makcu-serial-timeout, fix/v3.1.17-makcu-direct-command, fix/v3.1.18-restore-normal-output]
   workflow_dispatch:
 permissions:
   contents: write
