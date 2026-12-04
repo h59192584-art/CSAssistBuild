@@ -46,7 +46,7 @@ namespace CSAssist.Desktop {
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
    Title="CSAssist 3.1.15 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
-   header.Children.Add(new TextBlock{Text="CSAssist  3.1.12",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
+   header.Children.Add(new TextBlock{Text="CSAssist  3.1.15",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
    status=new TextBlock{Text="就绪",TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0),MaxWidth=260};header.Children.Add(status);
    var footer=new TextBlock{Text="F5 启动 / F6 停止 / Ctrl+S 保存  ·  类别快捷键可即时切换目标类别；标有 实时 的参数可热更新",Margin=new Thickness(16,8,16,8),TextWrapping=TextWrapping.Wrap};DockPanel.SetDock(footer,Dock.Bottom);shell.Children.Add(footer);shell.Children.Add(tabs);
