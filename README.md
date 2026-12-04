@@ -1,3 +1,7 @@
+# CSAssist V3.1.4 — independent physical X/Y mask candidate (3.1.2 base)
+
+See [V3.1.4 XY guide](V3.1.4-XY-Guide.md). Existing V3.1.4 release is unchanged. Windows CI and hardware acceptance are separate.
+
 # CSAssist V3.1.2 — integrated capture and opt-in physical motion mask
 
 Based on V3.1.1 and V2.5.1. See [V3.1.2 guide](V3.1.2-Guide.md). GPU input experiments remain read-only; physical motion mask is disabled by default and requires compatible firmware. Windows build and real-device testing are separate.

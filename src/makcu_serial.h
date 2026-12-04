@@ -26,15 +26,20 @@
 
 struct WrittenMoveRecord { std::chrono::steady_clock::time_point at; int dx,dy; };
 #ifdef _WIN32
+class PhysicalMaskSetupError : public std::runtime_error { public: using std::runtime_error::runtime_error; };
 class MakcuSerialSender {
     HANDLE port_=INVALID_HANDLE_VALUE;
     std::wstring portName_;
     uint32_t baud_=0;
     const unsigned pidRateHz_;
     const bool maskEnabled_;
+    const unsigned maskAxes_;
+    const int maskKey_,maskModifiers_;
+    MaskHotkeyToggle maskToggle_;
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
-    bool maskActive_=false,maskChordWasBoth_=false;
+    unsigned maskActive_=0;
+    bool maskChordWasBoth_=false;
     HWND maskChordWindow_=nullptr;
     std::chrono::steady_clock::time_point lastLeaseWrite_{};
     static constexpr uint32_t maskLeaseMs_=250;
@@ -138,31 +143,34 @@ class MakcuSerialSender {
         if(!readExact(reply.data(),static_cast<DWORD>(reply.size())))return {};
         return reply;
     }
-    bool verifyMask(bool enabled) {
+    bool verifyMask(unsigned axes) {
         const auto reply=binaryQuery(0x56,{});
-        if(reply.size()!=40)return false;
+        if(reply.size()!=40){std::cerr<<"[INPUT MASK] warning: snapshot unavailable, bytes="<<reply.size()<<std::endl;return false;}
         const auto locks=static_cast<uint16_t>(reply[1]|(static_cast<uint16_t>(reply[2])<<8));
-        return enabled?PhysicalMotionGate::axesMasked(locks):PhysicalMotionGate::axesClear(locks);
+        if(!PhysicalMotionGate::axesMatch(locks,axes)){std::cerr<<"[INPUT MASK] warning: axis mismatch, expected="<<axes<<" locks="<<locks<<std::endl;return false;}
+        return true;
     }
-    bool writeMask(bool enabled) {
-        static constexpr char on[]="km.move_mask(1,1,1,1)\r\n";
-        static constexpr char off[]="km.move_mask(0,0,0,0)\r\n";
-        if(!writeAll(enabled?on:off,static_cast<DWORD>(enabled?sizeof(on)-1:sizeof(off)-1)))return false;
+    bool writeMask(unsigned axes) {
+        if(axes>PhysicalMotionGate::XY)return false;
+        const unsigned char x=(axes&PhysicalMotionGate::X)?1:0,y=(axes&PhysicalMotionGate::Y)?1:0;
+        const unsigned char cmd[]={0xde,0xad,4,0,0x16,x,x,y,y};
+        if(!writeAll(reinterpret_cast<const char*>(cmd),static_cast<DWORD>(sizeof(cmd)))){std::cerr<<"[INPUT MASK] warning: mask command write failed"<<std::endl;return false;}
         lastLeaseWrite_=std::chrono::steady_clock::now();
-        if(!verifyMask(enabled))return false;
-        maskActive_=enabled;
-        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")<<" (device snapshot confirmed)"<<std::endl;
+        if(!verifyMask(axes))return false;
+        maskActive_=axes;
+        std::cout<<"[INPUT MASK] confirmed X="<<int(x)<<" Y="<<int(y)<<std::endl;
         return true;
     }
     bool setupMaskLease() {
         // Require a firmware that explicitly confirms full-scope expiry clears
         // physical masks. Older button-only auto-release is insufficient.
         const auto before=binaryQuery(0x6e,{1});
-        if(before.size()!=5||before[0]||before[1]||before[2]||before[3]||before[4]||!verifyMask(false))return false;
+        if(before.size()!=5||before[0]||before[1]||before[2]||before[3]||before[4]){std::cerr<<"[INPUT MASK] warning: firmware full-scope lease baseline unavailable or already active; reply bytes="<<before.size()<<std::endl;return false;}
+        if(!verifyMask(0)){std::cerr<<"[INPUT MASK] warning: initial XY released snapshot not verified"<<std::endl;return false;}
         const auto reply=binaryQuery(0x6e,{static_cast<unsigned char>(maskLeaseMs_),0,0,0,1});
-        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1)return false;
+        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1){std::cerr<<"[INPUT MASK] warning: firmware did not confirm full-scope lease; reply bytes="<<reply.size()<<std::endl;return false;}
         lastLeaseWrite_=std::chrono::steady_clock::now();
-        return writeMask(false);
+        if(!writeMask(0)){std::cerr<<"[INPUT MASK] warning: initial XY release command not confirmed; stopping serial writes"<<std::endl;return false;}return true;
     }
     bool serviceMask() {
         const auto now=std::chrono::steady_clock::now();
@@ -171,13 +179,19 @@ class MakcuSerialSender {
         if(both&&!maskChordWasBoth_)maskChordWindow_=fg;
         maskChordWasBoth_=both;
         const bool emergency=(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
-        const bool desired=maskGate_.desired(now,!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_);
+        if(maskKey_){
+            const int modifiers=((GetAsyncKeyState(VK_CONTROL)&0x8000)?1:0)|
+                ((GetAsyncKeyState(VK_SHIFT)&0x8000)?2:0)|((GetAsyncKeyState(VK_MENU)&0x8000)?4:0);
+            if(maskToggle_.sample((GetAsyncKeyState(maskKey_)&0x8000)!=0,modifiers==maskModifiers_))
+                std::cout<<"[INPUT MASK] toggle "<<(maskToggle_.enabled()?"ON":"OFF")<<std::endl;
+        }
+        const unsigned desired=maskGate_.desired(now,maskToggle_.enabled()&&!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_)?maskAxes_:0u;
         // If a masked worker stalled for a complete lease, do not re-arm.
-        if(maskActive_&&now-lastLeaseWrite_>=std::chrono::milliseconds(maskLeaseMs_))return false;
+        if(maskActive_&&now-lastLeaseWrite_>=std::chrono::milliseconds(maskLeaseMs_)){std::cerr<<"[INPUT MASK] warning: lease deadline missed"<<std::endl;return false;}
         if(desired!=maskActive_&&!writeMask(desired))return false;
         if(now-lastLeaseWrite_>=std::chrono::milliseconds(80)){
             static constexpr char beat[]="km.heartbeat()\r\n";
-            if(!writeAll(beat,static_cast<DWORD>(sizeof(beat)-1)))return false;
+            if(!writeAll(beat,static_cast<DWORD>(sizeof(beat)-1))){std::cerr<<"[INPUT MASK] warning: heartbeat failed"<<std::endl;return false;}
             lastLeaseWrite_=std::chrono::steady_clock::now();
         }
         return true;
@@ -185,13 +199,13 @@ class MakcuSerialSender {
     void finishMask() {
         // If verification fails, stop sending commands and leave the device
         // lease enabled. It will expire rather than being renewed by moves.
-        if(!writeMask(false)){
-            std::cerr<<"[INPUT MASK] release unconfirmed; stopping serial writes for firmware lease expiry"<<std::endl;
+        if(!writeMask(0)){
+            std::cerr<<"[INPUT MASK] warning: release unconfirmed; stopping serial writes for firmware lease expiry"<<std::endl;
             return;
         }
         const auto reply=binaryQuery(0x6e,{0,0,0,0,1});
         if(reply.size()!=5||reply[0]||reply[1]||reply[2]||reply[3])
-            std::cerr<<"[INPUT MASK] lease disable unconfirmed; physical XY already released"<<std::endl;
+            std::cerr<<"[INPUT MASK] warning: lease disable unconfirmed; physical XY already released"<<std::endl;
     }
     std::string queryVersion() {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
@@ -259,6 +273,8 @@ class MakcuSerialSender {
             // Service even when no movement is pending: a lost target, released
             // button, focus change or stopped inference must release the mouse.
             if(maskEnabled_&&!serviceMask()){
+                outputGate_.setArmed(false);
+                std::cerr<<"[INPUT MASK] output disabled: mask service failure; releasing axes"<<std::endl;
                 failed_.store(true,std::memory_order_release);writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 cv_.notify_all();break;
             }
@@ -292,6 +308,8 @@ class MakcuSerialSender {
             const auto writeStarted=std::chrono::steady_clock::now();
             if(havePid)pidRate.markWriteStart(writeStarted);
             if(n<=0||!writeAll(cmd,(DWORD)n)) {
+                outputGate_.setArmed(false);
+                std::cerr<<"[OUTPUT] output disabled: serial write failure"<<std::endl;
                 failed_.store(true,std::memory_order_release);
                 writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 cv_.notify_all();
@@ -336,8 +354,9 @@ class MakcuSerialSender {
 
 public:
     // baud=0 probes current supported rates; explicit values are 4000000 or 115200.
-    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,bool maskEnabled=false)
-        : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskEnabled) {
+    explicit MakcuSerialSender(const std::string& portName,uint32_t baud=0,unsigned pidRateHz=100,unsigned maskAxes=0,int maskKey=0,int maskModifiers=0)
+        : portName_(widen(portName)),pidRateHz_(pidRateHz),maskEnabled_(maskAxes!=0),maskAxes_(maskAxes),maskKey_(maskKey),maskModifiers_(maskModifiers),maskToggle_(maskAxes!=0) {
+        if(maskAxes>PhysicalMotionGate::XY)throw std::invalid_argument("Invalid physical axis mask");
         if(!FixedOutputRate::supported(pidRateHz_))throw std::invalid_argument("Output rate must be 100 or 1000 Hz");
         if(portName_.empty()) throw std::runtime_error("MAKCU COM port is empty");
         if(baud!=0 && baud!=4000000 && baud!=115200)
@@ -366,8 +385,9 @@ public:
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         if(maskEnabled_&&!setupMaskLease()){
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
+            throw PhysicalMaskSetupError("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified.");
         }
+        if(maskEnabled_)std::cout<<"[INPUT MASK] initial "<<(maskToggle_.enabled()?"ON":"OFF")<<" | toggle VK="<<maskKey_<<" modifiers="<<maskModifiers_<<std::endl;
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
         catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
     }
@@ -499,7 +519,7 @@ public:
 #else
 class MakcuSerialSender {
 public:
-    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,bool=false) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
+    explicit MakcuSerialSender(const std::string&,uint32_t=0,unsigned=100,unsigned=0,int=0,int=0) { throw std::runtime_error("MAKCU serial output is available only on Windows."); }
     void setArmed(bool) {}
     void shutdownPhysicalMask() noexcept {}
     void publishPhysicalObservation(bool,std::chrono::steady_clock::time_point) noexcept {}
