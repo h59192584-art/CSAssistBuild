@@ -265,7 +265,7 @@ class MakcuSerialSender {
                  <<" (text command readback confirmed)"<<std::endl;
         return true;
     }
-    bool setupMaskLease() {
+    bool setupPhysicalMask() {
         // Start from a verified clear state. The binary 0x6e command is NOT a
         // physical-mask lease on older firmware; it is km.autorelease for
         // injected mouse buttons. API v2 (V4.131+) additionally clears locks.
@@ -578,7 +578,7 @@ public:
             const std::string mode=commandMode?"manual text command probe":"identity probe";
             throw std::runtime_error("MAKCU "+mode+" failed. Check USB2 COM port, baud and firmware command interface. No movement commands were sent.");
         }
-        if(maskEnabled_&&!setupMaskLease()) {
+        if(maskEnabled_&&!setupPhysicalMask()) {
             (void)writeTextCommand("km.lock_mx(0)");
             (void)writeTextCommand("km.lock_my(0)");
             CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
