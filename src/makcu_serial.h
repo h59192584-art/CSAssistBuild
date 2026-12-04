@@ -40,9 +40,6 @@ class MakcuSerialSender {
     std::atomic<bool> maskShuttingDown_{false};
     bool maskActive_=false,maskChordWasBoth_=false;
     HWND maskChordWindow_=nullptr;
-    PhysicalMaskLease maskLease_;
-    bool maskAutoreleaseSupported_=false;
-    static constexpr uint32_t maskLeaseMs_=static_cast<uint32_t>(PhysicalMaskLease::duration.count());
     std::string firmware_="unknown";
     std::thread worker_;
     std::mutex mtx_;
@@ -226,13 +223,12 @@ class MakcuSerialSender {
         }
         return value;
     }
-    bool initializeTextSession(bool requireMaskCommands) {
+    bool initializeTextSession() {
         // Direct-command mode deliberately does not query device identity, echo
         // state, firmware version, or axis-lock readback. The device's supported
         // commands are sent as commands; a quiet RX line is valid with echo off.
         if(!writeTextCommand("km.echo(0)"))return false;
         if(!drainTextResponses("disable command echo"))return false;
-        if(requireMaskCommands&&!writeMask(false))return false;
         std::cout<<"[MAKCU TEXT] direct command path ready; identity/version/readback probes skipped"<<std::endl;
         return true;
     }
@@ -246,7 +242,6 @@ class MakcuSerialSender {
         return out;
     }
     bool writeMask(bool enabled) {
-        const auto started=std::chrono::steady_clock::now();
         const auto commands=MakcuTextProtocol::physicalMaskCommands(enabled);
         bool sent=true;
         for(const auto command:commands) {
@@ -263,7 +258,6 @@ class MakcuSerialSender {
             return false;
         }
         maskActive_=enabled;
-        if(maskAutoreleaseSupported_)maskLease_.renewed(started);
         std::cout<<"[INPUT MASK] physical XY "<<(enabled?"mask commands sent":"release commands sent")
                  <<" (direct serial writes; no firmware query/readback)"<<std::endl;
         return true;
@@ -273,7 +267,6 @@ class MakcuSerialSender {
         // Do not query firmware version or require a scalar readback: the user's
         // MAKCU command path is known to accept these commands, and some firmware
         // revisions do not return query prompts with echo disabled.
-        maskAutoreleaseSupported_=false;
         if(!writeMask(false)&&!writeMask(false))return false;
         std::cout<<"[INPUT MASK] direct XY command mode initialized; API/version/lease probes disabled"<<std::endl;
         return true;
@@ -287,38 +280,16 @@ class MakcuSerialSender {
         return maskGate_.desired(now,!maskShuttingDown_.load(std::memory_order_acquire)&&OutputCancelGate::armed(outputGate_.token()),both,emergency,!fg||fg!=maskChordWindow_);
     }
     bool serviceMask() {
-        auto now=std::chrono::steady_clock::now();
+        const auto now=std::chrono::steady_clock::now();
         const bool desired=desiredMask(now);
-        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.expired(now)) {
-            std::cerr<<"[INPUT MASK] firmware auto-release deadline exceeded; attempting XY unlock"<<std::endl;
-            (void)writeMask(false);
-            return false;
-        }
         if(desired!=maskActive_&&!writeMask(desired))return false;
-        now=std::chrono::steady_clock::now();
-        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.expired(now)) {
-            std::cerr<<"[INPUT MASK] lease expired during mask transition; attempting XY unlock"<<std::endl;
-            (void)writeMask(false);
-            return false;
-        }
-        if(maskActive_&&maskAutoreleaseSupported_&&maskLease_.heartbeatDue(now)) {
-            // Official V4 semantics: heartbeat is silent on success with echo
-            // disabled. Do not block the high-rate move worker waiting for a
-            // response that the firmware does not send.
-            if(!writeTextCommand("km.heartbeat()")) {
-                std::cerr<<"[INPUT MASK] heartbeat write failed; attempting XY unlock"<<std::endl;
-                (void)writeMask(false);
-                return false;
-            }
-            maskLease_.renewed(std::chrono::steady_clock::now());
-        }
         return true;
     }
     bool maskReadyToWrite() {
         if(!maskEnabled_)return true;
         const auto now=std::chrono::steady_clock::now();
         if(!maskActive_||!desiredMask(now))return false;
-        return !maskAutoreleaseSupported_||!maskLease_.expired(now);
+        return true;
     }
     // Worker owns all mask transitions. Drop both lanes across mask transitions
     // so an older batch cannot survive a release and replay on the next chord.
@@ -338,15 +309,7 @@ class MakcuSerialSender {
     }
     void finishMask() {
         if(!writeMask(false)&&!writeMask(false)) {
-            std::cerr<<"[INPUT MASK] XY unlock unconfirmed after retry; "
-                     <<(maskAutoreleaseSupported_?"firmware API v2 auto-release remains enabled":"firmware has no mask auto-release")
-                     <<std::endl;
-            return;
-        }
-        if(maskAutoreleaseSupported_) {
-            if(!sendTextCommand("km.autorelease(0)"))
-                std::cerr<<"[INPUT MASK] could not disable firmware auto-release after verified XY unlock"<<std::endl;
-            maskAutoreleaseSupported_=false;
+            std::cerr<<"[INPUT MASK] direct XY release commands could not be written after retry"<<std::endl;
         }
     }
     std::string queryVersion() {
@@ -570,7 +533,7 @@ public:
             if(baud!=0 && baud!=rate)continue;
             if(!openAt(rate))continue;
             if(commandMode) {
-                if(initializeTextSession(maskEnabled_)) {
+                if(initializeTextSession()) {
                     firmware_="manual-direct-command";
                     connected=true;
                     break;
