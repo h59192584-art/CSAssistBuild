@@ -1,3 +1,7 @@
+# CSAssist V3.1.15 — B580 capture candidate
+
+See [V3.1.15-Guide.md](V3.1.15-Guide.md). Windows CI and hardware validation are separate.
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
