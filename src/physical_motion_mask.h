@@ -36,6 +36,15 @@ public:
         const auto captured=Clock::time_point(Clock::duration(ticks));
         return now>=captured&&now-captured<=maxAge;
     }
+    static constexpr unsigned X=1u,Y=2u,XY=3u;
+    static unsigned selectedAxes(bool x,bool y) noexcept {return (x?X:0u)|(y?Y:0u);}
+    static bool axesMatch(uint16_t locks,unsigned axes) noexcept {
+        if(axes>XY)return false;
+        constexpr uint16_t x=1u<<5,xp=1u<<6,xn=1u<<7,y=1u<<8,yp=1u<<9,yn=1u<<10;
+        const bool xFull=(locks&x)||((locks&xp)&&(locks&xn));
+        const bool yFull=(locks&y)||((locks&yp)&&(locks&yn));
+        return ((axes&X)?xFull:!(locks&(x|xp|xn)))&&((axes&Y)?yFull:!(locks&(y|yp|yn)));
+    }
     static bool axesMasked(uint16_t locks) noexcept {
         constexpr uint16_t x=1u<<5, xp=1u<<6, xn=1u<<7, y=1u<<8, yp=1u<<9, yn=1u<<10;
         return ((locks&x)||((locks&xp)&&(locks&xn)))&&((locks&y)||((locks&yp)&&(locks&yn)));

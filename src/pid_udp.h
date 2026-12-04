@@ -474,8 +474,8 @@ public:
     }
 
     // Direct USB2/COM output. PID calculation is shared with the UDP backend.
-    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100,bool maskEnabled=false,int maskKey=0,int maskModifiers=0)
-      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz,maskEnabled,maskKey,maskModifiers)) {}
+    UdpPidSender(const std::string& comPort,uint32_t baud,PidSettings settings,unsigned pidRateHz=100,unsigned maskAxes=0,int maskKey=0,int maskModifiers=0)
+      : settings_(settings), makcu_(std::make_unique<MakcuSerialSender>(comPort,baud,pidRateHz,maskAxes,maskKey,maskModifiers)) {}
 
     ~UdpPidSender() {
         if(socket_!=INVALID_SOCKET)closesocket(socket_);

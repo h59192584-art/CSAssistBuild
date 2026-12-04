@@ -1,3 +1,7 @@
+# CSAssist V2.5.4 — independent X/Y mask candidate
+
+See [V2.5.4 XY guide](V2.5.4-XY-Guide.md). Windows tests and hardware acceptance are separate.
+
 # CSAssist V2.5.2 — customizable physical XY mask hotkey
 
 Based on V2.5.1. See [V2.5.2 guide](V2.5.2-Guide.md) and [V2.5.1 guide](V2.5.1-Guide.md).
