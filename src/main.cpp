@@ -1127,7 +1127,8 @@ class Engine {
             idleInferenceFps.load(std::memory_order_acquire),1,180);
         const int requested=std::clamp(inferenceMaxFps>0?std::min(configured,inferenceMaxFps):configured,1,180);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
-        const int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
+        const int baseCap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
+        const int cap=inferenceMaxFps>0?std::min(baseCap,inferenceMaxFps):baseCap;
         // The default maximum means the legacy unpaced mailbox in this A/B branch.
         // Explicit lower caps, adaptive control and read-only benchmark caps still apply.
         if(benchmarkFps==0 && requested==180 && inferenceMaxFps<=0 && !resourceGovernor.settings().enabled) {
@@ -2133,7 +2134,8 @@ public:
          previewIntervalNs(1000000000LL/std::clamp(previewHz,1,240)),
          size(std::clamp(s,64,1440)),offx(ox),offy(oy),
          wgcMinUpdateMs(minIntervalMs==0?0:std::clamp(minIntervalMs,1,16)),
-         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch),captureMaxFps(std::clamp(captureFpsLimit,0,360)),inferenceMaxFps(std::clamp(inferenceFpsLimit,0,180)){}
+         captureMaxFps(std::clamp(captureFpsLimit,0,360)),inferenceMaxFps(std::clamp(inferenceFpsLimit,0,180)),
+         wgcBufferCount(std::clamp(frameBuffers,1,3)),eventDispatch(useEventDispatch){}
     ~Engine(){stop();}
     void start(HWND h,Monitor const& monitor,HWND targetWindow,bool captureWindow,const std::wstring& captureMode,
         const std::wstring& targetTitle,const std::wstring& targetProcess,
