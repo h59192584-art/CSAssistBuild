@@ -3969,7 +3969,7 @@ int wmain(int argc,wchar_t** argv) {
         else if(puzzleData&&!outputReady)
             std::cerr<<"[PUZZLE] Trajectory output is unavailable; saved trajectory is preserved and not started."<<std::endl;
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.15] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.1.16] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
