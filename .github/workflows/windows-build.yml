@@ -1,7 +1,7 @@
 name: Build CSAssist V4.0.2 DirectML Legacy Baseline
 on:
   push:
-    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v4.0-dml-interop-lab, v4.0.2-performance-fix, v4.0.2-dml-legacy-baseline]
+    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v4.0-dml-interop-lab, v4.0.1-performance-fix, v4.0.2-dml-legacy-baseline]
   workflow_dispatch:
 permissions:
   contents: write
@@ -407,7 +407,7 @@ jobs:
         run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V4.0.2-Complete-Build.zip') -Force
       - name: Check release tag identity
         id: release_tag_check
-        if: github.ref == 'refs/heads/v4.0.2-performance-fix'
+        if: github.ref == 'refs/heads/v4.0.2-dml-legacy-baseline'
         shell: pwsh
         run: |
           $existing = git ls-remote origin refs/tags/v4.0.2-preview.1
@@ -419,7 +419,7 @@ jobs:
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
       - name: Publish CSAssist V4.0.2 DML preview release
-        if: github.ref == 'refs/heads/v4.0.2-performance-fix' && steps.release_tag_check.outputs.publish_release == 'true'
+        if: github.ref == 'refs/heads/v4.0.2-dml-legacy-baseline' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v4.0.2-preview.1
