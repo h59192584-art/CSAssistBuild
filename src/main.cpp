@@ -3748,13 +3748,13 @@ int wmain(int argc,wchar_t** argv) {
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
              preferOpenVino=true,noPreview=false,captureWindow=false;
-        std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
+        std::wstring captureMode=L"dxgi",windowProcess=L"hl.exe",windowTitle;
+        int previewHz=60,ovWorkers=2,ovInflight=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
+        bool ovAsync=true,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
-        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=true,persistentGpuBinding=false;
         bool gpuRemoteDiagnostics=false;
         int gpuDiagEvery=120;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
@@ -3902,6 +3902,11 @@ int wmain(int argc,wchar_t** argv) {
                 if(ovWorkers!=1&&ovWorkers!=2)
                     throw std::runtime_error("--ov-requests must be 1 or 2");
             }
+            else if(a==L"--ov-inflight"&&i+1<argc) {
+                ovInflight=std::stoi(argv[++i]);
+                if(ovInflight!=1&&ovInflight!=2)
+                    throw std::runtime_error("--ov-inflight must be 1 or 2");
+            }
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
                 if(backend==L"openvino")preferOpenVino=true;
@@ -3938,6 +3943,7 @@ int wmain(int argc,wchar_t** argv) {
             noPreview=true;
             std::cout<<"[GPU-DIAG] Deep sampled readback and same-frame HOST comparison; isolated read-only diagnostic session. Normal sessions retain lightweight PERF logs."<<std::endl;
         }
+        if(ovInflight>ovWorkers)throw std::runtime_error("--ov-inflight cannot exceed --ov-requests");
         if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
             throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
@@ -4049,6 +4055,7 @@ int wmain(int argc,wchar_t** argv) {
             std::cout<<"[PREVIEW] Hidden (benchmark mode). Close the console to exit."<<std::endl;
         }
         Engine e(roi,ox,oy,!noPreview,previewHz,wgcBuffers,eventDispatch,wgcMinIntervalMs);engine=&e;
+        e.setInFlightLimit(ovInflight);
         e.setBenchmarkFps(benchmarkFps);
         e.setReadbackWakeMode(readbackWake);
         e.setGpuCaptureOptions(wideToUtf8(gpuSyncPreference),dxgiApiPreference==L"auto");
@@ -4090,7 +4097,7 @@ int wmain(int argc,wchar_t** argv) {
             expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
-        std::cout<<"[V3.1.10] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
+        std::cout<<"[V3.3.0-B580] WGC / DXGI / GDI capture; DXGI capture, three-slot direct D3D11 RemoteTensor, async callback credits; default cap=0 (unpaced)"
             <<" | Hotkey="<<wideToUtf8(gAssistHotkey.label)
             <<" | HotkeyMode="<<(gAssistHotkey.toggle?"TOGGLE":"HOLD")
             <<" | Crosshair="<<(crosshairEnable?"ON":"OFF")
