@@ -253,7 +253,10 @@ int wmain(int argc,wchar_t** argv) {
         ov::Core core;
         if(argc==2&&std::wstring(argv[1])==L"--self-test") {
             for(auto output:{ov::element::f32,ov::element::f16}) {
-                for(size_t n:{1,2,4})run(core,synthetic(output),"CPU",false,n,32);
+                for(size_t n:{1,2,4,8}) {
+                    run(core,synthetic(output),"CPU",false,n,32);
+                    if(n==2||n==8)run(core,synthetic(output),"CPU",true,n,32);
+                }
             }
             return 0;
         }
