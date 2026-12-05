@@ -44,7 +44,7 @@ namespace CSAssist.Desktop {
   public MainWindow(string testRoot=null){root=(testRoot??AppDomain.CurrentDomain.BaseDirectory).TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);configRecoveryRequired=true;Program.LogException(host,e,"ReadConfig");MessageBox.Show("原配置无法加载，已保留原文件。请检查参数并明确点击保存 / 应用后才能启动。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 5.0.1 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 5.0.2 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
    header.Children.Add(new TextBlock{Text="CSAssist  3.1.12",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
@@ -218,9 +218,47 @@ namespace CSAssist.Desktop {
    more.Children.Add(Txt("固定帧率 Benchmark：用于对比不同帧率上限，不是日常运行模式。"));more.Children.Add(benchmarkLimit);
    more.Children.Add(Btn("启动只读 Benchmark",(Func<Task>)(()=>StartCore((int)benchmarkLimit.SelectedItem))));
    more.Children.Add(Btn("导出测量报告",ExportStudy));
+   more.Children.Add(Btn("OpenVINO 离线异步验证",(Func<Task>)RunOfflineAsyncLab));
    more.Children.Add(Txt("离线模拟校准需要独立台架 CSV。它不会读取游戏画面，也不能代替真实设备测试；没有台架数据时请不要使用。"));
    more.Children.Add(Btn("打开离线模拟校准实验室（高级）",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止推理");var d=Validated();var usable=measured!=null&&measured.Valid&&measured.Benchmark==0&&PerformanceStudy.Same(measured.Config,d)?measured:null;var w=new CalibrationWindow(d,profiles,usable){Owner=this};if(w.ShowDialog()==true&&w.Draft!=null){if(Running()||starting||stopping)throw new InvalidOperationException("核心未停止");LoadEdits(w.Draft);applyStatus.Text="已载入离线建议，尚未保存；设备输出关闭";status.Text=applyStatus.Text;}RefreshProfiles();}));
    advanced.Content=more;p.Children.Add(advanced);
+  }
+  async Task RunOfflineAsyncLab(){
+   if(Running()||starting||stopping||closing)throw new InvalidOperationException("请先停止正常推理。");
+   var exe=IOPath.Combine(host,"OpenVinoAsyncLab.exe");
+   if(!File.Exists(exe))throw new FileNotFoundException("缺少离线验证工具");
+   var pick=new OpenFileDialog{Title="选择离线验证模型（不采集屏幕，不输出设备指令）",Filter="ONNX / IR 模型 (*.onnx;*.xml)|*.onnx;*.xml",CheckFileExists=true};
+   if(pick.ShowDialog()!=true)return;
+   var dialog=new Window{Title="OpenVINO 离线异步验证",Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,SizeToContent=SizeToContent.Height,Width=480,ResizeMode=ResizeMode.NoResize};
+   var panel=new StackPanel{Margin=new Thickness(20)};
+   panel.Children.Add(new TextBlock{Text="仅使用程序生成的离线张量；不启动采集或设备输出。结果仅用于通用模型验证。",TextWrapping=TextWrapping.Wrap});
+   var device=new ComboBox{ItemsSource=new[]{"CPU","GPU","GPU.0"},SelectedIndex=0,Margin=new Thickness(0,6,0,12)};
+   var hint=new ComboBox{ItemsSource=new[]{"latency","throughput"},SelectedIndex=0,Margin=new Thickness(0,6,0,12)};
+   var requests=new ComboBox{ItemsSource=new[]{"1","2","4","8","16","auto"},SelectedIndex=0,Margin=new Thickness(0,6,0,12)};
+   var jobs=new ComboBox{ItemsSource=new[]{"32","100","200","500"},SelectedIndex=1,Margin=new Thickness(0,6,0,12)};
+   foreach(var item in new[]{new{Label="执行设备",Box=device},new{Label="性能提示",Box=hint},new{Label="离线请求数",Box=requests},new{Label="测量样本数",Box=jobs}}){panel.Children.Add(new TextBlock{Text=item.Label});panel.Children.Add(item.Box);}
+   var ok=new Button{Content="运行离线验证",IsDefault=true,MinHeight=36};ok.Click+=(s,e)=>dialog.DialogResult=true;panel.Children.Add(ok);dialog.Content=panel;
+   if(dialog.ShowDialog()!=true)return;
+   var args=new[]{pick.FileName,(string)device.SelectedItem,(string)hint.SelectedItem,(string)requests.SelectedItem,(string)jobs.SelectedItem};
+   starting=true;tabs.IsEnabled=false;startButton.IsEnabled=false;status.Text="离线异步验证中…";
+   try{
+    var report=await Task.Run(()=>{
+     var psi=new ProcessStartInfo{FileName=exe,Arguments=string.Join(" ",args.Select(Quote)),WorkingDirectory=host,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+     using(var process=Process.Start(psi)){
+      var stdout=process.StandardOutput.ReadToEndAsync();var stderr=process.StandardError.ReadToEndAsync();
+      if(!process.WaitForExit(300000)){process.Kill();process.WaitForExit();throw new TimeoutException("离线验证超时。");}
+      Task.WaitAll(stdout,stderr);
+      if(process.ExitCode!=0)throw new InvalidOperationException("离线验证失败："+stderr.Result);
+      if(!stdout.Result.Contains("validated=1"))throw new InvalidDataException("未收到验证成功标记");
+      var folder=IOPath.Combine(root,"Measurements");Directory.CreateDirectory(folder);
+      var file=IOPath.Combine(folder,"offline-async-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".txt");
+      File.WriteAllText(file,stdout.Result+Environment.NewLine+stderr.Result,new UTF8Encoding(true));
+      return file;
+     }
+    });
+    status.Text="离线验证完成："+report;
+    if(!closing)MessageBox.Show("离线报告已保存："+Environment.NewLine+report,"OpenVINO",MessageBoxButton.OK,MessageBoxImage.Information);
+   }finally{starting=false;tabs.IsEnabled=true;UpdateButtons();}
   }
   Task StartReadOnly(){
    if(Running()||starting||stopping)throw new InvalidOperationException("请先停止当前推理，再启动只读测试。");
@@ -241,7 +279,7 @@ namespace CSAssist.Desktop {
   void ExportStudy(){if(measured==null)throw new InvalidOperationException("没有已完成测量");var s=new SaveFileDialog{Filter="测量报告 (*.txt)|*.txt",FileName="measurement-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt"};if(s.ShowDialog()==true)File.WriteAllText(s.FileName,measured.Text,new UTF8Encoding(true));}
   void BuildPerformance(){var p=Page("性能 / 日志","性能监控","最新 60 个采样点；核心逐秒输出统计。GPU 性能计数器不可用时显示未知。");graph=new Canvas{Height=190,Background=new SolidColorBrush(Color.FromRgb(24,33,47)),ClipToBounds=true,Margin=new Thickness(0,5,0,10)};graph.SizeChanged+=(s,e)=>DrawGraph();p.Children.Add(graph);p.Children.Add(Txt("蓝：采集 FPS   绿：推理 FPS   纵轴自动缩放"));perfDetails=Txt("等待推理启动");p.Children.Add(perfDetails);var row=new WrapPanel();row.Children.Add(Btn("采样 30 秒",()=>{if(!Running())throw new Exception("请先启动推理");sample.Clear();sampleUntil=DateTime.Now.AddSeconds(30);sampleStatus.Text="采样中";}));row.Children.Add(Btn("导出 CSV",()=>Export()));row.Children.Add(Btn("复制诊断日志",()=>Clipboard.SetText(string.Join(Environment.NewLine,logLines))));p.Children.Add(row);sampleStatus=Txt("未采样");p.Children.Add(sampleStatus);logBox=new TextBox{IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.NoWrap,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Height=230,FontFamily=new FontFamily("Consolas"),FontSize=12};p.Children.Add(logBox);}
   void BuildAccessibilityPractice(){var p=Page("无障碍练习","离线辅助点击练习","区域随练习图形尺寸自动变化；保留单击、长按、触发等待、冷却、右键强制授权。");p.Children.Add(Txt("练习目标由本程序绘制，事件只改变练习窗口内的状态和计数；不连接推理结果、不向其他窗口或设备发送鼠标事件。"));p.Children.Add(Btn("打开练习窗口",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止主程序推理，再进行独立练习");var w=new AccessibilityPracticeWindow{Owner=this};w.ShowDialog();}));}
-  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认 180 FPS 选项表示旧版不限速提交，自动 GPU 限频默认关闭；OpenVINO 默认使用同步推理和 MEDIUM / MEDIUM 队列提示。准星识别关闭时不执行扫描。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V5.0.1-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
+  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认 180 FPS 选项表示旧版不限速提交，自动 GPU 限频默认关闭；OpenVINO 默认使用同步推理和 MEDIUM / MEDIUM 队列提示。准星识别关闭时不执行扫描。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V5.0.2-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
   void LoadEdits(Dictionary<string,string>d){foreach(var s in Settings.Specs){string v=d[s.Key];if(edits[s.Key] is CheckBox ck)ck.IsChecked=v=="true";else if(edits[s.Key] is ComboBox cb)cb.SelectedItem=v;else ((TextBox)edits[s.Key]).Text=v;}((CheckBox)edits["assist_enabled"]).IsChecked=false;((CheckBox)edits["puzzle_enabled"]).IsChecked=false;}
   Dictionary<string,string> ReadEdits(){var d=new Dictionary<string,string>();foreach(var s in Settings.Specs){Control e=edits[s.Key];d[s.Key]=e is CheckBox ck?(ck.IsChecked==true?"true":"false"):e is ComboBox cb?(cb.SelectedItem as string??""):((TextBox)e).Text.Trim();}return d;}
   Dictionary<string,string> Validated(){var d=ReadEdits();string err=Settings.Validate(d);if(err!=null)throw new InvalidDataException(err);return d;}
