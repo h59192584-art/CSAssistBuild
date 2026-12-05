@@ -1,0 +1,71 @@
+name: V5.0.2 standalone OpenVINO async lab
+on:
+  push:
+    branches: [v5.0.2-async-lab]
+    paths:
+      - 'Tools/AsyncLab/**'
+      - '.github/workflows/v5-async-lab.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native OpenVINO 2026.4.1 (same as V5.0.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "ov.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "ov"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          curl.exe -fL --retry 3 --connect-timeout 30 --output $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO download failed" }
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO extraction failed" }
+          $cfg = Get-ChildItem $folder -Filter OpenVINOConfig.cmake -Recurse -File | Select-Object -First 1
+          $dll = Get-ChildItem $folder -Filter openvino.dll -Recurse -File | Where-Object {$_.DirectoryName -match 'Release'} | Select-Object -First 1
+          $tbb = Get-ChildItem $folder -Filter tbb12.dll -Recurse -File | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
+          if (!$cfg -or !$dll -or !$tbb) { throw "Native runtime incomplete" }
+          "OpenVINO_DIR=$($cfg.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+          "OV_BIN_DIR=$($dll.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+          "OV_TBB_DIR=$($tbb.DirectoryName)" | Out-File $env:GITHUB_ENV -Append
+      - name: Build standalone native lab
+        shell: pwsh
+        run: |
+          cmake -S Tools/AsyncLab -B async-build -G "Visual Studio 17 2022" -A x64 -DOpenVINO_DIR="$env:OpenVINO_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "Configure failed" }
+          cmake --build async-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+      - name: Run synthetic CPU correctness tests
+        shell: pwsh
+        run: |
+          $env:Path="$env:OV_BIN_DIR;$env:OV_TBB_DIR;$env:Path"
+          ctest --test-dir async-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Regression failed" }
+      - name: Package standalone laboratory and runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force async-package | Out-Null
+          Copy-Item async-build/Release/OpenVinoAsyncLab.exe async-package
+          Copy-Item Tools/AsyncLab/README.md async-package
+          Copy-Item "$env:OV_BIN_DIR/*.dll" async-package
+          Get-ChildItem $env:OV_BIN_DIR -File | Where-Object {$_.Extension -in @('.xml','.json')} | Copy-Item -Destination async-package
+          Copy-Item "$env:OV_TBB_DIR/*.dll" async-package -Force
+          foreach($file in @('openvino.dll','openvino_intel_cpu_plugin.dll','openvino_intel_gpu_plugin.dll','openvino_onnx_frontend.dll','openvino_ir_frontend.dll')) {
+            if (!(Test-Path "async-package/$file")) { throw "Missing runtime component $file" }
+          }
+          Push-Location async-package
+          try {
+            & .\OpenVinoAsyncLab.exe --self-test | Tee-Object -FilePath cpu-self-test.txt
+            if ($LASTEXITCODE -ne 0) { throw "Packaged executable self-test failed" }
+          } finally { Pop-Location }
+          Compress-Archive -Path async-package/* -DestinationPath OpenVinoAsyncLab-V5.0.2-dev-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenVinoAsyncLab-V5.0.2-dev-Windows-x64
+          path: OpenVinoAsyncLab-V5.0.2-dev-Windows-x64.zip
+          if-no-files-found: error
