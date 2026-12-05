@@ -299,10 +299,12 @@ class Engine {
     std::condition_variable readbackWakeCv;
     uint64_t readbackWakeGeneration=0;
     std::mutex inferenceMtx;
+    int inFlightCount=0,maxInFlightRequests=1;
+    uint64_t nextAsyncGeneration=0;
     AsyncWakeChannels asyncWake;
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
-    bool remoteCallback=false,persistentGpuBinding=false;
+    bool remoteCallback=true,persistentGpuBinding=false;
     std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
@@ -312,9 +314,12 @@ class Engine {
     bool pendingInference=false;
     std::shared_ptr<const std::vector<uint8_t>> inferencePixels;
     using Clock=std::chrono::steady_clock;
-    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;double captureLockMs=-1,captureFlushMs=-1;};
+    struct GpuFrame {winrt::com_ptr<ID3D11Texture2D> texture;winrt::com_ptr<ID3D11ShaderResourceView> view;UINT width=0,height=0;double captureLockMs=-1,captureFlushMs=-1,gpuDispatchMutexMs=-1,gpuDispatchSubmitMs=-1;};
     std::vector<std::shared_ptr<GpuFrame>> gpuFramePool;
     std::shared_ptr<GpuFrame> inferenceGpuFrame;
+    int inferenceGpuSlot=-1;
+    std::array<std::shared_ptr<GpuFrame>,3> gpuSlotFrames{};
+    std::array<bool,3> gpuSlotRetired{};
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
     std::atomic<bool> gpuPathEnabled{false};
     bool gpuRemoteDiagnostics=false;
@@ -328,6 +333,9 @@ class Engine {
         bool busy=false,submitted=false,complete=false;
         std::shared_ptr<const std::vector<uint8_t>> pixels;
         std::shared_ptr<GpuFrame> gpu;
+        int gpuSlot=-1;
+        uint64_t generation=0;
+        bool creditReserved=false,creditReturned=false;
         std::vector<uint8_t> diagnosticBgra;
         std::vector<float> diagnosticGpuTensor;
         int width=0,height=0;
@@ -1511,6 +1519,18 @@ class Engine {
 
     bool enqueueGpuFrame(ID3D11Texture2D* src,UINT w,UINT h,int x,int y,Clock::time_point captured) {
         if(stopping.load()||!allowInferenceDispatch())return true;
+        // Reclaim source textures only after the preprocessing fence for a
+        // superseded latest-frame slot has completed.
+        {
+            std::lock_guard<std::mutex> lock(inferenceMtx);
+            for(int i=0;i<3;++i)if(gpuSlotRetired[static_cast<size_t>(i)]&&
+                gpuPreprocessor->slotWriteComplete(i,gpuMtx)){
+                gpuSlotFrames[static_cast<size_t>(i)].reset();
+                gpuSlotRetired[static_cast<size_t>(i)]=false;
+            }
+        }
+        const int slot=gpuPreprocessor->tryAcquireSlot(gpuMtx);
+        if(slot<0){++gpuPoolDrops;return true;}
         std::shared_ptr<GpuFrame> out;
         const auto captureLockStart=Clock::now();
         {
@@ -1518,24 +1538,50 @@ class Engine {
             const double captureLock=std::chrono::duration<double,std::milli>(Clock::now()-captureLockStart).count();
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
-            if(!out){++gpuPoolDrops;return true;}
+            if(!out){gpuPreprocessor->retireSlot(slot);++gpuPoolDrops;return true;}
             if(!out->texture||out->width!=w||out->height!=h){
                 auto texture=gpuPreprocessor->makeTexture(w,h);auto view=gpuPreprocessor->makeView(texture.get());
                 out->view=std::move(view);out->texture=std::move(texture);out->width=w;out->height=h;++gpuSrvCreates;
             }
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
             ctx->CopySubresourceRegion(out->texture.get(),0,0,0,0,src,0,&box);
-            // Submit while the WGC frame is still alive; same immediate context orders the shader after this crop.
-            const auto flushStart=Clock::now();ctx->Flush();
-            out->captureLockMs=captureLock;out->captureFlushMs=std::chrono::duration<double,std::milli>(Clock::now()-flushStart).count();
+            out->captureLockMs=captureLock;out->captureFlushMs=0;
+        }
+        // Keep the crop texture alive even if a newer capture supersedes this
+        // slot before its D3D11 write fence completes.
+        {
+            std::lock_guard<std::mutex> lock(inferenceMtx);
+            gpuSlotFrames[static_cast<size_t>(slot)]=out;
+            gpuSlotRetired[static_cast<size_t>(slot)]=false;
+        }
+        try{
+            gpuPreprocessor->dispatch(out->texture.get(),out->width,out->height,slot,gpuMtx,
+                out->view.get(),&out->gpuDispatchMutexMs,&out->gpuDispatchSubmitMs);
+            gpuPreprocessor->markPending(slot);
+        }catch(...){
+            gpuPreprocessor->retireSlot(slot);
+            {std::lock_guard<std::mutex> lock(inferenceMtx);gpuSlotRetired[static_cast<size_t>(slot)]=true;}
+            throw;
         }
         const auto now=Clock::now();
         {
             std::lock_guard<std::mutex> lock(inferenceMtx);
-            if(stopping.load())return true;
-            if(pendingInference&&inferenceCapturedAt>captured)return true;
-            if(pendingInference)++inferenceFrameOverwrites;
-            inferencePixels.reset();inferenceGpuFrame=std::move(out);
+            if(stopping.load()){
+                gpuPreprocessor->retirePendingSlot(slot,gpuMtx);
+                gpuSlotRetired[static_cast<size_t>(slot)]=true;
+                return true;
+            }
+            if(pendingInference&&inferenceCapturedAt>captured){
+                gpuPreprocessor->retirePendingSlot(slot,gpuMtx);
+                gpuSlotRetired[static_cast<size_t>(slot)]=true;
+                return true;
+            }
+            if(pendingInference&&inferenceGpuSlot>=0){
+                ++inferenceFrameOverwrites;
+                gpuPreprocessor->retirePendingSlot(inferenceGpuSlot,gpuMtx);
+                gpuSlotRetired[static_cast<size_t>(inferenceGpuSlot)]=true;
+            }
+            inferencePixels.reset();inferenceGpuFrame=std::move(out);inferenceGpuSlot=slot;
             inferenceWidth=static_cast<int>(w);inferenceHeight=static_cast<int>(h);
             inferenceCapturedAt=captured;inferenceDispatchedAt=now;pendingInference=true;
         }
@@ -2047,6 +2093,7 @@ public:
     void setAsyncScheduling(bool split,bool aboveNormal){splitAsyncWake=split;asyncAboveNormal=aboveNormal;}
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void setRemoteExecution(bool callback){remoteCallback=callback;}
+    void setInFlightLimit(int count){maxInFlightRequests=std::clamp(count,1,2);}
     void setPersistentGpuBinding(bool enabled){persistentGpuBinding=enabled;}
     void setGpuRemoteDiagnostics(bool enabled,int every){gpuRemoteDiagnostics=enabled;gpuDiagEvery=std::clamp(every,1,100000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
