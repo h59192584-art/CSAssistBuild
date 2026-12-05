@@ -1607,6 +1607,25 @@ class Engine {
     }
     // Exactly one dispatcher. GPU completion callbacks only publish a fixed-slot
     // record; they do not run PID, decode, GUI, or capture operations.
+    void finishAsyncSubmission(int id,uint64_t generation,std::exception_ptr error,Clock::time_point entered) {
+        const auto completed=Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(inferenceMtx);
+            auto& job=asyncJobs.at(static_cast<size_t>(id));
+            if(!job.busy||job.generation!=generation||job.complete)return;
+            if(job.gpu)++gpuInferReturned;
+            job.error=error;job.completed=completed;
+            job.callbackLockWait=std::chrono::duration<double,std::milli>(completed-entered).count();
+            job.complete=true;
+            if(job.creditReserved&&!job.creditReturned){
+                job.creditReturned=true;
+                if(inFlightCount>0)--inFlightCount;
+            }
+        }
+        wakeAsyncCompletion();
+        wakeAsyncDispatch();
+    }
+
     void asyncDispatchLoop() {
         if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Dispatcher priority request failed"<<std::endl;
         asyncDispatchPriority.store(GetThreadPriority(GetCurrentThread()));
