@@ -1,3 +1,7 @@
+# CSAssist V5.0.1 — native ONNX to OpenVINO IR conversion
+
+One-click desktop conversion with independent weight compression and FP32/FP16 output tensor selection; native C++ runtime, no Python required in the distributed app. Conversion reload checks and offline synthetic CPU regression added. Based on the original v3.1.12 tag. See [V5.0.1 guide](V5.0.1-Guide.md).
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
