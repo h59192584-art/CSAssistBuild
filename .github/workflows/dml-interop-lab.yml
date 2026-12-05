@@ -1,0 +1,40 @@
+name: Build standalone DML interop lab
+on:
+  push:
+    branches: [v4.0-dml-interop-lab]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch locked native dependencies
+        shell: pwsh
+        run: |
+          $ort=Join-Path $env:RUNNER_TEMP 'ort'
+          $dml=Join-Path $env:RUNNER_TEMP 'dml'
+          $oz=Join-Path $env:RUNNER_TEMP 'ort.zip'
+          $dz=Join-Path $env:RUNNER_TEMP 'dml.zip'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.22.0/microsoft.ml.onnxruntime.directml.1.22.0.nupkg' -OutFile $oz
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg' -OutFile $dz
+          Expand-Archive $oz $ort -Force
+          Expand-Archive $dz $dml -Force
+          $oi=Get-ChildItem $ort -Filter onnxruntime_cxx_api.h -Recurse | Select-Object -First 1
+          $ol=Get-ChildItem $ort -Filter onnxruntime.lib -Recurse | Where-Object {$_.FullName -match 'x64'} | Select-Object -First 1
+          $od=Get-Item (Join-Path $ort 'runtimes/win-x64/native/onnxruntime.dll')
+          $di=Get-ChildItem $dml -Filter DirectML.h -Recurse | Select-Object -First 1
+          $dl=Get-ChildItem $dml -Filter DirectML.lib -Recurse | Where-Object {$_.FullName -match 'x64'} | Select-Object -First 1
+          $dd=Get-ChildItem $dml -Filter DirectML.dll -Recurse | Where-Object {$_.FullName -match 'x64'} | Select-Object -First 1
+          if (!$oi -or !$ol -or !$od -or !$di -or !$dl -or !$dd) {throw 'Missing native package components'}
+          cmake -S Tools/DmlInteropLab -B lab-build -A x64 "-DORT_INCLUDE_DIR=$($oi.DirectoryName)" "-DORT_LIBRARY=$($ol.FullName)" "-DORT_RUNTIME_DIR=$($od.DirectoryName)" "-DDML_INCLUDE_DIR=$($di.DirectoryName)" "-DDML_LIBRARY=$($dl.FullName)" "-DDML_RUNTIME_DLL=$($dd.FullName)"
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cmake --build lab-build --config Release
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+      - name: Package lab
+        uses: actions/upload-artifact@v4
+        with:
+          name: DML-Interop-Lab-win-x64
+          path: lab-build/Release/
+          if-no-files-found: error
