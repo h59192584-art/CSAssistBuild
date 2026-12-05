@@ -838,7 +838,7 @@ class Engine {
 
     void enqueueCrosshairFrame(const std::shared_ptr<const std::vector<uint8_t>>& frame,
         int width,int height,std::chrono::steady_clock::time_point capturedAt) {
-        if(!crosshairEnabled.load(std::memory_order_acquire)||!frame||frame->empty())return;
+        if(!crosshairEnabled.load(std::memory_order_acquire)||!crosshairConfigured.load(std::memory_order_acquire)||!frame||frame->empty())return;
         {
             std::lock_guard<std::mutex> lock(crosshairQueueMtx);
             if(crosshairPending&&crosshairQueuedAt>capturedAt)return;

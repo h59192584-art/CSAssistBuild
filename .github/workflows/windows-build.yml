@@ -418,13 +418,13 @@ jobs:
           } else {
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
-      - name: Publish CSAssist V4.1.0 DML preview release
+      - name: Publish CSAssist V4.1.0 OpenVINO throughput preview
         if: github.ref == 'refs/heads/v4.1.0-b580-openvino-throughput' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v4.1.0-preview.1
           target_commitish: ${{ github.sha }}
-          name: CSAssist V4.1.0 Performance Baseline Restore Preview
+          name: CSAssist V4.1.0 B580 OpenVINO FP16 Throughput Preview
           draft: false
           prerelease: true
           files: |
