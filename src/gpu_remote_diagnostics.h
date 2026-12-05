@@ -34,9 +34,10 @@ struct GpuInputDiagnostics {
 };
 
 struct GpuOutputDiagnostics {
-    bool valid=false,matches=false;
-    uint64_t comparedValues=0,remoteHash=0,hostHash=0,nonFinitePairs=0;
+    bool valid=false,matches=false,orderIndependentMatches=false;
+    uint64_t comparedValues=0,remoteHash=0,hostHash=0,nonFinitePairs=0,positionalMismatchValues=0;
     double maxAbsDiff=-1.0,meanAbsDiff=-1.0,rmsDiff=-1.0;
+    double orderIndependentMaxAbsDiff=-1.0,orderIndependentMeanAbsDiff=-1.0;
     float remoteTopScore=0.0f,hostTopScore=0.0f;
     int remoteDetections=-1,hostDetections=-1;
     double hostInferenceMs=-1.0;
@@ -120,12 +121,17 @@ inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
         result.error=remote.empty()?"remote_output_empty":"output_size_mismatch";
         return result;
     }
+    if(remote.size()%6!=0) {
+        result.error="output_size_not_multiple_of_detection_row_width_6";
+        return result;
+    }
     double sum=0.0,sumSquares=0.0,maxDiff=0.0;
     uint64_t finitePairs=0;
     for(size_t i=0;i<remote.size();++i){
         if(!std::isfinite(remote[i])||!std::isfinite(host[i])){++result.nonFinitePairs;continue;}
         const double diff=std::abs(static_cast<double>(remote[i])-static_cast<double>(host[i]));
         maxDiff=(std::max)(maxDiff,diff);sum+=diff;sumSquares+=diff*diff;++finitePairs;
+        if(diff>tolerance)++result.positionalMismatchValues;
     }
     result.valid=finitePairs==remote.size()&&result.nonFinitePairs==0;
     if(finitePairs){
@@ -134,7 +140,36 @@ inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
         result.rmsDiff=std::sqrt(sumSquares/static_cast<double>(finitePairs));
     }
     result.matches=result.valid&&result.maxAbsDiff<=tolerance;
+
+    // Keep strict positional comparison, but also test a canonical detection-row
+    // ordering. YOLO26 rows are detections rather than stable row identities.
+    const size_t rows=remote.size()/6;
+    std::vector<size_t> remoteOrder(rows),hostOrder(rows);
+    for(size_t i=0;i<rows;++i)remoteOrder[i]=hostOrder[i]=i;
+    const auto rowLess=[](const std::vector<float>& values,size_t lhs,size_t rhs) {
+        const size_t a=lhs*6,b=rhs*6;
+        if(values[a+5]!=values[b+5])return values[a+5]<values[b+5];
+        if(values[a+4]!=values[b+4])return values[a+4]>values[b+4];
+        for(size_t k=0;k<4;++k)if(values[a+k]!=values[b+k])return values[a+k]<values[b+k];
+        return lhs<rhs;
+    };
+    std::sort(remoteOrder.begin(),remoteOrder.end(),[&](size_t a,size_t b){return rowLess(remote,a,b);});
+    std::sort(hostOrder.begin(),hostOrder.end(),[&](size_t a,size_t b){return rowLess(host,a,b);});
+    double unorderedSum=0.0,unorderedMax=0.0;
+    uint64_t unorderedCount=0;
+    for(size_t row=0;row<rows;++row)for(size_t col=0;col<6;++col) {
+        const double diff=std::abs(static_cast<double>(remote[remoteOrder[row]*6+col])-
+                                   static_cast<double>(host[hostOrder[row]*6+col]));
+        unorderedMax=(std::max)(unorderedMax,diff);unorderedSum+=diff;++unorderedCount;
+    }
+    if(unorderedCount) {
+        result.orderIndependentMaxAbsDiff=unorderedMax;
+        result.orderIndependentMeanAbsDiff=unorderedSum/static_cast<double>(unorderedCount);
+    }
+    result.orderIndependentMatches=result.valid&&result.orderIndependentMaxAbsDiff<=tolerance;
     if(!result.valid)result.error="output_non_finite_values";
-    else if(!result.matches)result.error="output_data_mismatch";
+    else if(result.matches)result.error.clear();
+    else if(result.orderIndependentMatches)result.error="output_row_order_mismatch_only";
+    else result.error="output_data_mismatch";
     return result;
 }

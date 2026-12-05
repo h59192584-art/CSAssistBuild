@@ -1,7 +1,7 @@
 name: Build CSAssist V3.3.0-B580 Windows package
 on:
   push:
-    branches: [v3.1.7-gpu-diagnostics, v3.3.0-b580]
+    branches: [v3.1.7-gpu-diagnostics, v3.3.0-b580, diag-v3.3.0-b580-output-parity]
   workflow_dispatch:
 permissions:
   contents: write

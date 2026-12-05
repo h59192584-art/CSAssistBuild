@@ -455,6 +455,8 @@ public:
             prepareRemote(0,slotId,std::chrono::steady_clock::now(),stats);
             request.infer();
             const auto remoteOutput=copyOutput(0);
+            request.infer();
+            const auto remoteRepeatOutput=copyOutput(0);
             double readbackMs=-1.0;
             const auto input=copyRemoteInput(slotId,remoteBuffers_[static_cast<size_t>(slotId)],&readbackMs);
             const auto check=compareGpuRemoteTensorInput(input,expectedInput,readbackMs);
@@ -465,10 +467,38 @@ public:
             std::copy(input.begin(),input.end(),worker.hostInput.data<float>());
             request.infer();
             const auto hostOutput=copyOutput(0);
+            request.infer();
+            const auto hostRepeatOutput=copyOutput(0);
             const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
+            const auto remoteRepeat=compareGpuRemoteAndHostOutputs(remoteOutput,remoteRepeatOutput);
+            const auto hostRepeat=compareGpuRemoteAndHostOutputs(hostOutput,hostRepeatOutput);
+            const auto logCompare=[](const char* name,const GpuOutputDiagnostics& value) {
+                std::cout<<"[GPU-PARITY] "<<name
+                    <<" | positional_max="<<value.maxAbsDiff
+                    <<" | positional_mean="<<value.meanAbsDiff
+                    <<" | positional_mismatch_values="<<value.positionalMismatchValues
+                    <<" | row_order_independent_max="<<value.orderIndependentMaxAbsDiff
+                    <<" | row_order_independent_mean="<<value.orderIndependentMeanAbsDiff
+                    <<" | row_order_independent_match="<<(value.orderIndependentMatches?1:0)
+                    <<" | remote_hash="<<std::hex<<value.remoteHash
+                    <<" | host_hash="<<value.hostHash<<std::dec<<std::endl;
+            };
+            logCompare("REMOTE_VS_HOST",comparison);
+            logCompare("REMOTE_REPEAT",remoteRepeat);
+            logCompare("HOST_REPEAT",hostRepeat);
+            for(size_t row=0;row<(std::min)(size_t{4},remoteOutput.size()/6);++row) {
+                const size_t p=row*6;
+                std::cout<<"[GPU-PARITY] ROW "<<row
+                    <<" remote=["<<remoteOutput[p]<<","<<remoteOutput[p+1]<<","<<remoteOutput[p+2]<<","<<remoteOutput[p+3]<<","<<remoteOutput[p+4]<<","<<remoteOutput[p+5]<<"]"
+                    <<" host=["<<hostOutput[p]<<","<<hostOutput[p+1]<<","<<hostOutput[p+2]<<","<<hostOutput[p+3]<<","<<hostOutput[p+4]<<","<<hostOutput[p+5]<<"]"<<std::endl;
+            }
             if(!comparison.valid||!comparison.matches)
                 throw std::runtime_error("Direct RemoteTensor output mismatch: "+comparison.error+
-                    " max="+std::to_string(comparison.maxAbsDiff));
+                    " positional_max="+std::to_string(comparison.maxAbsDiff)+
+                    " row_order_independent_max="+std::to_string(comparison.orderIndependentMaxAbsDiff)+
+                    " row_order_independent_match="+std::to_string(comparison.orderIndependentMatches?1:0)+
+                    " remote_repeat_max="+std::to_string(remoteRepeat.maxAbsDiff)+
+                    " host_repeat_max="+std::to_string(hostRepeat.maxAbsDiff));
             std::cout<<"[GPU-INPUT] Direct D3D11 RemoteTensor startup pattern passed | slot="
                 <<slotId<<" | input_hash="<<std::hex<<check.remoteHash
                 <<" | output_hash="<<comparison.remoteHash<<std::dec<<std::endl;
