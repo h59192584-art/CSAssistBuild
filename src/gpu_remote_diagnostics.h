@@ -123,10 +123,6 @@ inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
         result.error=remote.empty()?"remote_output_empty":"output_size_mismatch";
         return result;
     }
-    if(remote.size()%6!=0) {
-        result.error="output_size_not_multiple_of_detection_row_width_6";
-        return result;
-    }
     double sum=0.0,sumSquares=0.0,maxDiff=0.0;
     uint64_t finitePairs=0;
     for(size_t i=0;i<remote.size();++i){
@@ -142,6 +138,14 @@ inline GpuOutputDiagnostics compareGpuRemoteAndHostOutputs(
         result.rmsDiff=std::sqrt(sumSquares/static_cast<double>(finitePairs));
     }
     result.matches=result.valid&&result.maxAbsDiff<=tolerance;
+    if(remote.size()%6!=0) {
+        result.orderIndependentMatches=result.matches;
+        result.orderIndependentMaxAbsDiff=result.maxAbsDiff;
+        result.orderIndependentMeanAbsDiff=result.meanAbsDiff;
+        if(!result.valid)result.error="output_non_finite_values";
+        else if(!result.matches)result.error="output_data_mismatch";
+        return result;
+    }
     std::vector<size_t> remoteActive,hostActive;
     for(size_t row=0;row<remote.size()/6;++row) {
         const float rs=remote[row*6+4],hs=host[row*6+4];
