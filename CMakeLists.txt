@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 4.0.2 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 4.0.3 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")

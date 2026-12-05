@@ -52,12 +52,12 @@ namespace CSAssist.Desktop {
    var raw=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path,Encoding.UTF8));
    if(raw==null)throw new InvalidDataException("配置 JSON 必须是对象");
    object migrationMarker;
-   bool dmlInputMigrationDone=raw.TryGetValue("_dml_gpu_input_v402_migrated",out migrationMarker)&&
+   bool dmlInputMigrationDone=raw.TryGetValue("_dml_gpu_input_v403_migrated",out migrationMarker)&&
       migrationMarker!=null&&string.Equals(Convert.ToString(migrationMarker,C),"true",StringComparison.OrdinalIgnoreCase);
    foreach(var kv in raw){if(d.ContainsKey(kv.Key)&&kv.Value!=null)d[kv.Key]=kv.Value is bool?((bool)kv.Value?"true":"false"):Convert.ToString(kv.Value,C);}
-   // V4.0.1 could retain a previously saved DML1 GPU-input opt-in even though
-   // the new-install default was off. Migrate that old state once to the
-   // measured V3.1.12 DirectML legacy + HOST + AVX2 baseline.
+   // V4.0.1 and V4.0.2 could retain a previously saved DML1 GPU-input opt-in.
+   // Reset it once more for V4.0.3, even when the V4.0.2 marker exists, so
+   // the known-good DirectML legacy + HOST + AVX2 path is the next-run baseline.
    if(!dmlInputMigrationDone)d["dml_gpu_input"]="false";
    if(d["idle_inference_fps"]=="15"&&d["active_inference_fps"]=="60"&&d["adaptive_gpu"]=="true"){d["idle_inference_fps"]="180";d["active_inference_fps"]="180";d["adaptive_gpu"]="false";}
    if(d["ov_async"]=="true"&&d["ov_queue_priority"]=="low"&&d["ov_queue_throttle"]=="high"){d["ov_async"]="false";d["ov_queue_priority"]="medium";d["ov_queue_throttle"]="medium";}
@@ -85,7 +85,7 @@ namespace CSAssist.Desktop {
   static string SerializeConfig(Dictionary<string,string> d){
    var data=new Dictionary<string,object>();
    foreach(var s in Specs)data[s.Key]=s.Bool?(object)(d[s.Key]=="true"):s.Int?(object)int.Parse(d[s.Key],C):d[s.Key];
-   data["_dml_gpu_input_v402_migrated"]=true;
+   data["_dml_gpu_input_v403_migrated"]=true;
    return Json.Serialize(data);
   }
   public static void Save(string path,Dictionary<string,string> d){Atomic(path,SerializeConfig(d));}
@@ -127,6 +127,19 @@ namespace CSAssist.Desktop {
     var optedInDml=Read(legacyDml,Path.GetTempPath());
     if(optedInDml["dml_gpu_input"]!="true")throw new Exception("explicit DML GPU-input opt-in must persist after one-time migration");
    }finally{if(File.Exists(legacyDml))File.Delete(legacyDml);}
+   string legacyV402=Path.Combine(Path.GetTempPath(),"csassist-v403-v402-"+Guid.NewGuid().ToString("N")+".json");
+   try{
+    File.WriteAllText(legacyV402,Json.Serialize(new Dictionary<string,object>{
+     {"dml_gpu_input",true},{"_dml_gpu_input_v402_migrated",true}}),Encoding.UTF8);
+    var migratedV402=Read(legacyV402,Path.GetTempPath());
+    if(migratedV402["dml_gpu_input"]!="false")throw new Exception("V4.0.2 saved DML GPU-input opt-in must migrate to HOST in V4.0.3");
+    Save(legacyV402,migratedV402);
+    var hostV403=Read(legacyV402,Path.GetTempPath());
+    if(hostV403["dml_gpu_input"]!="false")throw new Exception("V4.0.3 HOST migration must persist");
+    hostV403["dml_gpu_input"]="true";
+    Save(legacyV402,hostV403);
+    if(Read(legacyV402,Path.GetTempPath())["dml_gpu_input"]!="true")throw new Exception("explicit DML GPU-input opt-in must persist after V4.0.3 migration");
+   }finally{if(File.Exists(legacyV402))File.Delete(legacyV402);}
    d["gpu_low"]="95";if(Validate(d)==null)throw new Exception("GPU threshold validation");d["gpu_low"]="65";d["idle_inference_fps"]="1.5";if(Validate(d)==null)throw new Exception("integer validation");}
  }
 }

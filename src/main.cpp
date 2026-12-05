@@ -319,6 +319,7 @@ class Engine {
     std::atomic<bool> gpuPathEnabled{false};
     bool gpuRemoteDiagnostics=false;
     bool dmlGpuInputEnabled=false;
+    bool dmlGpuInputRequested=false;
     int gpuDiagEvery=120;
     std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagRemoteInputMismatchSamples{0},gpuDiagOutputSamples{0},gpuDiagOutputMismatchSamples{0};
     std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
@@ -2166,6 +2167,7 @@ public:
             inferenceWorkerCount=1; // ORT DirectML Session::Run is serialized
             detector=std::make_unique<YoloDetector>();
             const bool requestDmlGpuInput=dmlGpuInputRequested&&!forceCpu&&captureBackend!="GDI"&&eventDispatch;
+            this->dmlGpuInputRequested=requestDmlGpuInput;
             detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue,requestDmlGpuInput);
             providerName=detector->provider();
             preprocessPathName=detector->preprocessPath();
@@ -2227,6 +2229,10 @@ public:
                 }
             }
         }
+        if(!ovDetector)std::cout<<"[DML-INPUT] Requested="<<(dmlGpuInputRequested?1:0)
+            <<" | Enabled="<<(dmlGpuInputEnabled?1:0)
+            <<" | Effective="<<(dmlGpuInputEnabled?"GPU_REMOTE":"HOST")
+            <<" | Provider="<<providerName<<std::endl;
         const int actualModelSize=modelInputSize.load(std::memory_order_relaxed);
         if(actualModelSize!=256&&actualModelSize!=320&&actualModelSize!=416&&actualModelSize!=512&&actualModelSize!=640)
             throw std::runtime_error("Supported fixed model sizes: 256, 320, 416, 512, 640.");
@@ -2778,6 +2784,8 @@ public:
                 <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
                 <<" | CallbackCompleted="<<callbackCompleted.load()
                 <<" | GpuInputReady="<<(gpuPathEnabled.load()?1:0)
+                <<" | DmlGpuInputRequested="<<(dmlGpuInputRequested?1:0)
+                <<" | DmlGpuInputEnabled="<<(dmlGpuInputEnabled?1:0)
                 <<" | GpuInputFrames="<<gpuFrames.load()
                 <<" | GpuInputCompleted="<<gpuCompleted.load()
                 <<" | GpuRemoteExecution="<<(gpuPathEnabled.load()?(remoteCallback?"CALLBACK":"SYNC"):"OFF")
