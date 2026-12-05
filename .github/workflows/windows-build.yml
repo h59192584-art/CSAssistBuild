@@ -1,7 +1,7 @@
-name: Build Windows YOLO26s EXE
+name: Build CSAssist V4.0.0 DML
 on:
   push:
-    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme]
+    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v4.0-dml-interop-lab]
   workflow_dispatch:
 permissions:
   contents: write
@@ -348,7 +348,7 @@ jobs:
           WGCMonitorROI.exe --capture monitor --roi 256 --model "%MODEL%" --model-size 256 --backend openvino --ov-input fp32 --ov-native-input --dispatch event --wgc-buffers 2 --wgc-min-interval-ms 4 --no-preview --fixed-read-only
           pause
           "@ | Set-Content -Path (Join-Path $stage "Run_OpenVINO_256_NativeTensor_ReadOnly.bat") -Encoding ASCII
-      - name: Stage V3.1.12 desktop and source archive
+      - name: Stage V4.0.0 desktop package
         shell: pwsh
         run: |
           $stage = Join-Path $env:GITHUB_WORKSPACE "package"
@@ -377,7 +377,7 @@ jobs:
             if($parseErrors.Count -gt 0) { $parseErrors | Format-List | Out-String | Write-Host; throw "PowerShell parse failed: $scriptPath" }
           }
           # Keep the complete buildable source and GUI scripts in a separate archive.
-          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V3.1.12-Source"
+          $sourceRoot = Join-Path $env:RUNNER_TEMP "CSAssist-V4.0.0-Source"
           New-Item -ItemType Directory -Force -Path $sourceRoot | Out-Null
           Copy-Item "src" $sourceRoot -Recurse -Force
           Copy-Item "tests" $sourceRoot -Recurse -Force
@@ -390,61 +390,45 @@ jobs:
           Copy-Item "Desktop\*.cs","Desktop\*.csproj","Desktop\app.manifest" (Join-Path $sourceRoot "Desktop") -Force
           Copy-Item "CMakeLists.txt","README.md",".gitattributes" $sourceRoot -Force
           Get-ChildItem -File -Filter "V1.*.md" | Copy-Item -Destination $sourceRoot -Force
-          Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.9-Guide.md","V3.1.10-Guide.md","V3.1.11-Guide.md","V3.1.12-Guide.md" $sourceRoot -Force
+          Copy-Item "V2.1.14-Guide.md","V3.1.0-Guide.md","V3.1.1-Guide.md","V2.5.1-Guide.md","V3.1.2-Guide.md","V3.1.3-Guide.md","V3.1.4-Guide.md","V3.1.5-Guide.md","V3.1.7-Guide.md","V3.1.9-Guide.md","V3.1.10-Guide.md","V3.1.11-Guide.md","V3.1.12-Guide.md","V4.0.0-Guide.md" $sourceRoot -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $sourceRoot ".github\workflows") | Out-Null
           Copy-Item ".github\workflows\windows-build.yml" (Join-Path $sourceRoot ".github\workflows\windows-build.yml") -Force
-          $buildInfo = "version=3.1.12`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
+          $buildInfo = "version=4.0.0`ncommit=$env:GITHUB_SHA`nref=$env:GITHUB_REF"
           Set-Content (Join-Path $stage "BUILD-INFO.txt") $buildInfo -Encoding UTF8
           Set-Content (Join-Path $sourceRoot "BUILD-INFO.txt") $buildInfo -Encoding UTF8
-          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V3.1.12-Source.zip"
+          $sourceZip = Join-Path $env:GITHUB_WORKSPACE "CSAssist-V4.0.0-Source.zip"
           if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory($sourceRoot,$sourceZip,[System.IO.Compression.CompressionLevel]::Optimal,$false)
           if (-not (Test-Path -LiteralPath $sourceZip)) { throw "Source archive creation failed" }
           Write-Host "Staged Host + Receiver and source archive: $sourceZip"
-      - name: Package V3.1.12 Windows application archive
+      - name: Package V4.0.0 Windows application archive
         shell: pwsh
-        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V3.1.12-Complete-Build.zip') -Force
+        run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V4.0.0-Complete-Build.zip') -Force
       - name: Check release tag identity
         id: release_tag_check
-        if: github.ref == 'refs/heads/v3.1.12-extreme'
+        if: github.ref == 'refs/heads/v4.0-dml-interop-lab'
         shell: pwsh
         run: |
-          $existing = git ls-remote origin refs/tags/v3.1.12
+          $existing = git ls-remote origin refs/tags/v4.0.0-dml-preview.1
           if ($LASTEXITCODE -ne 0) { throw "Unable to check release tag" }
           if ($existing -and (($existing -split "\s+")[0] -ne $env:GITHUB_SHA)) {
-            Write-Host "v3.1.12 release tag already points to a previously published commit. Keep that immutable release and publish this exact build as workflow artifacts."
+            Write-Host "v4.0.0-dml-preview.1 tag already points to a different commit; keep the immutable release and choose a new preview tag."
             "publish_release=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             "publish_release=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
-      - name: Publish V3.1.12 build and source release assets
-        if: github.ref == 'refs/heads/v3.1.12-extreme' && steps.release_tag_check.outputs.publish_release == 'true'
+      - name: Publish CSAssist V4.0.0 DML preview release
+        if: github.ref == 'refs/heads/v4.0-dml-interop-lab' && steps.release_tag_check.outputs.publish_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1.12
+          tag_name: v4.0.0-dml-preview.1
           target_commitish: ${{ github.sha }}
-          name: CSAssist V3.1.12 Extreme Binding Experiment
+          name: CSAssist V4.0.0 DML GPU Input Preview
           draft: false
           prerelease: true
           files: |
-            CSAssist-V3.1.12-Complete-Build.zip
-            CSAssist-V3.1.12-Source.zip
-      - name: Upload Windows application
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: CSAssist-V3.1.12-Complete-Build
-          path: package/*
-          if-no-files-found: error
-      - name: Upload V3.1.12 source archive
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: CSAssist-V3.1.12-Source
-          path: CSAssist-V3.1.12-Source.zip
-          if-no-files-found: error
-
+            CSAssist-V4.0.0-Complete-Build.zip
   quantization-test:
     runs-on: windows-2022
     steps:
