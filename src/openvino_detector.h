@@ -190,7 +190,7 @@ public:
                      <<"the model itself will be opened through std::filesystem::path."<<std::endl;
         }
 
-        std::cout<<"[OpenVINO] Reading ONNX model with Unicode-safe filesystem path..."<<std::endl;
+        std::cout<<"[OpenVINO] Reading ONNX / IR model with Unicode-safe filesystem path..."<<std::endl;
         auto model=core_.read_model(modelPath);
         if(model->inputs().size()!=1 || model->outputs().size()!=1)
             throw std::runtime_error("Expected one input and one output");
@@ -202,6 +202,10 @@ public:
             throw std::runtime_error("Unsupported OpenVINO input. Expected fixed square [1,3,S,S] where S is 256, 320, 416, 512, or 640.");
         if(outputShape.size()!=3 || outputShape[0]!=1 || outputShape[1]<=0 || outputShape[2]!=6)
             throw std::runtime_error("Unsupported OpenVINO output. Expected [1,N,6].");
+        const auto modelOutputType=model->output().get_element_type();
+        if(modelOutputType!=ov::element::f32&&modelOutputType!=ov::element::f16)
+            throw std::runtime_error("Model output must be FP32 or FP16");
+        std::cout<<"[OpenVINO] ModelOutputType="<<modelOutputType.get_type_name()<<std::endl;
         const auto originalType=model->input().get_element_type();
         if(originalType!=ov::element::f32&&originalType!=ov::element::f16)
             throw std::runtime_error("Model input must be FP32 or FP16");
@@ -287,6 +291,10 @@ public:
             auto& request=requests_.back();
             if(request.get_input_tensor().get_element_type()!=inputType_)
                 throw std::runtime_error("Compiled model input type does not match requested input precision");
+            const auto compiledOutputType=request.get_output_tensor().get_element_type();
+            if(compiledOutputType!=ov::element::f32&&compiledOutputType!=ov::element::f16)
+                throw std::runtime_error("Compiled model output must be FP32 or FP16");
+            if(i==0)std::cout<<"[OpenVINO] CompiledOutputType="<<compiledOutputType.get_type_name()<<std::endl;
             const auto compiledOutputShape=request.get_output_tensor().get_shape();
             if(compiledOutputShape.size()!=3 || compiledOutputShape[0]!=1 ||
                compiledOutputShape[1]!=static_cast<size_t>(outputRows_) || compiledOutputShape[2]!=6)
