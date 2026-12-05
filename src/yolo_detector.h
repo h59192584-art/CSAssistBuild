@@ -82,6 +82,10 @@ class YoloDetector {
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;
     std::string preprocessPath_="not initialized";
+    bool memPatternEnabled_=true;
+    // PERF(DML #2): the input Ort::Value wraps the persistent inputBuffer_, so it
+    // only has to be built once instead of on every inference frame.
+    Ort::Value inputTensor_;
 
     void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
         float& meanValue,float& maxValue) {
@@ -113,7 +117,16 @@ public:
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        options.DisableMemPattern();
+        // PERF(DML #1): ORT memory-pattern reuse stays ON. Disabling it (the
+        // previous behaviour) makes every Run re-plan and re-allocate its
+        // intermediate buffers. Restore the old behaviour with
+        // CSASSIST_DML_MEM_PATTERN=0 for a controlled A/B.
+        {
+            char patternFlag[8]{};
+            const DWORD patternLength=GetEnvironmentVariableA("CSASSIST_DML_MEM_PATTERN",patternFlag,8);
+            memPatternEnabled_=!(patternLength==1&&patternFlag[0]=='0');
+            if(!memPatternEnabled_)options.DisableMemPattern();
+        }
         options.SetIntraOpNumThreads(1);
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
@@ -206,15 +219,16 @@ public:
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault));
         inputBuffer_.assign(static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
         preprocessPath_=preprocessBackendName();
+        provider_+=" [mem-pattern="+std::string(memPatternEnabled_?"ON":"OFF")+"]";
+        inputTensor_=Ort::Value::CreateTensor<float>(
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
 
         // Multiple warm-up runs absorb DirectML graph compilation and first-use
         // allocations before live frames enter the inference worker.
-        auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         for(int warmup=0;warmup<5;++warmup) {
-            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
+            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
             if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
         }
     }
@@ -230,11 +244,9 @@ public:
         auto t0=clock::now();
         makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
         auto t1=clock::now();
-        auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
-        auto outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
+        auto outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
         auto t2=clock::now();
 
         std::vector<YoloDetection> detections;
