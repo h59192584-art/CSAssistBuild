@@ -39,14 +39,19 @@ class GpuPreprocessor {
         EventHandle(const EventHandle&)=delete;
         EventHandle& operator=(const EventHandle&)=delete;
     };
+    enum class SlotState { Free, Writing, PendingLatest, Claimed, InFlight, Retiring };
     struct Slot {
         winrt::com_ptr<ID3D11Buffer> buffer;
         winrt::com_ptr<ID3D11UnorderedAccessView> uav;
         winrt::com_ptr<ID3D11Query> query;
         EventHandle ready;
         winrt::com_ptr<ID3D11Query> disjoint,tsBegin,tsEnd;
+        UINT64 signalValue=0;
+        SlotState state=SlotState::Free;
     };
-    std::array<Slot,2> slots_;
+    std::array<Slot,3> slots_;
+    int slotCount_=0;
+    std::mutex slotStateMutex_;
     static constexpr char source_[]=R"HLSL(
 Texture2D<float4> pixels : register(t0);
 RWBuffer<float> nchw : register(u0);
@@ -61,15 +66,15 @@ cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unu
 }
 )HLSL";
 public:
-    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu) {
-        if(!d||!c||requests<1||requests>2)throw std::runtime_error("Invalid GPU preprocessor device or request count");
+    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int slotCount,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu),slotCount_(slotCount) {
+        if(!d||!c||slotCount<1||slotCount>3)throw std::runtime_error("Invalid GPU preprocessor device or slot count");
         winrt::com_ptr<ID3DBlob> code,errors;
         HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
         if(FAILED(hr))throw std::runtime_error(errors?std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()):"D3DCompile failed");
         winrt::check_hresult(dev_->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,shader_.put()));
         D3D11_BUFFER_DESC cd{};cd.ByteWidth=16;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         winrt::check_hresult(dev_->CreateBuffer(&cd,nullptr,constants_.put()));
-        for(int i=0;i<requests;++i){
+        for(int i=0;i<slotCount_;++i){
             auto& s=slots_[i];D3D11_BUFFER_DESC bd{};
             bd.ByteWidth=static_cast<UINT>(size_*size_*3*sizeof(float));bd.Usage=D3D11_USAGE_DEFAULT;
             bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
@@ -101,65 +106,162 @@ public:
         winrt::com_ptr<ID3D11ShaderResourceView> view;
         winrt::check_hresult(dev_->CreateShaderResourceView(texture,nullptr,view.put()));return view;
     }
-    // Returns host-observed wait duration after submission, not GPU execution time.
-    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,double* mutexWaitMs=nullptr,double* submitMs=nullptr,double* shaderMs=nullptr) {
-        auto& s=slots_.at(id);UINT64 signalValue=0;
-        if(shaderMs)*shaderMs=-1;
+    // T1 submits preprocessing without waiting. T2 waits on this slot's fence.
+    void dispatch(ID3D11Texture2D* texture,UINT w,UINT h,int id,
+        std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,
+        double* mutexWaitMs=nullptr,double* submitMs=nullptr) {
+        if(!texture||!w||!h)throw std::runtime_error("GPU preprocess received an empty texture");
+        auto& s=slots_.at(id);
         const auto lockStart=clock::now();
-        clock::time_point submitStart{};
         {
             std::lock_guard<std::mutex> lk(immediateMutex);
-            submitStart=clock::now();
+            const auto submitStart=clock::now();
             if(mutexWaitMs)*mutexWaitMs=std::chrono::duration<double,std::milli>(submitStart-lockStart).count();
             winrt::com_ptr<ID3D11ShaderResourceView> temporary;
             if(!cachedView){temporary=makeView(texture);cachedView=temporary.get();}
             const UINT dims[4]={w,h,static_cast<UINT>(size_),0};
-            if(!cacheConstants_||cachedWidth_!=w||cachedHeight_!=h){ctx_->UpdateSubresource(constants_.get(),0,nullptr,dims,0,0);cachedWidth_=w;cachedHeight_=h;}
-            ID3D11Buffer* cb=constants_.get();ID3D11ShaderResourceView* srv=cachedView;ID3D11UnorderedAccessView* uav=s.uav.get();
-            ctx_->CSSetShader(shader_.get(),nullptr,0);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+            if(!cacheConstants_||cachedWidth_!=w||cachedHeight_!=h){
+                ctx_->UpdateSubresource(constants_.get(),0,nullptr,dims,0,0);
+                cachedWidth_=w;cachedHeight_=h;
+            }
+            ID3D11Buffer* cb=constants_.get();
+            ID3D11ShaderResourceView* srv=cachedView;
+            ID3D11UnorderedAccessView* uav=s.uav.get();
+            ctx_->CSSetShader(shader_.get(),nullptr,0);
+            ctx_->CSSetConstantBuffers(0,1,&cb);
+            ctx_->CSSetShaderResources(0,1,&srv);
+            ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
             if(profileGpu_){ctx_->Begin(s.disjoint.get());ctx_->End(s.tsBegin.get());}
             ctx_->Dispatch((size_+7)/8,(size_+7)/8,1);
             if(profileGpu_){ctx_->End(s.tsEnd.get());ctx_->End(s.disjoint.get());}
-            srv=nullptr;uav=nullptr;cb=nullptr;ctx_->CSSetShaderResources(0,1,&srv);ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);ctx_->CSSetConstantBuffers(0,1,&cb);ctx_->CSSetShader(nullptr,nullptr,0);
-            if(fence_){signalValue=++fenceValue_;winrt::check_hresult(fenceContext_->Signal(fence_.get(),signalValue));}
-            else ctx_->End(s.query.get());
-            // Keep explicit submission: remote OpenCL import must see completed writes.
+            srv=nullptr;uav=nullptr;cb=nullptr;
+            ctx_->CSSetShaderResources(0,1,&srv);
+            ctx_->CSSetUnorderedAccessViews(0,1,&uav,nullptr);
+            ctx_->CSSetConstantBuffers(0,1,&cb);
+            ctx_->CSSetShader(nullptr,nullptr,0);
+            if(fence_){
+                s.signalValue=++fenceValue_;
+                winrt::check_hresult(fenceContext_->Signal(fence_.get(),s.signalValue));
+            }else{
+                s.signalValue=++fenceValue_;
+                ctx_->End(s.query.get());
+            }
             ctx_->Flush();
             if(submitMs)*submitMs=std::chrono::duration<double,std::milli>(clock::now()-submitStart).count();
         }
-        // Explicit GPU completion before handing the shared buffer to OpenCL.
-        // No CPU pixel map or upload on the inference path.
-        const auto waitStart=clock::now();
-        const auto elapsed=[&]{
-            const double wait=std::chrono::duration<double,std::milli>(clock::now()-waitStart).count();
-            if(profileGpu_&&shaderMs){
-                std::lock_guard<std::mutex> lk(immediateMutex);
-                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};UINT64 b=0,e=0;
-                if(ctx_->GetData(s.disjoint.get(),&d,sizeof(d),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&!d.Disjoint&&d.Frequency&&
-                   ctx_->GetData(s.tsBegin.get(),&b,sizeof(b),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&
-                   ctx_->GetData(s.tsEnd.get(),&e,sizeof(e),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&e>=b)
-                    *shaderMs=1000.0*static_cast<double>(e-b)/static_cast<double>(d.Frequency);
-            }
-            return wait;
-        };
-        if(fence_) {
-            auto completed=fence_->GetCompletedValue();
-            if(completed==UINT64_MAX)throw std::runtime_error("D3D11 fence device removed");
-            if(completed<signalValue){
-                winrt::check_hresult(fence_->SetEventOnCompletion(signalValue,s.ready.value));
-                if(WaitForSingleObject(s.ready.value,2000)!=WAIT_OBJECT_0)throw std::runtime_error("GPU preprocess fence event timeout/failure");
-                completed=fence_->GetCompletedValue();
-                if(completed==UINT64_MAX||completed<signalValue)throw std::runtime_error("GPU fence completion invalid");
-            }
-            return elapsed();
-        }
-        const auto deadline=waitStart+std::chrono::seconds(2);
-        for(;;){BOOL done=FALSE;HRESULT hr;{std::lock_guard<std::mutex> lk(immediateMutex);hr=ctx_->GetData(s.query.get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);}
-            winrt::check_hresult(hr);if(hr==S_OK&&done)return elapsed();
-            if(clock::now()>=deadline)throw std::runtime_error("GPU preprocess fence timeout");
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
     }
+
+    double wait(int id,std::mutex& immediateMutex,double* shaderMs=nullptr) {
+        auto& s=slots_.at(id);
+        if(shaderMs)*shaderMs=-1;
+        const auto waitStart=clock::now();
+        const auto elapsed=[&]{return std::chrono::duration<double,std::milli>(clock::now()-waitStart).count();};
+        if(fence_){
+            const UINT64 target=s.signalValue;
+            if(!target)throw std::runtime_error("GPU preprocess slot has no submitted fence value");
+            UINT64 completed=fence_->GetCompletedValue();
+            if(completed==UINT64_MAX)throw std::runtime_error("D3D11 fence device removed");
+            if(completed<target){
+                winrt::check_hresult(fence_->SetEventOnCompletion(target,s.ready.value));
+                if(WaitForSingleObject(s.ready.value,2000)!=WAIT_OBJECT_0)
+                    throw std::runtime_error("GPU preprocess fence event timeout/failure");
+                completed=fence_->GetCompletedValue();
+                if(completed==UINT64_MAX||completed<target)
+                    throw std::runtime_error("GPU fence completion invalid");
+            }
+        }else{
+            const auto deadline=waitStart+std::chrono::seconds(2);
+            for(;;){
+                BOOL done=FALSE;HRESULT hr;
+                {std::lock_guard<std::mutex> lk(immediateMutex);
+                    hr=ctx_->GetData(s.query.get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);}
+                if(FAILED(hr))winrt::check_hresult(hr);
+                if(hr==S_OK&&done)break;
+                if(clock::now()>=deadline)throw std::runtime_error("GPU preprocess query timeout");
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+        if(profileGpu_&&shaderMs){
+            std::lock_guard<std::mutex> lk(immediateMutex);
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};UINT64 b=0,e=0;
+            if(ctx_->GetData(s.disjoint.get(),&d,sizeof(d),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&
+               !d.Disjoint&&d.Frequency&&
+               ctx_->GetData(s.tsBegin.get(),&b,sizeof(b),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&
+               ctx_->GetData(s.tsEnd.get(),&e,sizeof(e),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&e>=b)
+                *shaderMs=1000.0*static_cast<double>(e-b)/static_cast<double>(d.Frequency);
+        }
+        return elapsed();
+    }
+
+    double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,
+        std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,
+        double* mutexWaitMs=nullptr,double* submitMs=nullptr,double* shaderMs=nullptr) {
+        dispatch(texture,w,h,id,immediateMutex,cachedView,mutexWaitMs,submitMs);
+        return wait(id,immediateMutex,shaderMs);
+    }
+
+    bool slotWriteComplete(int id,std::mutex& immediateMutex) {
+        auto& s=slots_.at(id);
+        if(!s.signalValue)return true;
+        if(fence_){
+            const UINT64 completed=fence_->GetCompletedValue();
+            return completed!=UINT64_MAX&&completed>=s.signalValue;
+        }
+        BOOL done=FALSE;HRESULT hr;
+        {std::lock_guard<std::mutex> lk(immediateMutex);
+            hr=ctx_->GetData(s.query.get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);}
+        return hr==S_OK&&done;
+    }
+    int tryAcquireSlot(std::mutex& immediateMutex) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        for(int i=0;i<slotCount_;++i){
+            auto& s=slots_[static_cast<size_t>(i)];
+            if(s.state==SlotState::Retiring&&slotWriteComplete(i,immediateMutex))s.state=SlotState::Free;
+        }
+        for(int i=0;i<slotCount_;++i){
+            auto& s=slots_[static_cast<size_t>(i)];
+            if(s.state==SlotState::Free){s.state=SlotState::Writing;s.signalValue=0;return i;}
+        }
+        return -1;
+    }
+    void markPending(int id) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::Writing)throw std::runtime_error("GPU slot transition Writing -> PendingLatest rejected");
+        s.state=SlotState::PendingLatest;
+    }
+    bool claimPending(int id) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::PendingLatest)return false;
+        s.state=SlotState::Claimed;return true;
+    }
+    void markInFlight(int id) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::Claimed)throw std::runtime_error("GPU slot transition Claimed -> InFlight rejected");
+        s.state=SlotState::InFlight;
+    }
+    void retirePendingSlot(int id,std::mutex& immediateMutex) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::PendingLatest&&s.state!=SlotState::Writing)return;
+        s.state=slotWriteComplete(id,immediateMutex)?SlotState::Free:SlotState::Retiring;
+    }
+    void retireSlot(int id) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::Free)s.state=SlotState::Retiring;
+    }
+    void releaseSlot(int id) {
+        std::lock_guard<std::mutex> lock(slotStateMutex_);
+        auto& s=slots_.at(id);
+        if(s.state!=SlotState::InFlight&&s.state!=SlotState::Claimed)
+            throw std::runtime_error("GPU slot release outside InFlight/Claimed state");
+        s.state=SlotState::Free;s.signalValue=0;
+    }
+    int slotCount() const noexcept {return slotCount_;}
+
     // Diagnostic-only paired readback: snapshots the exact BGRA ROI and the
     // D3D11 NCHW buffer after the preprocessing fence. This path is sampled,
     // never used for normal inference, and intentionally pays a CPU readback cost.
