@@ -128,9 +128,11 @@ private:
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_PLATFORM,sizeof(platform),&platform,nullptr);
         if(error!=CL_SUCCESS||!platform)
             throw std::runtime_error("Cannot resolve the OpenCL platform for D3D11 interop: "+openClErrorText(error));
-        auto getD3DDevices=reinterpret_cast<clGetDeviceIDsFromD3D11KHR_fn>(
-            clGetExtensionFunctionAddressForPlatform(platform,"clGetDeviceIDsFromD3D11KHR"));
-        if(getD3DDevices&&sharedD3DDevice_){
+        if(!adapterLuidMatched_){
+            auto getD3DDevices=reinterpret_cast<clGetDeviceIDsFromD3D11KHR_fn>(
+                clGetExtensionFunctionAddressForPlatform(platform,"clGetDeviceIDsFromD3D11KHR"));
+            if(!getD3DDevices||!sharedD3DDevice_)
+                throw std::runtime_error("GPU identity ambiguous: neither ov::device::luid nor clGetDeviceIDsFromD3D11KHR is available");
             cl_uint count=0;
             error=getD3DDevices(platform,CL_D3D11_DEVICE_KHR,sharedD3DDevice_,CL_PREFERRED_DEVICES_FOR_D3D11_KHR,0,nullptr,&count);
             if(error!=CL_SUCCESS||count==0)throw std::runtime_error("OpenCL cannot enumerate the selected D3D11 adapter");
@@ -139,8 +141,6 @@ private:
             if(error!=CL_SUCCESS||std::find(associated.begin(),associated.end(),sharedClDevice_)==associated.end())
                 throw std::runtime_error("OpenVINO shared OpenCL context does not match the selected DXGI/D3D11 adapter");
             std::cout<<"[GPU-DEVICE] clGetDeviceIDsFromD3D11KHR association verified"<<std::endl;
-        }else if(!adapterLuidMatched_){
-            throw std::runtime_error("GPU identity ambiguous: neither ov::device::luid nor clGetDeviceIDsFromD3D11KHR verified the adapter");
         }
         size_t extensionBytes=0;
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes);
