@@ -1,7 +1,7 @@
 name: Build CSAssist V4.0.3 DirectML HOST Guard
 on:
   push:
-    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v4.0-dml-interop-lab, v4.0.1-performance-fix, v4.0.3-dml-host-guard, v4.0.3-dml-host-guard]
+    branches: [v3.1.7-gpu-diagnostics, v3.1.12-extreme, v4.0-dml-interop-lab, v4.0.1-performance-fix, v4.0.2-dml-legacy-baseline, v4.0.3-dml-host-guard]
   workflow_dispatch:
 permissions:
   contents: write
