@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 3.1.12 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 5.0.1 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -33,6 +33,13 @@ if(NOT DEFINED OPENCL_LIBRARY OR NOT EXISTS "${OPENCL_LIBRARY}")
 endif()
 
 find_package(OpenVINO REQUIRED COMPONENTS Runtime)
+
+# Standalone native conversion utility; no capture or output-device dependencies.
+add_executable(OpenVinoIRConverter src/onnx_to_ir.cpp)
+target_compile_features(OpenVinoIRConverter PRIVATE cxx_std_20)
+target_compile_options(OpenVinoIRConverter PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(OpenVinoIRConverter PRIVATE openvino::runtime)
+
 
 add_executable(WGCMonitorROI
   src/main.cpp
