@@ -144,12 +144,17 @@ public:
     const char* bridgeBindingMode() const noexcept {return persistentBridgeBinding_?"PERSISTENT":"PER_FRAME";}
     const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
-        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
+        const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false,const std::string& performanceHint="auto",bool expandedReadOnly=false) {
         reuseBindings_=reuseBindings;profileOps_=profileOps;
         nativeInput_=nativeInput;
         if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
-        activeRequests_=std::clamp(requestedWorkers,1,2);
+        if(requestedWorkers<1||requestedWorkers>(expandedReadOnly&&!sharedDevice&&asyncMode?8:2))
+            throw std::runtime_error("Unsupported OpenVINO request count for selected path");
+        if(performanceHint!="auto"&&performanceHint!="latency"&&performanceHint!="throughput")
+            throw std::runtime_error("Unknown OpenVINO performance hint");
+        if(!expandedReadOnly&&performanceHint!="auto")throw std::runtime_error("Explicit performance hint requires read-only async mode");
+        activeRequests_=requestedWorkers;
         const auto toPriority=[](const std::string& value) {
             if(value=="low")return ov::hint::Priority::LOW;
             if(value=="high")return ov::hint::Priority::HIGH;
@@ -243,18 +248,18 @@ public:
         // Single request: choose low single-image latency.
         // Two independent requests: choose throughput mode with two inflight frames.
         // This is A/B testable because parallel work can compete with game graphics.
-        const auto mode=activeRequests_==2
+        const auto mode=(performanceHint=="throughput"||(performanceHint=="auto"&&activeRequests_>1))
             ?ov::hint::PerformanceMode::THROUGHPUT
             :ov::hint::PerformanceMode::LATENCY;
         std::cout<<"[OpenVINO] Compiling GPU model with "<<activeRequests_
-            <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
+            <<" request(s), "<<(mode==ov::hint::PerformanceMode::THROUGHPUT?"THROUGHPUT":"LATENCY")
             <<" hint..."<<std::endl;
         auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
             ov::AnyMap properties;
             properties.insert(ov::hint::performance_mode(mode));
             if(profileOps_)properties.insert(ov::enable_profiling(true));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
-            if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            if(activeRequests_>1||expandedReadOnly)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
             if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
             compiled_=shared?core_.compile_model(model,*shared,properties):core_.compile_model(model,"GPU",properties);
         };
@@ -305,7 +310,7 @@ public:
             if(!nativeInput_)request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
-        provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
+        provider_="OpenVINO GPU "+std::string(mode==ov::hint::PerformanceMode::THROUGHPUT?"THROUGHPUT":"LATENCY")+
             " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
