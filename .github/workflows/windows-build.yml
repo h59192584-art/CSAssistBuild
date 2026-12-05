@@ -405,15 +405,6 @@ jobs:
       - name: Package V4.0.1 Windows application archive
         shell: pwsh
         run: Compress-Archive -Path (Join-Path $PWD 'package/*') -DestinationPath (Join-Path $PWD 'CSAssist-V4.0.1-Complete-Build.zip') -Force
-      - name: Upload V4.0.1 build and source archives
-        uses: actions/upload-artifact@v4
-        with:
-          name: CSAssist-V4.0.1-Build-and-Source
-          path: |
-            CSAssist-V4.0.1-Complete-Build.zip
-            CSAssist-V4.0.1-Source.zip
-          if-no-files-found: error
-          retention-days: 30
       - name: Check release tag identity
         id: release_tag_check
         if: github.ref == 'refs/heads/v4.0.1-performance-fix'
