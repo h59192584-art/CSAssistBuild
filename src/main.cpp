@@ -1755,7 +1755,7 @@ class Engine {
                     }
                     if(failedSlot>=0)gpuSlotRetired[static_cast<size_t>(failedSlot)]=true;
                 }
-                if(failedSlot>=0)gpuPreprocessor->retireSlot(failedSlot);
+                if(failedSlot>=0){std::lock_guard<std::mutex> lock(inferenceMtx);gpuPreprocessor->retireSlot(failedSlot);}
                 wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
         }
@@ -1788,8 +1788,8 @@ class Engine {
                     // copied into its own buffer. NMS/coordinate work follows.
                     ovDetector->completeRemoteFrame(id);
                     if(gpuSlot>=0){
-                        gpuPreprocessor->releaseSlot(gpuSlot);
                         std::lock_guard<std::mutex> lock(inferenceMtx);
+                        gpuPreprocessor->releaseSlot(gpuSlot);
                         gpuSlotFrames[static_cast<size_t>(gpuSlot)].reset();
                         gpuSlotRetired[static_cast<size_t>(gpuSlot)]=false;
                     }
@@ -1837,8 +1837,8 @@ class Engine {
                 if(!requestReleased){
                     try{ovDetector->completeRemoteFrame(id);}catch(...){}
                     if(gpuSlot>=0){
-                        try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}
                         std::lock_guard<std::mutex> lock(inferenceMtx);
+                        try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}
                         gpuSlotRetired[static_cast<size_t>(gpuSlot)]=true;
                     }
                     {std::lock_guard<std::mutex> lock(inferenceMtx);
@@ -1852,8 +1852,8 @@ class Engine {
                 std::runtime_error e("Unknown callback exception");
                 if(!requestReleased){
                     try{ovDetector->completeRemoteFrame(id);}catch(...){}
-                    if(gpuSlot>=0){try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}}
                     {std::lock_guard<std::mutex> lock(inferenceMtx);
+                        if(gpuSlot>=0){try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}gpuSlotRetired[static_cast<size_t>(gpuSlot)]=true;}
                         auto& current=asyncJobs[id];
                         if(current.creditReserved&&!current.creditReturned&&inFlightCount>0)--inFlightCount;
                         if(gpuSlot>=0)gpuSlotRetired[static_cast<size_t>(gpuSlot)]=true;
