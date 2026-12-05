@@ -2237,51 +2237,51 @@ public:
                 inferenceWorkerCount=std::clamp(ovWorkers,1,2);
                 if(ovRemote&&remoteContextReady) {
                     try {
-                        // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
                         const std::string sync=(!remoteCallback&&gpuSyncPreference=="auto")?"query":gpuSyncPreference;
-                        gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
+                        gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),3,sync,reuseGpuState,gpuTimestampProfile);
                         gpuFramePool.reserve(4);
-                        ovDetector->setPersistentBridgeBinding(persistentGpuBinding);
-                        for(int id=0;id<inferenceWorkerCount;++id) {
+                        for(int slot=0;slot<3;++slot) {
                             std::vector<float> expectedInput;
-                            gpuPreprocessor->selfTest(gpuMtx,id,&expectedInput);
+                            gpuPreprocessor->selfTest(gpuMtx,slot,&expectedInput);
                             std::vector<float> firstOutput,secondOutput;
-                            const auto firstHash=ovDetector->bindRemote(id,gpuPreprocessor->buffer(id),expectedInput,persistentGpuBinding?&firstOutput:nullptr);
-                            const auto alternate=gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id);
-                            const auto secondHash=ovDetector->validateRemoteInput(id,alternate,persistentGpuBinding?&secondOutput:nullptr);
-                            if(firstHash==secondHash)throw std::runtime_error("GPU bridge startup output unchanged across independent patterns");
-                            std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
-                            if(persistentGpuBinding){
-                                const auto distinct=compareGpuRemoteAndHostOutputs(firstOutput,secondOutput);
-                                if(!distinct.valid||distinct.matches)throw std::runtime_error("Persistent binding test requires distinguishable reference outputs");
-                                for(int pass=0;pass<8;++pass){
-                                    const bool second=(pass%2)!=0;
-                                    (void)gpuPreprocessor->writeAlternateTestPattern(gpuMtx,id,second);
-                                    ovDetector->validatePersistentFrame(id,second?secondOutput:firstOutput,remoteCallback);
-                                }
-                                std::cout<<"[GPU-INPUT] Persistent binding consecutive A/B test passed for slot "<<id<<std::endl;
+                            const auto firstHash=ovDetector->bindRemoteSlot(slot,gpuPreprocessor->buffer(slot),expectedInput,&firstOutput);
+                            const auto alternate=gpuPreprocessor->writeAlternateTestPattern(gpuMtx,slot,true);
+                            const auto secondHash=ovDetector->validateRemoteInput(slot,alternate,&secondOutput);
+                            if(firstHash==secondHash)throw std::runtime_error("Direct RemoteTensor startup output unchanged across independent patterns");
+                            const auto distinct=compareGpuRemoteAndHostOutputs(firstOutput,secondOutput);
+                            if(!distinct.valid||distinct.matches)
+                                throw std::runtime_error("Direct RemoteTensor slot A/B validation requires distinguishable reference outputs");
+                            for(int pass=0;pass<8;++pass){
+                                const bool useAlternate=(pass%2)!=0;
+                                (void)gpuPreprocessor->writeAlternateTestPattern(gpuMtx,slot,useAlternate);
+                                ovDetector->validateRemoteSlotFrame(slot,useAlternate?secondOutput:firstOutput,remoteCallback);
                             }
+                            std::cout<<"[GPU-INPUT] Three-slot direct RemoteTensor A/B test passed for slot "<<slot<<std::endl;
                         }
-                        preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
-                        std::cout<<"[GPU-INPUT] Bridge binding="<<ovDetector->bridgeBindingMode()<<std::endl;
-                        std::cout<<"[GPU-INPUT] Bridge sync="<<ovDetector->bridgeSyncMode()<<" | separate in-order OpenCL queue per request"<<std::endl;
-                        std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
+                        preprocessPathName="D3D11_DIRECT_REMOTE_TENSOR_FP32";
+                        std::cout<<"[GPU-INPUT] Binding="<<ovDetector->bridgeBindingMode()<<std::endl;
+                        std::cout<<"[GPU-INPUT] Synchronization="<<ovDetector->bridgeSyncMode()
+                                 <<" | OpenVINO plugin owns D3D11/CL acquire-release"<<std::endl;
+                        std::cout<<"[GPU-INPUT] T1 submits crop+preprocess | T2 waits slot fence and dispatches async request"
+                                 <<" | T3 snapshots output and releases request/slot before postprocess"<<std::endl;
+                        std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()
+                                 <<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")
+                                 <<" | GPU input slots=3 | in-flight credits="<<maxInFlightRequests<<std::endl;
                         gpuPathEnabled.store(true,std::memory_order_release);
-                        std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
+                        std::cout<<"[GPU-INPUT] Ready: all three D3D11 RemoteTensor slots passed identity, readback and same-input inference validation"<<std::endl;
                     } catch(const std::exception& remoteError) {
-                        // Never leave a partially bound request or silently feed an
-                        // unverified RemoteTensor. Keep OpenVINO GPU inference alive
-                        // through its known-good host tensor input path instead.
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             try{ovDetector->releaseRemoteBinding(id);}catch(...){}
                         }
                         gpuPreprocessor.reset();
                         gpuFramePool.clear();
+                        gpuSlotFrames.fill(nullptr);gpuSlotRetired.fill(false);inferenceGpuSlot=-1;
                         gpuPathEnabled.store(false,std::memory_order_release);
                         preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_REJECTED";
-                        std::cerr<<"[GPU-INPUT] RemoteTensor path rejected; falling back to OpenVINO GPU host input. Reason: "
+                        std::cerr<<"[GPU-INPUT] Direct RemoteTensor path rejected; falling back to OpenVINO GPU host input. Reason: "
                                  <<remoteError.what()<<std::endl;
                     }
+                }
                 } else if(ovRemote) {
                     preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_CONTEXT_UNAVAILABLE";
                 }
