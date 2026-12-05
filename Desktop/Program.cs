@@ -44,7 +44,7 @@ namespace CSAssist.Desktop {
   public MainWindow(string testRoot=null){root=(testRoot??AppDomain.CurrentDomain.BaseDirectory).TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);configRecoveryRequired=true;Program.LogException(host,e,"ReadConfig");MessageBox.Show("原配置无法加载，已保留原文件。请检查参数并明确点击保存 / 应用后才能启动。\n"+e.Message,"配置恢复");}
    previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
-   Title="CSAssist 3.1.12 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
+   Title="CSAssist 5.0.1 | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
    header.Children.Add(new TextBlock{Text="CSAssist  3.1.12",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
@@ -115,6 +115,7 @@ namespace CSAssist.Desktop {
    var row=new WrapPanel();
    row.Children.Add(Btn("选择 ONNX / IR",()=>{var o=new OpenFileDialog{Filter="ONNX / IR 模型 (*.onnx;*.xml)|*.onnx;*.xml|ONNX (*.onnx)|*.onnx|OpenVINO IR (*.xml)|*.xml",CheckFileExists=true};if(o.ShowDialog()==true){((TextBox)edits["model"]).Text=o.FileName;_ = InspectModel();}}));
    row.Children.Add(Btn("检查模型",(Func<Task>)InspectModel));
+   row.Children.Add(Btn("ONNX 一键转 IR",(Func<Task>)ConvertOnnxToIr));
    row.Children.Add(Btn("打开 INT8 校准工具",()=>{var path=IOPath.Combine(root,"Tools","Quantize-INT8.bat");if(!File.Exists(path))throw new FileNotFoundException("量化工具缺失");Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true,WorkingDirectory=IOPath.GetDirectoryName(path)});}));
    m.Children.Add(row);m.Children.Add(Txt("采集方式：monitor / window 为 WGC；dxgi / gdi 为屏幕采集。切换后重启。GDI 轮询帧可能重复，建议关闭预览进行性能对比。"));m.Children.Add(Txt("模型输入支持 256 / 320 / 416 / 512 / 640。只检查结构，不代表模型精度或驱动兼容性已验证。"));
    var puzzleRow=new WrapPanel();
@@ -240,7 +241,7 @@ namespace CSAssist.Desktop {
   void ExportStudy(){if(measured==null)throw new InvalidOperationException("没有已完成测量");var s=new SaveFileDialog{Filter="测量报告 (*.txt)|*.txt",FileName="measurement-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".txt"};if(s.ShowDialog()==true)File.WriteAllText(s.FileName,measured.Text,new UTF8Encoding(true));}
   void BuildPerformance(){var p=Page("性能 / 日志","性能监控","最新 60 个采样点；核心逐秒输出统计。GPU 性能计数器不可用时显示未知。");graph=new Canvas{Height=190,Background=new SolidColorBrush(Color.FromRgb(24,33,47)),ClipToBounds=true,Margin=new Thickness(0,5,0,10)};graph.SizeChanged+=(s,e)=>DrawGraph();p.Children.Add(graph);p.Children.Add(Txt("蓝：采集 FPS   绿：推理 FPS   纵轴自动缩放"));perfDetails=Txt("等待推理启动");p.Children.Add(perfDetails);var row=new WrapPanel();row.Children.Add(Btn("采样 30 秒",()=>{if(!Running())throw new Exception("请先启动推理");sample.Clear();sampleUntil=DateTime.Now.AddSeconds(30);sampleStatus.Text="采样中";}));row.Children.Add(Btn("导出 CSV",()=>Export()));row.Children.Add(Btn("复制诊断日志",()=>Clipboard.SetText(string.Join(Environment.NewLine,logLines))));p.Children.Add(row);sampleStatus=Txt("未采样");p.Children.Add(sampleStatus);logBox=new TextBox{IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.NoWrap,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Height=230,FontFamily=new FontFamily("Consolas"),FontSize=12};p.Children.Add(logBox);}
   void BuildAccessibilityPractice(){var p=Page("无障碍练习","离线辅助点击练习","区域随练习图形尺寸自动变化；保留单击、长按、触发等待、冷却、右键强制授权。");p.Children.Add(Txt("练习目标由本程序绘制，事件只改变练习窗口内的状态和计数；不连接推理结果、不向其他窗口或设备发送鼠标事件。"));p.Children.Add(Btn("打开练习窗口",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止主程序推理，再进行独立练习");var w=new AccessibilityPracticeWindow{Owner=this};w.ShowDialog();}));}
-  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认 180 FPS 选项表示旧版不限速提交，自动 GPU 限频默认关闭；OpenVINO 默认使用同步推理和 MEDIUM / MEDIUM 队列提示。准星识别关闭时不执行扫描。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V3.1.12-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
+  void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认 180 FPS 选项表示旧版不限速提交，自动 GPU 限频默认关闭；OpenVINO 默认使用同步推理和 MEDIUM / MEDIUM 队列提示。准星识别关闭时不执行扫描。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V5.0.1-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
   void LoadEdits(Dictionary<string,string>d){foreach(var s in Settings.Specs){string v=d[s.Key];if(edits[s.Key] is CheckBox ck)ck.IsChecked=v=="true";else if(edits[s.Key] is ComboBox cb)cb.SelectedItem=v;else ((TextBox)edits[s.Key]).Text=v;}((CheckBox)edits["assist_enabled"]).IsChecked=false;((CheckBox)edits["puzzle_enabled"]).IsChecked=false;}
   Dictionary<string,string> ReadEdits(){var d=new Dictionary<string,string>();foreach(var s in Settings.Specs){Control e=edits[s.Key];d[s.Key]=e is CheckBox ck?(ck.IsChecked==true?"true":"false"):e is ComboBox cb?(cb.SelectedItem as string??""):((TextBox)e).Text.Trim();}return d;}
   Dictionary<string,string> Validated(){var d=ReadEdits();string err=Settings.Validate(d);if(err!=null)throw new InvalidDataException(err);return d;}
@@ -264,6 +265,52 @@ namespace CSAssist.Desktop {
     bool restart=startedSettings!=null&&Settings.Specs.Any(s=>!s.Live&&d[s.Key]!=startedSettings[s.Key]);
     applyStatus.Text="已写入，等待核心确认 #"+revision+(updatePuzzle?"；轨迹快照 #"+revision+"，下一次双键触发加载":"")+(restart?"；另有启动项需重启":"");
    }else applyStatus.Text="已保存，下次启动生效";
+  }
+  async Task ConvertOnnxToIr(){
+   if(Running()||starting||stopping||closing)throw new InvalidOperationException("请先停止推理，再转换模型。");
+   var source=IOPath.GetFullPath(((TextBox)edits["model"]).Text);
+   if(!File.Exists(source)||!IOPath.GetExtension(source).Equals(".onnx",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("请先选择一个 ONNX 模型。");
+   var original=ModelInfo.Read(source);
+   var exe=IOPath.Combine(host,"OpenVinoIRConverter.exe");
+   if(!File.Exists(exe))throw new FileNotFoundException("缺少 OpenVinoIRConverter.exe");
+   var dialog=new Window{Title="ONNX 一键转换为 IR",Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,SizeToContent=SizeToContent.Height,Width=480,ResizeMode=ResizeMode.NoResize};
+   var panel=new StackPanel{Margin=new Thickness(20)};
+   panel.Children.Add(new TextBlock{Text="权重保存方式（不等同于推理输出精度）",TextWrapping=TextWrapping.Wrap});
+   var weight=new ComboBox{ItemsSource=new[]{"FP32（不额外压缩）","FP16（压缩权重）"},SelectedIndex=0,Margin=new Thickness(0,6,0,12)};
+   panel.Children.Add(weight);
+   panel.Children.Add(new TextBlock{Text="IR 输出张量精度"});
+   var output=new ComboBox{ItemsSource=new[]{"保留原模型输出精度","FP32","FP16"},SelectedIndex=0,Margin=new Thickness(0,6,0,12)};
+   panel.Children.Add(output);
+   panel.Children.Add(new TextBlock{Text="转换将在原 ONNX 旁创建新文件夹；不覆盖原模型或已有 IR。",TextWrapping=TextWrapping.Wrap});
+   var ok=new Button{Content="开始转换",IsDefault=true,Margin=new Thickness(0,14,0,0),MinHeight=34};
+   ok.Click+=(s,e)=>dialog.DialogResult=true;panel.Children.Add(ok);dialog.Content=panel;
+   if(dialog.ShowDialog()!=true)return;
+   string mode=weight.SelectedIndex==1?"fp16":"fp32",outMode=output.SelectedIndex==1?"fp32":output.SelectedIndex==2?"fp16":"preserve";
+   string stem=IOPath.GetFileNameWithoutExtension(source);
+   string dest=IOPath.Combine(IOPath.GetDirectoryName(source),stem+"_ir_"+mode+"_"+outMode);
+   if(Directory.Exists(dest)||File.Exists(dest))throw new IOException("输出目录已存在，请移动或重命名该目录后重试："+dest);
+   string xml=IOPath.Combine(dest,stem+".xml");
+   starting=true;tabs.IsEnabled=false;startButton.IsEnabled=false;
+   modelStatus.Text="正在转换 ONNX → IR…";status.Text=modelStatus.Text;
+   try{
+    await Task.Run(()=>{
+     var psi=new ProcessStartInfo{FileName=exe,Arguments=string.Join(" ",new[]{source,dest,mode,outMode}.Select(Quote)),WorkingDirectory=host,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+     using(var p=Process.Start(psi)){
+      var stdout=p.StandardOutput.ReadToEndAsync();var stderr=p.StandardError.ReadToEndAsync();
+      if(!p.WaitForExit(300000)){p.Kill();p.WaitForExit();throw new TimeoutException("转换超过 5 分钟，已停止。");}
+      Task.WaitAll(stdout,stderr);
+      if(p.ExitCode!=0)throw new InvalidOperationException("IR 转换失败："+stderr.Result);
+     }
+     var result=ModelInfo.Read(xml);
+     if(result.Size!=original.Size||result.Rows!=original.Rows)throw new InvalidDataException("转换后的模型尺寸或输出行数不一致。");
+    });
+    if(closing)return;
+    ((TextBox)edits["model"]).Text=xml;
+    ((ComboBox)edits["backend"]).SelectedItem="openvino";
+    await InspectModel();
+    status.Text="IR 转换成功，已选择新模型；请保存 / 应用。";
+    MessageBox.Show("转换成功："+Environment.NewLine+xml,"ONNX → IR",MessageBoxButton.OK,MessageBoxImage.Information);
+   }finally{starting=false;tabs.IsEnabled=true;UpdateButtons();}
   }
   async Task InspectModel(){int ticket=++inspectionGeneration;string p=((TextBox)edits["model"]).Text;modelStatus.Text="模型检查中…";try{var m=await Task.Run(()=>ModelInfo.Read(p));if(ticket!=inspectionGeneration||p!=((TextBox)edits["model"]).Text)return;((ComboBox)edits["model_size"]).SelectedItem=m.Size.ToString(C);modelStatus.Text="模型："+m.Size+" × "+m.Size+" | 输出 "+m.Rows+" × 6 | "+(m.Bytes/1048576.0).ToString("F1",C)+" MB；结构检查通过"+(m.Quantized?" | 检测到 8-bit FakeQuantize":"");status.Text=modelStatus.Text;}catch(Exception e){if(ticket!=inspectionGeneration||p!=((TextBox)edits["model"]).Text)return;Program.LogException(host,e,"InspectModel");modelStatus.Text="模型预检失败："+e.Message;status.Text=modelStatus.Text;}}
   void ResetSessionUi(){
