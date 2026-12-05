@@ -292,7 +292,7 @@ class Engine {
     bool preferDxgiOutput1=true;
     std::atomic<bool> usingDxgiOutput1{false};
     std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuRemoteBindLastMs{-1.0};
-    std::atomic<double> gpuBridgeAcquireEnqueueMs{-1.0},gpuBridgeCopyEnqueueMs{-1.0},gpuBridgeReleaseEnqueueMs{-1.0},gpuBridgeWaitMs{-1.0},gpuBridgeBindMs{-1.0};
+    std::atomic<double> gpuRemoteBindMs{-1.0};
     std::atomic<uint64_t> gpuRemoteBindings{0},gpuRemoteBindFailures{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
@@ -1662,7 +1662,7 @@ class Engine {
                     catch(...){++gpuRemoteBindFailures;throw;}
                     ++gpuRemoteBindings;
                     gpuRemoteBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bindStart).count(),std::memory_order_relaxed);
-                    gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
+                    gpuRemoteBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
                     gpuPreprocessor->markInFlight(job.gpuSlot);
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
@@ -2859,7 +2859,7 @@ public:
                 <<" | GpuRemoteBindLastMs="<<gpuRemoteBindLastMs.load(std::memory_order_relaxed)
                 <<" | GpuRemoteSyncOwnership="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
                 <<" | GpuRemoteBindingMode="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeBindingMode():"OFF")
-                <<" | GpuBridgeBindLastMs="<<gpuBridgeBindMs.load(std::memory_order_relaxed)
+                <<" | GpuRemoteBindMs="<<gpuRemoteBindMs.load(std::memory_order_relaxed)
                 <<" | AsyncWakeMode="<<(callbackPipeline?(splitAsyncWake?"SPLIT":"LEGACY"):"OFF")
                 <<" | AsyncDispatchPriority="<<asyncDispatchPriority.load()
                 <<" | AsyncCompletionPriority="<<asyncCompletionPriority.load()
