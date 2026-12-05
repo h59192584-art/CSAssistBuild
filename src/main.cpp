@@ -1753,9 +1753,8 @@ class Engine {
                         current.creditReturned=true;
                         asyncJobs[id]=AsyncJob{};
                     }
-                    if(failedSlot>=0)gpuSlotRetired[static_cast<size_t>(failedSlot)]=true;
+                    if(failedSlot>=0){gpuSlotRetired[static_cast<size_t>(failedSlot)]=true;gpuPreprocessor->retireSlot(failedSlot);}
                 }
-                if(failedSlot>=0){std::lock_guard<std::mutex> lock(inferenceMtx);gpuPreprocessor->retireSlot(failedSlot);}
                 wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
         }
