@@ -1,3 +1,7 @@
+# CSAssist V5.0.2 — integrated offline asynchronous model validation
+
+The full desktop package now includes a GUI entry point for independent synthetic-input OpenVINO sync/async validation and saved measurement reports. The live capture and device-control paths are unchanged. See [V5.0.2 guide](V5.0.2-Guide.md).
+
 # CSAssist V5.0.1 — native ONNX to OpenVINO IR conversion
 
 One-click desktop conversion with independent weight compression and FP32/FP16 output tensor selection; native C++ runtime, no Python required in the distributed app. Conversion reload checks and offline synthetic CPU regression added. Based on the original v3.1.12 tag. See [V5.0.1 guide](V5.0.1-Guide.md).
