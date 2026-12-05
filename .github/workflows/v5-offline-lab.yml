@@ -1,0 +1,32 @@
+name: V5.0.0 offline OpenVINO lab
+on:
+  push:
+    branches: [v5.0.0-openvino-lab]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-lab:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install lab dependencies
+        run: python -m pip install "openvino>=2025.4,<2027" "numpy>=1.26,<3"
+      - name: Run deterministic regression tests
+        run: python -m unittest discover -s Tools -p test_openvino_offline_lab.py -v
+      - name: Run real CPU synthetic model
+        run: python Tools/openvino_offline_lab.py --synthetic --device CPU --iterations 30 --report cpu-validation.json
+      - name: Upload validated lab source and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: V5.0.0-dev-Offline-Lab
+          path: |
+            Tools/openvino_offline_lab.py
+            Tools/test_openvino_offline_lab.py
+            V5.0.0-Guide.md
+            cpu-validation.json
+          if-no-files-found: error
