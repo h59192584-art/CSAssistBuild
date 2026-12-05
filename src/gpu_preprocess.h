@@ -46,7 +46,10 @@ class GpuPreprocessor {
         EventHandle ready;
         winrt::com_ptr<ID3D11Query> disjoint,tsBegin,tsEnd;
     };
-    std::array<Slot,2> slots_;
+    std::array<Slot,8> slots_;
+    int activeSlots_=0;
+    Slot& slot(int id){if(id<0||id>=activeSlots_)throw std::out_of_range("Inactive GPU preprocessor slot");return slots_.at(static_cast<size_t>(id));}
+    const Slot& slot(int id) const {if(id<0||id>=activeSlots_)throw std::out_of_range("Inactive GPU preprocessor slot");return slots_.at(static_cast<size_t>(id));}
     static constexpr char source_[]=R"HLSL(
 Texture2D<float4> pixels : register(t0);
 RWBuffer<float> nchw : register(u0);
@@ -62,7 +65,8 @@ cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unu
 )HLSL";
 public:
     GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu) {
-        if(!d||!c||requests<1||requests>2)throw std::runtime_error("Invalid GPU preprocessor device or request count");
+        if(!d||!c||requests<1||requests>static_cast<int>(slots_.size()))throw std::runtime_error("Invalid GPU preprocessor device or request count");
+        activeSlots_=requests;
         winrt::com_ptr<ID3DBlob> code,errors;
         HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
         if(FAILED(hr))throw std::runtime_error(errors?std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()):"D3DCompile failed");
@@ -90,7 +94,7 @@ public:
         }
     }
     const char* syncMode() const noexcept {return fence_?"FENCE_EVENT":"QUERY_POLL";}
-    ID3D11Buffer* buffer(int i) const {return slots_.at(i).buffer.get();}
+    ID3D11Buffer* buffer(int i) const {return slot(i).buffer.get();}
     // GPU crop texture, owned by the caller until commands complete.
     winrt::com_ptr<ID3D11Texture2D> makeTexture(UINT w,UINT h) {
         D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;
@@ -103,7 +107,7 @@ public:
     }
     // Returns host-observed wait duration after submission, not GPU execution time.
     double run(ID3D11Texture2D* texture,UINT w,UINT h,int id,std::mutex& immediateMutex,ID3D11ShaderResourceView* cachedView=nullptr,double* mutexWaitMs=nullptr,double* submitMs=nullptr,double* shaderMs=nullptr) {
-        auto& s=slots_.at(id);UINT64 signalValue=0;
+        auto& s=slot(id);UINT64 signalValue=0;
         if(shaderMs)*shaderMs=-1;
         const auto lockStart=clock::now();
         clock::time_point submitStart{};

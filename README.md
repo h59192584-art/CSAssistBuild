@@ -1,6 +1,6 @@
-# CSAssist V5.0.3 — live read-only asynchronous model inference
+# CSAssist V5.0.3 — live expanded asynchronous model inference (experimental revision)
 
-The full desktop package adds an explicit opt-in expanded asynchronous mode for the actual read-only OpenVINO host-input inference pipeline. The original device-output and RemoteTensor paths are unchanged. See [V5.0.3 guide](V5.0.3-Guide.md).
+The desktop package supports explicit opt-in expanded asynchronous inference with OpenVINO host or verified remote input. Device output remains independently opt-in; remote execution uses callbacks in expanded mode. Hardware validation is pending. See [V5.0.3 guide](V5.0.3-Guide.md).
 
 # CSAssist V5.0.2 — integrated offline asynchronous model validation
 

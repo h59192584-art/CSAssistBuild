@@ -149,11 +149,11 @@ public:
         nativeInput_=nativeInput;
         if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
-        if(requestedWorkers<1||requestedWorkers>(expandedReadOnly&&!sharedDevice&&asyncMode?8:2))
+        if(requestedWorkers<1||requestedWorkers>(expandedReadOnly&&asyncMode?8:2))
             throw std::runtime_error("Unsupported OpenVINO request count for selected path");
         if(performanceHint!="auto"&&performanceHint!="latency"&&performanceHint!="throughput")
             throw std::runtime_error("Unknown OpenVINO performance hint");
-        if(!expandedReadOnly&&performanceHint!="auto")throw std::runtime_error("Explicit performance hint requires read-only async mode");
+        if(!expandedReadOnly&&performanceHint!="auto")throw std::runtime_error("Explicit performance hint requires expanded async mode");
         activeRequests_=requestedWorkers;
         const auto toPriority=[](const std::string& value) {
             if(value=="low")return ov::hint::Priority::LOW;

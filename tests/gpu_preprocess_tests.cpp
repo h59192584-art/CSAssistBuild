@@ -17,6 +17,7 @@ int main(){
             const auto match=compareGpuRemoteTensorInput(actual,expected,0);
             if(!match.valid||!match.matches)throw std::runtime_error("alternate pattern mismatch");
         }std::cout<<"mode="<<gpu.syncMode()<<" side="<<side<<" cache="<<cache<<" passed\n";}}
-        std::cout<<"D3D11 WARP shader validation passed (5 sizes, 2 slots, query and auto)\n";return 0;
+        for(int count:{4,8}){GpuPreprocessor gpu(dev.get(),ctx.get(),256,count,"query");for(int id=0;id<count;++id){gpu.selfTest(mu,id);for(int prev=0;prev<id;++prev)if(gpu.buffer(id)==gpu.buffer(prev))throw std::runtime_error("GPU slot buffer alias");}bool rejected=false;try{gpu.buffer(count);}catch(const std::out_of_range&){rejected=true;}if(!rejected)throw std::runtime_error("Inactive GPU slot accepted");}
+        std::cout<<"D3D11 WARP shader validation passed (5 sizes; 2/4/8 slots)\n";return 0;
     }catch(winrt::hresult_error const& e){std::wcerr<<e.message().c_str()<<L"\n";return 1;}catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

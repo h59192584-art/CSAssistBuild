@@ -1517,7 +1517,7 @@ class Engine {
             std::lock_guard<std::mutex> lock(gpuMtx);
             const double captureLock=std::chrono::duration<double,std::milli>(Clock::now()-captureLockStart).count();
             for(auto& f:gpuFramePool)if(f.use_count()==1){out=f;break;}
-            if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
+            if(!out&&gpuFramePool.size()<static_cast<size_t>(inferenceWorkerCount)+2){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
             if(!out->texture||out->width!=w||out->height!=h){
                 auto texture=gpuPreprocessor->makeTexture(w,h);auto view=gpuPreprocessor->makeView(texture.get());
@@ -2104,7 +2104,7 @@ public:
                         // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
                         const std::string sync=(!remoteCallback&&gpuSyncPreference=="auto")?"query":gpuSyncPreference;
                         gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),ovDetector->inputSize(),inferenceWorkerCount,sync,reuseGpuState,gpuTimestampProfile);
-                        gpuFramePool.reserve(4);
+                        gpuFramePool.reserve(static_cast<size_t>(inferenceWorkerCount)+2);
                         ovDetector->setPersistentBridgeBinding(persistentGpuBinding);
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             std::vector<float> expectedInput;
@@ -3793,10 +3793,11 @@ int wmain(int argc,wchar_t** argv) {
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
         if(ovReadOnlyAsync){
-            if(assistArm||makcuTest||!preferOpenVino||cpu||ovRemote||!eventDispatch||!puzzlePath.empty()||physicalMotionMask)
-                throw std::runtime_error("Expanded asynchronous inference requires read-only OpenVINO GPU HOST input without device output");
+            if(makcuTest||!preferOpenVino||cpu||!eventDispatch)
+                throw std::runtime_error("Expanded asynchronous inference requires OpenVINO GPU and event dispatch in a normal inference session");
             ovAsync=true;
-            std::cout<<"[OpenVINO] Expanded live read-only async mode; device output disabled"<<std::endl;
+            if(ovRemote)remoteCallback=true;
+            std::cout<<"[OpenVINO] Expanded live async mode; requested input="<<(ovRemote?"REMOTE":"HOST")<<" | device output armed="<<(assistArm?"YES":"NO")<<std::endl;
         }else if(ovWorkers>2||ovPerformanceHint!=L"auto")
             throw std::runtime_error("Expanded request count and explicit hint require --ov-readonly-async");
         if(ovRemote)ovAsync=true; // Remote tensor uses the existing callback pipeline.
