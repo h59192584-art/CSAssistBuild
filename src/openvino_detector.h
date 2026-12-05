@@ -561,6 +561,7 @@ public:
     std::vector<float> copyOutput(int id,YoloRunStats* stats=nullptr,
         std::chrono::steady_clock::time_point completed=std::chrono::steady_clock::time_point{}) {
         using clock=std::chrono::steady_clock;
+        const auto snapshotStart=clock::now();
         auto& request=requests_.at(static_cast<size_t>(id));
         auto out=request.get_output_tensor();
         const auto shape=out.get_shape();
@@ -576,7 +577,9 @@ public:
             const auto* src=out.data<const ov::float16>();
             for(size_t i=0;i<count;++i)values[i]=static_cast<float>(src[i]);
         }else throw std::runtime_error("Unsupported OpenVINO output snapshot type");
+        const auto snapshotDone=clock::now();
         if(stats){
+            stats->outputSnapshotMs=std::chrono::duration<double,std::milli>(snapshotDone-snapshotStart).count();
             auto& worker=workers_.at(static_cast<size_t>(id));
             const auto done=completed==clock::time_point{}?clock::now():completed;
             stats->preprocessMs=std::chrono::duration<double,std::milli>(worker.inferStart-worker.prepStart).count();

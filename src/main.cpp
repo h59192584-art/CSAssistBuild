@@ -270,6 +270,7 @@ class Engine {
         std::chrono::steady_clock::time_point when;
         double preprocessMs;
         double inferenceMs;
+        double outputSnapshotMs;
         double postprocessMs;
         double dispatchWaitMs;
         double resultAgeMs;
@@ -290,9 +291,9 @@ class Engine {
     std::string gpuSyncPreference="auto";
     bool preferDxgiOutput1=true;
     std::atomic<bool> usingDxgiOutput1{false};
-    std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuBridgeCopyBindLastMs{-1.0};
+    std::atomic<double> gpuSyncWaitLastMs{-1.0},gpuRemoteBindLastMs{-1.0};
     std::atomic<double> gpuBridgeAcquireEnqueueMs{-1.0},gpuBridgeCopyEnqueueMs{-1.0},gpuBridgeReleaseEnqueueMs{-1.0},gpuBridgeWaitMs{-1.0},gpuBridgeBindMs{-1.0};
-    std::atomic<uint64_t> gpuBridgeCopies{0},gpuBridgeFailures{0};
+    std::atomic<uint64_t> gpuRemoteBindings{0},gpuRemoteBindFailures{0};
     std::atomic<uint64_t> gpuSrvCreates{0};
     bool readbackWakeMode=false;
     std::mutex readbackWakeMtx;
@@ -1292,7 +1293,7 @@ class Engine {
                     }
                     inferenceSamples.push_back(done);
                     inferenceRunSamples.push_back(
-                        {done,stats.preprocessMs,stats.inferenceMs,stats.postprocessMs,dispatchWaitMs,endAge,gpuMutexWaitMs,gpuSyncWaitMs,callbackWakeMs,callbackLockMs,submitCallMs,captureLockMs,captureFlushMs,gpuSubmitMs,gpuShaderMs,stats.ovProfileSumMs,stats.ovProfileNodes,stats.ovProfileReadMs});
+                        {done,stats.preprocessMs,stats.inferenceMs,stats.outputSnapshotMs,stats.postprocessMs,dispatchWaitMs,endAge,gpuMutexWaitMs,gpuSyncWaitMs,callbackWakeMs,callbackLockMs,submitCallMs,captureLockMs,captureFlushMs,gpuSubmitMs,gpuShaderMs,stats.ovProfileSumMs,stats.ovProfileNodes,stats.ovProfileReadMs});
                     if(reportSamples.size()<4096)reportSamples.push_back(inferenceRunSamples.back());else reportOverflow=true;
                     while(!inferenceSamples.empty() &&
                         done-inferenceSamples.front()>std::chrono::seconds(2))
@@ -1658,13 +1659,9 @@ class Engine {
                     const auto bindStart=Clock::now();
                     OpenVinoDetector::BridgeTimings bridgeTiming;
                     try {ovDetector->prepareRemote(id,job.gpuSlot,job.dispatched,job.stats,&bridgeTiming);}
-                    catch(...){++gpuBridgeFailures;throw;}
-                    ++gpuBridgeCopies;
-                    gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bindStart).count(),std::memory_order_relaxed);
-                    gpuBridgeAcquireEnqueueMs.store(bridgeTiming.acquireEnqueueMs,std::memory_order_relaxed);
-                    gpuBridgeCopyEnqueueMs.store(bridgeTiming.copyEnqueueMs,std::memory_order_relaxed);
-                    gpuBridgeReleaseEnqueueMs.store(bridgeTiming.releaseEnqueueMs,std::memory_order_relaxed);
-                    gpuBridgeWaitMs.store(bridgeTiming.waitMs,std::memory_order_relaxed);
+                    catch(...){++gpuRemoteBindFailures;throw;}
+                    ++gpuRemoteBindings;
+                    gpuRemoteBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bindStart).count(),std::memory_order_relaxed);
                     gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
                     gpuPreprocessor->markInFlight(job.gpuSlot);
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
@@ -2724,7 +2721,7 @@ public:
             const uint64_t windowMs=previousWindowTick?windowTick-previousWindowTick:0;
             previousWindowTick=windowTick;
             const double windowFps=windowMs&&!overflow?1000.0*recentSamples.size()/windowMs:0.0;
-            std::vector<double> prepTimes,runTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
+            std::vector<double> prepTimes,runTimes,outputSnapshotTimes,postTimes,dispatchWaitTimes,resultAgeTimes;
             std::vector<double> gpuMutexTimes,gpuSyncTimes,callbackWakeTimes,callbackLockTimes,submitCallTimes;
             std::vector<double> captureLockTimes,captureFlushTimes,gpuSubmitTimes,gpuShaderTimes,ovProfileSumTimes,ovProfileReadTimes,ovProfileNodeCounts;
             prepTimes.reserve(recentSamples.size());
@@ -2734,6 +2731,7 @@ public:
             for(const auto& sample:recentSamples) {
                 prepTimes.push_back(sample.preprocessMs);
                 runTimes.push_back(sample.inferenceMs);
+                outputSnapshotTimes.push_back(sample.outputSnapshotMs);
                 postTimes.push_back(sample.postprocessMs);
                 dispatchWaitTimes.push_back(sample.dispatchWaitMs);
                 resultAgeTimes.push_back(sample.resultAgeMs);
@@ -2772,6 +2770,9 @@ public:
             const double runP95=percentile(runTimes,0.95);
             const double runP99=percentile(runTimes,0.99);
             const double runMax=maximum(runTimes);
+            const double snapshotP50=percentile(outputSnapshotTimes,0.50);
+            const double snapshotP95=percentile(outputSnapshotTimes,0.95);
+            const double snapshotMax=maximum(outputSnapshotTimes);
             const double postP95=percentile(postTimes,0.95);
             const double postMax=maximum(postTimes);
             const double dispatchWaitP50=percentile(dispatchWaitTimes,0.50);
@@ -2856,6 +2857,7 @@ public:
                 <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
                 <<" | Inference="<<infer<<"ms"
                 <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
+                <<" | OutputSnapshotP50/P95/Max="<<snapshotP50<<"/"<<snapshotP95<<"/"<<snapshotMax<<"ms"
                 <<" | Postprocess="<<post<<"ms"
                 <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
                 <<" | CallbackCompleted="<<callbackCompleted.load()
@@ -2871,15 +2873,11 @@ public:
                 <<" | GpuSrvCreates="<<gpuSrvCreates.load()
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
-                <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
-                <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeSync="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
-                <<" | GpuBridgeBinding="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeBindingMode():"OFF")
-                <<" | GpuBridgeAcquireEnqueueLastMs="<<gpuBridgeAcquireEnqueueMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeCopyEnqueueLastMs="<<gpuBridgeCopyEnqueueMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeReleaseEnqueueLastMs="<<gpuBridgeReleaseEnqueueMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeWaitLastMs="<<gpuBridgeWaitMs.load(std::memory_order_relaxed)
+                <<" | GpuRemoteBindings="<<gpuRemoteBindings.load(std::memory_order_relaxed)
+                <<" | GpuRemoteBindFailures="<<gpuRemoteBindFailures.load(std::memory_order_relaxed)
+                <<" | GpuRemoteBindLastMs="<<gpuRemoteBindLastMs.load(std::memory_order_relaxed)
+                <<" | GpuRemoteSyncOwnership="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
+                <<" | GpuRemoteBindingMode="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeBindingMode():"OFF")
                 <<" | GpuBridgeBindLastMs="<<gpuBridgeBindMs.load(std::memory_order_relaxed)
                 <<" | AsyncWakeMode="<<(callbackPipeline?(splitAsyncWake?"SPLIT":"LEGACY"):"OFF")
                 <<" | AsyncDispatchPriority="<<asyncDispatchPriority.load()

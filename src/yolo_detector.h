@@ -42,6 +42,7 @@ struct YoloDetection {
 struct YoloRunStats {
     double preprocessMs=0;
     double inferenceMs=0;
+    double outputSnapshotMs=0;
     double postprocessMs=0;
     double ovProfileSumMs=-1,ovProfileNodes=-1,ovProfileReadMs=-1;
     float frameAgeMs=0;
