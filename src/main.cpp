@@ -1488,9 +1488,16 @@ class Engine {
                 double gpuSyncWaitMs=-1.0;
                 std::vector<YoloDetection> results;
                 if(frameGpu&&dmlGpuInputEnabled) {
-                    gpuSyncWaitMs=gpuPreprocessor->waitForTexture(gpuMtx,workerId);
-                    results=detector->inferGpu(frameGpu->texture.get(),frameGpu->width,
-                        frameGpu->height,stats);
+                    ++gpuPrepStarted;
+                    const auto prepStart=clock::now();
+                    gpuSyncWaitMs=gpuPreprocessor->run(frameGpu->texture.get(),frameGpu->width,
+                        frameGpu->height,workerId,gpuMtx,frameGpu->view.get());
+                    const double prepTotal=std::chrono::duration<double,std::milli>(clock::now()-prepStart).count();
+                    gpuSyncWaitLastMs.store(gpuSyncWaitMs,std::memory_order_relaxed);
+                    ++gpuPrepFinished;++gpuInferStarted;
+                    results=detector->inferGpu(gpuPreprocessor->packedTexture(workerId),stats);
+                    stats.preprocessMs+=prepTotal;
+                    ++gpuInferReturned;++gpuCompleted;++gpuBridgeCopies;
                 } else if(framePixels&&!framePixels->empty()) {
                     results=ovDetector
                         ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
@@ -1526,7 +1533,7 @@ class Engine {
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
             if(!out->texture||out->width!=w||out->height!=h){
-                auto texture=gpuPreprocessor->makeTexture(w,h,dmlGpuInputEnabled);auto view=gpuPreprocessor->makeView(texture.get());
+                auto texture=gpuPreprocessor->makeTexture(w,h);auto view=gpuPreprocessor->makeView(texture.get());
                 out->view=std::move(view);out->texture=std::move(texture);out->width=w;out->height=h;++gpuSrvCreates;
             }
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
@@ -2176,7 +2183,7 @@ public:
             if(requestDmlGpuInput) {
                 try {
                     gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),
-                        detector->inputSize(),1,"query",reuseGpuState,false);
+                        detector->inputSize(),1,gpuSyncPreference,reuseGpuState,false,true);
                     detector->enableGpuInput();
                     constexpr UINT testW=17,testH=19;
                     std::vector<uint8_t> testPixels(static_cast<size_t>(testW)*testH*4);
@@ -2187,15 +2194,19 @@ public:
                         testPixels[p+2]=static_cast<uint8_t>((x*5+y*17)&255);
                         testPixels[p+3]=255;
                     }
-                    auto testTexture=gpuPreprocessor->makeTexture(testW,testH,true);
+                    auto testTexture=gpuPreprocessor->makeTexture(testW,testH);
+                    auto testView=gpuPreprocessor->makeView(testTexture.get());
+                    for(int pattern=0;pattern<2;++pattern){
+                    if(pattern)for(size_t p=0;p<testPixels.size();++p)if(p%4!=3)testPixels[p]=static_cast<uint8_t>(255-testPixels[p]);
                     {
                         std::lock_guard<std::mutex> lock(gpuMtx);
                         ctx->UpdateSubresource(testTexture.get(),0,nullptr,testPixels.data(),testW*4,0);
                         ctx->Flush();
                     }
-                    (void)gpuPreprocessor->waitForTexture(gpuMtx,0);
+                    (void)gpuPreprocessor->run(testTexture.get(),testW,testH,0,gpuMtx,testView.get());
+                    gpuPreprocessor->verifyPacked(0,testPixels,testW,testH,gpuMtx);
                     YoloRunStats gpuStats{},cpuStats{};
-                    const auto gpuResult=detector->inferGpu(testTexture.get(),testW,testH,gpuStats);
+                    const auto gpuResult=detector->inferGpu(gpuPreprocessor->packedTexture(0),gpuStats);
                     const auto cpuResult=detector->infer(testPixels,testW,testH,cpuStats);
                     bool same=gpuStats.detectionCount==cpuStats.detectionCount&&
                         std::abs(gpuStats.topScore-cpuStats.topScore)<=1.0e-3f;
@@ -2213,19 +2224,23 @@ public:
                            std::abs(a.confidence-b.confidence)>1.0e-4f){same=false;break;}
                     }
                     if(!same)throw std::runtime_error("DML GPU input failed CPU-reference output parity");
+                    }
                     dmlGpuInputEnabled=true;
                     gpuPathEnabled.store(true,std::memory_order_release);
                     gpuFramePool.reserve(4);
-                    preprocessPathName="D3D11_SHARED_TEXTURE_D3D12_DML_FP32";
-                    std::cout<<"[DML-GPU-INPUT] Enabled: shared BGRA8 texture -> D3D12 NCHW FP32 -> persistent ORT IOBinding; CPU reference parity passed."<<std::endl;
+                    preprocessPathName="D3D11_NCHW_D3D12_COPY_DML_FP32";
+                    std::cout<<"[DML-GPU-INPUT] Enabled: D3D11 NCHW FP32 -> D3D12 GPU copy -> persistent DirectML IOBinding; two startup patterns passed."<<std::endl;
                 } catch(const std::exception& gpuInputError) {
                     detector->disableGpuInput();
                     gpuPreprocessor.reset();
                     gpuPathEnabled.store(false,std::memory_order_release);
                     dmlGpuInputEnabled=false;
-                    preprocessPathName="DML_HOST_INPUT_FALLBACK";
-                    std::cerr<<"[DML-GPU-INPUT] Shared GPU input rejected; retaining DirectML host-input path. Reason: "
+                    std::cerr<<"[DML-GPU-INPUT] Packed GPU bridge rejected; explicit fallback to DirectML legacy HOST. Reason: "
                              <<gpuInputError.what()<<std::endl;
+                    detector=std::make_unique<YoloDetector>();
+                    detector->initialize(modelPath,adapterIndex,forceCpu,false,false);
+                    providerName=detector->provider();
+                    preprocessPathName=detector->preprocessPath();
                 }
             }
         }
@@ -2800,8 +2815,8 @@ public:
                 <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
                 <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopyBindLastMs="<<gpuBridgeCopyBindLastMs.load(std::memory_order_relaxed)
-                <<" | GpuBridgeSync="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
-                <<" | GpuBridgeBinding="<<(gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeBindingMode():"OFF")
+                <<" | GpuBridgeSync="<<(dmlGpuInputEnabled?"D3D12_COPY_FENCE":gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeSyncMode():"OFF")
+                <<" | GpuBridgeBinding="<<(dmlGpuInputEnabled?"DML_PERSISTENT_INPUT":gpuPathEnabled.load()&&ovDetector?ovDetector->bridgeBindingMode():"OFF")
                 <<" | GpuBridgeAcquireEnqueueLastMs="<<gpuBridgeAcquireEnqueueMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopyEnqueueLastMs="<<gpuBridgeCopyEnqueueMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeReleaseEnqueueLastMs="<<gpuBridgeReleaseEnqueueMs.load(std::memory_order_relaxed)

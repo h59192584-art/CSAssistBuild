@@ -41,6 +41,7 @@ class GpuPreprocessor {
     };
     struct Slot {
         winrt::com_ptr<ID3D11Buffer> buffer;
+        winrt::com_ptr<ID3D11Texture2D> packed;
         winrt::com_ptr<ID3D11UnorderedAccessView> uav;
         winrt::com_ptr<ID3D11Query> query;
         EventHandle ready;
@@ -49,7 +50,13 @@ class GpuPreprocessor {
     std::array<Slot,2> slots_;
     static constexpr char source_[]=R"HLSL(
 Texture2D<float4> pixels : register(t0);
+#ifdef DML_PACKED_TEXTURE
+RWTexture2D<float> nchw : register(u0);
+void writeValue(uint i,float v) { nchw[uint2(i%256,i/256)]=v; }
+#else
 RWBuffer<float> nchw : register(u0);
+void writeValue(uint i,float v) { nchw[i]=v; }
+#endif
 cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unused; };
 [numthreads(8,8,1)] void main(uint3 p : SV_DispatchThreadID) {
   if (p.x>=side || p.y>=side) return;
@@ -57,25 +64,40 @@ cbuffer Dimensions : register(b0) { uint width; uint height; uint side; uint unu
   // B8G8R8A8_UNORM SRV presents logical RGBA, not raw byte order.
   float4 c=pixels.Load(int3(src,0));
   uint i=p.y*side+p.x, n=side*side;
-  nchw[i]=c.r; nchw[n+i]=c.g; nchw[2*n+i]=c.b;
+  writeValue(i,c.r); writeValue(n+i,c.g); writeValue(2*n+i,c.b);
 }
 )HLSL";
 public:
-    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu) {
+    GpuPreprocessor(ID3D11Device* d,ID3D11DeviceContext* c,int side,int requests,const std::string& syncMode="auto",bool cacheConstants=true,bool profileGpu=false,bool packedDml=false):dev_(d),ctx_(c),size_(side),cacheConstants_(cacheConstants),profileGpu_(profileGpu) {
         if(!d||!c||requests<1||requests>2)throw std::runtime_error("Invalid GPU preprocessor device or request count");
         winrt::com_ptr<ID3DBlob> code,errors;
-        HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
+        const D3D_SHADER_MACRO packedDefines[]={{"DML_PACKED_TEXTURE","1"},{nullptr,nullptr}};
+        if(packedDml&&(side<=0||(static_cast<UINT64>(side)*side*3)%256!=0))throw std::runtime_error("Unsupported packed tensor layout");
+        HRESULT hr=D3DCompile(source_,sizeof(source_)-1,nullptr,packedDml?packedDefines:nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.put(),errors.put());
         if(FAILED(hr))throw std::runtime_error(errors?std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()):"D3DCompile failed");
         winrt::check_hresult(dev_->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,shader_.put()));
         D3D11_BUFFER_DESC cd{};cd.ByteWidth=16;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         winrt::check_hresult(dev_->CreateBuffer(&cd,nullptr,constants_.put()));
         for(int i=0;i<requests;++i){
-            auto& s=slots_[i];D3D11_BUFFER_DESC bd{};
+            auto& s=slots_[i];
+            if(packedDml) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width=256;td.Height=static_cast<UINT>(size_*size_*3/256);
+                td.MipLevels=1;td.ArraySize=1;td.Format=DXGI_FORMAT_R32_FLOAT;
+                td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;
+                td.BindFlags=D3D11_BIND_UNORDERED_ACCESS|D3D11_BIND_SHADER_RESOURCE;
+                td.MiscFlags=D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                winrt::check_hresult(dev_->CreateTexture2D(&td,nullptr,s.packed.put()));
+                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=td.Format;ud.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2D;
+                winrt::check_hresult(dev_->CreateUnorderedAccessView(s.packed.get(),&ud,s.uav.put()));
+            } else {
+            D3D11_BUFFER_DESC bd{};
             bd.ByteWidth=static_cast<UINT>(size_*size_*3*sizeof(float));bd.Usage=D3D11_USAGE_DEFAULT;
             bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
             winrt::check_hresult(dev_->CreateBuffer(&bd,nullptr,s.buffer.put()));
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=DXGI_FORMAT_R32_FLOAT;ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;ud.Buffer.NumElements=static_cast<UINT>(size_*size_*3);
             winrt::check_hresult(dev_->CreateUnorderedAccessView(s.buffer.get(),&ud,s.uav.put()));
+            }
             D3D11_QUERY_DESC q{};q.Query=D3D11_QUERY_EVENT;winrt::check_hresult(dev_->CreateQuery(&q,s.query.put()));
             if(profileGpu_){q.Query=D3D11_QUERY_TIMESTAMP_DISJOINT;winrt::check_hresult(dev_->CreateQuery(&q,s.disjoint.put()));q.Query=D3D11_QUERY_TIMESTAMP;winrt::check_hresult(dev_->CreateQuery(&q,s.tsBegin.put()));winrt::check_hresult(dev_->CreateQuery(&q,s.tsEnd.put()));}
         }
@@ -91,6 +113,35 @@ public:
     }
     const char* syncMode() const noexcept {return fence_?"FENCE_EVENT":"QUERY_POLL";}
     ID3D11Buffer* buffer(int i) const {return slots_.at(i).buffer.get();}
+    ID3D11Texture2D* packedTexture(int i) const {return slots_.at(i).packed.get();}
+    // Startup diagnostic only, never used for live inference.
+    void verifyPacked(int id,const std::vector<uint8_t>& bgra,UINT w,UINT h,std::mutex& mu) {
+        auto* tex=packedTexture(id);
+        if(!tex||bgra.size()!=static_cast<size_t>(w)*h*4)throw std::runtime_error("Invalid packed startup pattern");
+        D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+        td.Usage=D3D11_USAGE_STAGING;td.BindFlags=0;td.MiscFlags=0;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        winrt::com_ptr<ID3D11Texture2D> staging;
+        winrt::check_hresult(dev_->CreateTexture2D(&td,nullptr,staging.put()));
+        std::vector<float> values(static_cast<size_t>(size_)*size_*3);
+        {
+            std::lock_guard<std::mutex> lock(mu);ctx_->CopyResource(staging.get(),tex);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            winrt::check_hresult(ctx_->Map(staging.get(),0,D3D11_MAP_READ,0,&mapped));
+            for(UINT y=0;y<td.Height;++y)std::memcpy(values.data()+static_cast<size_t>(y)*td.Width,
+                static_cast<const uint8_t*>(mapped.pData)+static_cast<size_t>(y)*mapped.RowPitch,td.Width*sizeof(float));
+            ctx_->Unmap(staging.get(),0);
+        }
+        const size_t n=static_cast<size_t>(size_)*size_;
+        for(int y=0;y<size_;++y)for(int x=0;x<size_;++x){
+            const size_t p=(static_cast<size_t>(y)*h/size_*w+static_cast<size_t>(x)*w/size_)*4;
+            const size_t i=static_cast<size_t>(y)*size_+x;
+            for(int c=0;c<3;++c){
+                const float v=values[static_cast<size_t>(c)*n+i],expected=bgra[p+2-c]/255.0f;
+                if(!std::isfinite(v)||std::abs(v-expected)>0.00001f)
+                    throw std::runtime_error("D3D11 packed tensor startup verification failed");
+            }
+        }
+    }
     // GPU crop texture, owned by the caller until commands complete.
     winrt::com_ptr<ID3D11Texture2D> makeTexture(UINT w,UINT h,bool shared=false) {
         D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;

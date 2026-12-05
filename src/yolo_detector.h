@@ -161,16 +161,17 @@ public:
         gpuInput_.reset();
     }
     bool gpuInputReady() const noexcept{return dmlGpuInputReady_;}
-    std::vector<YoloDetection> inferGpu(ID3D11Texture2D* texture,UINT width,UINT height,
+    std::vector<YoloDetection> inferGpu(ID3D11Texture2D* packedTensor,
         YoloRunStats& stats) {
         if(!dmlGpuInputReady_||!gpuInput_||!dmlBinding_||!session_)
             throw std::runtime_error("DML GPU input is not initialized");
         using clock=std::chrono::steady_clock;
         const auto t0=clock::now();
-        const double dispatchMs=gpuInput_->dispatch(texture,width,height);
+        const double dispatchMs=gpuInput_->dispatch(packedTensor);
         const auto t1=clock::now();
         session_->Run(Ort::RunOptions{nullptr},*dmlBinding_);
         dmlBinding_->SynchronizeOutputs();
+        gpuInput_->waitForCopy();
         auto outputs=dmlBinding_->GetOutputValues();
         const auto t2=clock::now();
         if(outputs.empty()||!outputs[0].IsTensor())
