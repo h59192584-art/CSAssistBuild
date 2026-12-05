@@ -2087,19 +2087,9 @@ public:
                 auto native=std::make_unique<OpenVinoDetector>();
                 // The legacy host input path is the default; GPU input is explicit.
                 callbackPipeline=ovAsync;
-                bool remoteContextReady=ovRemote;
-                try {
-                    native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
-                        remoteContextReady?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
-                } catch(const std::exception& remoteContextError) {
-                    if(!ovRemote)throw;
-                    remoteContextReady=false;
-                    std::cerr<<"[GPU-INPUT] D3D11 shared context initialization failed; retrying OpenVINO GPU HOST input. Reason: "
-                             <<remoteContextError.what()<<std::endl;
-                    native=std::make_unique<OpenVinoDetector>();
-                    native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
-                        nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
-                }
+                const bool remoteContextReady=ovRemote;
+                native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
+                    remoteContextReady?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
@@ -2139,18 +2129,18 @@ public:
                         gpuPathEnabled.store(true,std::memory_order_release);
                         std::cout<<"[GPU-INPUT] Ready: D3D11 RemoteTensor input passed buffer identity, data readback and same-input inference validation"<<std::endl;
                     } catch(const std::exception& remoteError) {
-                        // Never leave a partially bound request or silently feed an
-                        // unverified RemoteTensor. Keep OpenVINO GPU inference alive
-                        // through its known-good host tensor input path instead.
+                        // The selected V4.0.4 mode promises GPU_REMOTE input. Never
+                        // silently downgrade to HOST after a failed interop check.
                         for(int id=0;id<inferenceWorkerCount;++id) {
                             try{ovDetector->releaseRemoteBinding(id);}catch(...){}
                         }
                         gpuPreprocessor.reset();
                         gpuFramePool.clear();
                         gpuPathEnabled.store(false,std::memory_order_release);
-                        preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_REJECTED";
-                        std::cerr<<"[GPU-INPUT] RemoteTensor path rejected; falling back to OpenVINO GPU host input. Reason: "
+                        preprocessPathName="OPENVINO_GPU_REMOTE_STARTUP_REJECTED";
+                        std::cerr<<"[GPU-INPUT] RemoteTensor validation failed; HOST fallback is disabled. Reason: "
                                  <<remoteError.what()<<std::endl;
+                        throw std::runtime_error(std::string("OpenVINO GPU_REMOTE startup validation failed; refusing HOST fallback: ")+remoteError.what());
                     }
                 } else if(ovRemote) {
                     preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_CONTEXT_UNAVAILABLE";
@@ -3861,7 +3851,10 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
-        if(ovRemote)ovAsync=true; // Remote tensor uses the existing callback pipeline.
+        if(ovRemote) {
+            ovAsync=true; // Remote tensor uses the existing callback pipeline.
+            if(!remoteCallback)throw std::runtime_error("OpenVINO GPU_REMOTE requires --remote-execution callback; synchronous remote mode is not the validated path");
+        }
         if(gpuRemoteDiagnostics){
             if(!ovRemote||!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||
                ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake)
