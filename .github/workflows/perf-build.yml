@@ -1,0 +1,153 @@
+name: Perf build (WGC / OpenVINO / DirectML)
+
+# Dedicated build for the performance branch. No release publishing, no tag
+# checks, no quantization job: this only produces a runnable package artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/v3.1.12-wgc-ov-dml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ONNX Runtime DirectML NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "ort-directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "ort-directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.22.0/microsoft.ml.onnxruntime.directml.1.22.0.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "onnxruntime_cxx_api.h" -Recurse | Select-Object -First 1
+          $lib = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.lib") -ErrorAction SilentlyContinue
+          if (-not $lib) { $lib = Get-Item (Join-Path $pkgRoot "build\native\lib\win-x64\onnxruntime.lib") -ErrorAction SilentlyContinue }
+          $dll = Get-Item (Join-Path $pkgRoot "runtimes\win-x64\native\onnxruntime.dll") -ErrorAction SilentlyContinue
+          if (-not $inc) { throw "onnxruntime_cxx_api.h not found in NuGet package" }
+          if (-not $lib) { throw "onnxruntime.lib not found in NuGet package" }
+          if (-not $dll) { throw "x64 onnxruntime.dll not found in NuGet package" }
+          "ORT_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ORT_RUNTIME_DIR=$($dll.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download DirectML redistributable NuGet package
+        shell: pwsh
+        run: |
+          $pkgRoot = Join-Path $env:RUNNER_TEMP "directml"
+          $nupkg = Join-Path $env:RUNNER_TEMP "directml.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg" -OutFile $nupkg
+          New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+          Expand-Archive -Path $nupkg -DestinationPath $pkgRoot -Force
+          $inc = Get-ChildItem -Path $pkgRoot -Filter "DirectML.h" -Recurse | Select-Object -First 1
+          $lib = Get-ChildItem -Path $pkgRoot -Filter "DirectML.lib" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          $dll = Get-ChildItem -Path $pkgRoot -Filter "DirectML.dll" -Recurse | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $inc) { throw "DirectML.h not found in NuGet package" }
+          if (-not $lib) { throw "x64 DirectML.lib not found in NuGet package" }
+          if (-not $dll) { throw "x64 DirectML.dll not found in NuGet package" }
+          "DML_INCLUDE_DIR=$($inc.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DML_RUNTIME_DLL=$($dll.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download Khronos OpenCL headers required by D3D11 interop
+        shell: pwsh
+        run: |
+          $headers = Join-Path $env:RUNNER_TEMP "OpenCL-Headers"
+          $clhpp = Join-Path $env:RUNNER_TEMP "OpenCL-CLHPP"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git $headers
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-Headers checkout failed" }
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-CLHPP.git $clhpp
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL-CLHPP checkout failed" }
+          "OPENCL_HEADERS_DIR=$headers" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENCL_CPP_INCLUDE_DIR=$(Join-Path $clhpp 'include')" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if (-not (Test-Path (Join-Path $headers "CL\cl.h"))) { throw "Khronos cl.h missing" }
+          if (-not (Test-Path (Join-Path $clhpp "include\CL\cl2.hpp"))) { throw "Khronos cl2.hpp missing" }
+
+      - name: Build Khronos OpenCL ICD loader import library
+        shell: pwsh
+        run: |
+          $loader = Join-Path $env:RUNNER_TEMP "OpenCL-ICD-Loader"
+          git clone --depth 1 https://github.com/KhronosGroup/OpenCL-ICD-Loader.git $loader
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader checkout failed" }
+          $build = Join-Path $loader "build"
+          cmake -S $loader -B $build -G "Visual Studio 17 2022" -A x64 -DOPENCL_ICD_LOADER_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_ICD_LOADER_BUILD_SHARED_LIBS=ON -DENABLE_OPENCL_LAYERS=OFF -DENABLE_OPENCL_LAYERINFO=OFF
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader configure failed" }
+          cmake --build $build --config Release --target OpenCL --parallel
+          if ($LASTEXITCODE -ne 0) { throw "OpenCL ICD loader build failed" }
+          $lib = Get-ChildItem $build -Filter "OpenCL.lib" -File -Recurse | Select-Object -First 1
+          if (-not $lib) { throw "OpenCL.lib import library not found" }
+          "OPENCL_LIBRARY=$($lib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download official OpenVINO 2026.4.1 native Windows C++ runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1.zip"
+          $folder = Join-Path $env:RUNNER_TEMP "openvino_2026.4.1"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          & curl.exe -fL --retry 3 --connect-timeout 30 --output $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive download failed" }
+          tar -xf $zip -C $folder
+          if ($LASTEXITCODE -ne 0) { throw "OpenVINO archive extract failed" }
+          $config = Get-ChildItem $folder -Filter "OpenVINOConfig.cmake" -File -Recurse | Select-Object -First 1
+          $runtime = Get-ChildItem $folder -Filter "openvino.dll" -File -Recurse | Where-Object { $_.DirectoryName -match "Release" } | Select-Object -First 1
+          if (-not $config) { throw "OpenVINOConfig.cmake not found in official archive" }
+          if (-not $runtime) { throw "openvino.dll Release not found in official archive" }
+          "OpenVINO_DIR=$($config.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_BIN_DIR=$($runtime.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OV_ARCHIVE_ROOT=$folder" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DORT_INCLUDE_DIR="$env:ORT_INCLUDE_DIR" -DORT_LIBRARY="$env:ORT_LIBRARY" -DORT_RUNTIME_DIR="$env:ORT_RUNTIME_DIR" -DDML_INCLUDE_DIR="$env:DML_INCLUDE_DIR" -DDML_LIBRARY="$env:DML_LIBRARY" -DDML_RUNTIME_DLL="$env:DML_RUNTIME_DLL" -DOPENCL_HEADERS_DIR="$env:OPENCL_HEADERS_DIR" -DOPENCL_CPP_INCLUDE_DIR="$env:OPENCL_CPP_INCLUDE_DIR" -DOPENCL_LIBRARY="$env:OPENCL_LIBRARY" -DOpenVINO_DIR="$env:OpenVINO_DIR"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Run native regression tests
+        shell: pwsh
+        run: |
+          $tbb=Get-ChildItem $env:OV_ARCHIVE_ROOT -Filter tbb12.dll -File -Recurse | Where-Object {$_.DirectoryName -notmatch 'Debug'} | Select-Object -First 1
+          $env:Path="$env:OV_BIN_DIR;$($tbb.DirectoryName);$env:Path"
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Native regression failed" }
+
+      - name: Stage runnable package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE "package"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build\Release\*" $stage -Recurse -Force
+          $ovRequired = @("openvino.dll","openvino_intel_gpu_plugin.dll","openvino_onnx_frontend.dll","openvino_ir_frontend.dll")
+          foreach($name in $ovRequired) {
+            $path = Join-Path $env:OV_BIN_DIR $name
+            if (Test-Path $path) { Copy-Item $path $stage -Force } else { throw "Missing required OpenVINO file: $name" }
+          }
+          if (Test-Path (Join-Path $env:OV_BIN_DIR "cache.json")) { Copy-Item (Join-Path $env:OV_BIN_DIR "cache.json") $stage -Force }
+          foreach ($lib in @("tbb12.dll","tbbmalloc.dll","tbbmalloc_proxy.dll")) {
+            if (Test-Path (Join-Path $stage $lib)) { continue }
+            $found = Get-ChildItem -Path $env:OV_ARCHIVE_ROOT -Filter $lib -File -Recurse | Where-Object { $_.DirectoryName -notmatch "Debug" } | Select-Object -First 1
+            if ($found) { Copy-Item $found.FullName $stage -Force }
+          }
+          Remove-Item (Join-Path $stage "*.lib") -ErrorAction SilentlyContinue
+          if (-not (Test-Path (Join-Path $stage "onnxruntime.dll"))) { throw "onnxruntime.dll missing from stage" }
+          if (-not (Test-Path (Join-Path $stage "DirectML.dll"))) { throw "DirectML.dll missing from stage" }
+          @"
+          CSAssist V3.1.12 perf build (WGC / OpenVINO / DirectML)
+          Put cs1.6-26s-416-fp16.onnx next to WGCMonitorROI.exe before running.
+          A/B capture:  --capture wgc --wgc-buffers 2 --wgc-min-interval 4
+          A/B OV input: --gpu-direct-remote   (logs GpuInputPath=DIRECT_D3D11)
+          A/B OV hint : set CSASSIST_OV_EXECUTION_MODE=performance
+          A/B DML alloc: set CSASSIST_DML_MEM_PATTERN=0 to restore the old allocator behaviour
+          "@ | Set-Content -Path (Join-Path $stage "README_PERF.txt") -Encoding UTF8
+          Get-ChildItem $stage | Select-Object Name,Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CSAssist-V3.1.12-Perf-WGC-OV-DML
+          path: package/*
+          if-no-files-found: error
