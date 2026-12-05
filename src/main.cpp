@@ -2206,6 +2206,8 @@ public:
             throw std::runtime_error("Windows Graphics Capture unavailable");
         wnd=h;
         setupDevice(monitor.h);
+        maxInFlightRequests=std::clamp(maxInFlightRequests,1,std::clamp(ovWorkers,1,2));
+        inFlightCount=0;
         if(ovRemote){
             auto protection=ctx.try_as<ID3D11Multithread>();
             if(protection){protection->SetMultithreadProtected(TRUE);std::cout<<"[GPU-INPUT] D3D11 multithread protection="<<(protection->GetMultithreadProtected()?1:0)<<std::endl;}
@@ -2215,6 +2217,7 @@ public:
             try {
                 std::cout<<"[BACKEND] Trying OpenVINO native GPU first..."<<std::endl;
                 auto native=std::make_unique<OpenVinoDetector>();
+                native->setInflightRequests(maxInFlightRequests);
                 // The legacy host input path is the default; GPU input is explicit.
                 callbackPipeline=ovAsync;
                 bool remoteContextReady=ovRemote;
@@ -2227,6 +2230,7 @@ public:
                     std::cerr<<"[GPU-INPUT] D3D11 shared context initialization failed; retrying OpenVINO GPU HOST input. Reason: "
                              <<remoteContextError.what()<<std::endl;
                     native=std::make_unique<OpenVinoDetector>();
+                    native->setInflightRequests(maxInFlightRequests);
                     native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
                         nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
                 }
