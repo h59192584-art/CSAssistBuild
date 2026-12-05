@@ -1,3 +1,13 @@
+# CSAssist V4.0.2 — DirectML Legacy Performance Restore
+
+The latest B580 performance log still showed the experimental path active: `Provider=DirectML DML1`, `PixelInput=GPU_REMOTE`, and `GpuRemoteExecution=SYNC`. This happened because V4.0.1 set the new-install default to off but did not migrate an existing saved opt-in.
+
+V4.0.2 performs a one-time configuration migration: an old saved `dml_gpu_input=true` is reset to false, restoring the measured V3.1.12 path: WGC/DXGI capture → HOST BGRA → AVX2 preprocessing → ONNX Runtime DirectML legacy input. The experimental DML1 GPU-input option remains available only after the user explicitly re-enables and saves it.
+
+The V3.1.12 B580 320-input log recorded approximately 118 inference FPS, 3.37 ms mean inference, and zero pending-frame overwrites. The DML1 GPU-input logs recorded materially slower inference and sustained pending-frame overwrites. These are historical measurements, not a claim that V4.0.2 has already passed a new B580 test. See [V4.0.2-Guide.md](V4.0.2-Guide.md).
+
+---
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
