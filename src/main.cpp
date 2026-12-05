@@ -1694,8 +1694,6 @@ class Engine {
                 }else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
 
-                // In-flight credit is independent from request/slot ownership.
-                // The callback returns it before T3 copies and postprocesses output.
                 {
                     std::lock_guard<std::mutex> lock(inferenceMtx);
                     auto& current=asyncJobs[id];
@@ -1739,25 +1737,6 @@ class Engine {
                     if(failedSlot>=0)gpuSlotRetired[static_cast<size_t>(failedSlot)]=true;
                 }
                 if(failedSlot>=0)gpuPreprocessor->retireSlot(failedSlot);
-                wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
-            }
-        }
-        wakeAllInference();
-    }
-                ovDetector->submit(id,[this,id](std::exception_ptr error){
-                    const auto entered=Clock::now();
-                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];if(j.gpu)++gpuInferReturned;j.error=error;j.completed=Clock::now();j.callbackLockWait=std::chrono::duration<double,std::milli>(j.completed-entered).count();j.complete=true;}
-                    wakeAsyncCompletion();
-                });
-                const double callMs=std::chrono::duration<double,std::milli>(Clock::now()-submitStart).count();
-                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id].submitCall=callMs;asyncJobs[id].submitted=true;}
-                wakeAsyncCompletion();
-            } catch(...) {
-                std::string message="Unknown async dispatch failure";
-                try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
-                // A failed start has no outstanding request by contract; defensively drain before releasing its slot.
-                try{ovDetector->wait(id);}catch(...){}
-                {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
                 wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
             }
         }
