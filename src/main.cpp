@@ -318,6 +318,7 @@ class Engine {
     std::unique_ptr<GpuPreprocessor> gpuPreprocessor;
     std::atomic<bool> gpuPathEnabled{false};
     bool gpuRemoteDiagnostics=false;
+    bool dmlGpuInputEnabled=false;
     int gpuDiagEvery=120;
     std::atomic<uint64_t> gpuDiagDispatchCount{0},gpuDiagInputSamples{0},gpuDiagRemoteInputSamples{0},gpuDiagRemoteInputMismatchSamples{0},gpuDiagOutputSamples{0},gpuDiagOutputMismatchSamples{0};
     std::atomic<uint64_t> gpuDiagLastSourceHash{0},gpuDiagSourceHashChanges{0};
@@ -1456,33 +1457,26 @@ class Engine {
     }
 
     void inferenceLoop(int workerId) {
-        // DirectML always uses one serialized worker.
-        // OpenVINO dual-request mode creates two independent InferRequest
-        // objects, each owned exclusively by one worker thread.
-        // The shared latest-frame mailbox has capacity one.
+        // DirectML uses one serialized worker. The latest-frame mailbox can carry
+        // either CPU pixels or a shared GPU texture for the DML device-tensor path.
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         using clock=std::chrono::steady_clock;
         while(!stopping.load()) {
             std::shared_ptr<const std::vector<uint8_t>> framePixels;
+            std::shared_ptr<GpuFrame> frameGpu;
             int frameW=0,frameH=0;
-            clock::time_point capturedAt{};
-            clock::time_point dispatchedAt{};
+            clock::time_point capturedAt{},dispatchedAt{};
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                asyncWake.dispatch.wait(lock,[this] {
-                    return stopping.load() || pendingInference;
-                });
+                asyncWake.dispatch.wait(lock,[this]{return stopping.load()||pendingInference;});
                 if(stopping.load())break;
                 framePixels=std::move(inferencePixels);
-                frameW=inferenceWidth;
-                frameH=inferenceHeight;
-                capturedAt=inferenceCapturedAt;
-                dispatchedAt=inferenceDispatchedAt;
+                frameGpu=std::move(inferenceGpuFrame);
+                frameW=inferenceWidth;frameH=inferenceHeight;
+                capturedAt=inferenceCapturedAt;dispatchedAt=inferenceDispatchedAt;
                 pendingInference=false;
             }
-
-            if(!framePixels||framePixels->empty())continue;
-
+            if((!framePixels||framePixels->empty())&&!frameGpu)continue;
             try {
                 YoloRunStats stats{};
                 const auto inferStart=clock::now();
@@ -1490,21 +1484,32 @@ class Engine {
                     std::chrono::duration<double,std::milli>(inferStart-capturedAt).count());
                 const double dispatchWaitMs=std::chrono::duration<double,std::milli>(
                     inferStart-dispatchedAt).count();
-                auto results=ovDetector
-                    ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
-                    : detector->infer(*framePixels,frameW,frameH,stats);
+                double gpuSyncWaitMs=-1.0;
+                std::vector<YoloDetection> results;
+                if(frameGpu&&dmlGpuInputEnabled) {
+                    gpuSyncWaitMs=gpuPreprocessor->waitForTexture(gpuMtx,workerId);
+                    results=detector->inferGpu(frameGpu->texture.get(),frameGpu->width,
+                        frameGpu->height,stats);
+                } else if(framePixels&&!framePixels->empty()) {
+                    results=ovDetector
+                        ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
+                        : detector->infer(*framePixels,frameW,frameH,stats);
+                } else {
+                    throw std::runtime_error("GPU frame reached an incompatible inference backend");
+                }
                 const auto done=clock::now();
-                publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,dispatchWaitMs);
+                publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,
+                    dispatchWaitMs,-1,gpuSyncWaitMs,-1,-1,-1,
+                    frameGpu?frameGpu->captureLockMs:-1,
+                    frameGpu?frameGpu->captureFlushMs:-1);
             } catch(const std::exception& e) {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
-                    inferenceFailed=true;
-                    inferenceError=e.what();
+                    inferenceFailed=true;inferenceError=e.what();
                 }
                 std::cerr<<"[ERROR] Inference worker "<<workerId<<" failed: "<<e.what()<<std::endl;
                 fatalWorkerFailure.store(true,std::memory_order_release);
-                requestWorkerStop();
-                break;
+                requestWorkerStop();break;
             }
         }
     }
@@ -1520,7 +1525,7 @@ class Engine {
             if(!out&&gpuFramePool.size()<4){out=std::make_shared<GpuFrame>();gpuFramePool.push_back(out);}
             if(!out){++gpuPoolDrops;return true;}
             if(!out->texture||out->width!=w||out->height!=h){
-                auto texture=gpuPreprocessor->makeTexture(w,h);auto view=gpuPreprocessor->makeView(texture.get());
+                auto texture=gpuPreprocessor->makeTexture(w,h,dmlGpuInputEnabled);auto view=gpuPreprocessor->makeView(texture.get());
                 out->view=std::move(view);out->texture=std::move(texture);out->width=w;out->height=h;++gpuSrvCreates;
             }
             D3D11_BOX box{static_cast<UINT>(x),static_cast<UINT>(y),0,static_cast<UINT>(x)+w,static_cast<UINT>(y)+h,1};
@@ -2064,7 +2069,7 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput,bool dmlGpuInputRequested) {
         captureBackend=captureMode==L"dxgi"?"DXGI":captureMode==L"gdi"?"GDI":"WGC";
         if(captureBackend=="WGC"&&!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
@@ -2160,10 +2165,67 @@ public:
             callbackPipeline=false;
             inferenceWorkerCount=1; // ORT DirectML Session::Run is serialized
             detector=std::make_unique<YoloDetector>();
-            detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue);
+            const bool requestDmlGpuInput=dmlGpuInputRequested&&!forceCpu&&captureBackend!="GDI"&&eventDispatch;
+            detector->initialize(modelPath,adapterIndex,forceCpu,highPriorityDmlQueue,requestDmlGpuInput);
             providerName=detector->provider();
             preprocessPathName=detector->preprocessPath();
             modelInputSize.store(detector->inputSize(),std::memory_order_relaxed);
+            inferenceWorkerCount=1;
+            if(requestDmlGpuInput) {
+                try {
+                    gpuPreprocessor=std::make_unique<GpuPreprocessor>(dev.get(),ctx.get(),
+                        detector->inputSize(),1,"query",reuseGpuState,false);
+                    detector->enableGpuInput();
+                    constexpr UINT testW=17,testH=19;
+                    std::vector<uint8_t> testPixels(static_cast<size_t>(testW)*testH*4);
+                    for(UINT y=0;y<testH;++y)for(UINT x=0;x<testW;++x) {
+                        const size_t p=(static_cast<size_t>(y)*testW+x)*4;
+                        testPixels[p]=static_cast<uint8_t>((x*11+y*7)&255);
+                        testPixels[p+1]=static_cast<uint8_t>((y*13+x*3)&255);
+                        testPixels[p+2]=static_cast<uint8_t>((x*5+y*17)&255);
+                        testPixels[p+3]=255;
+                    }
+                    auto testTexture=gpuPreprocessor->makeTexture(testW,testH,true);
+                    {
+                        std::lock_guard<std::mutex> lock(gpuMtx);
+                        ctx->UpdateSubresource(testTexture.get(),0,nullptr,testPixels.data(),testW*4,0);
+                        ctx->Flush();
+                    }
+                    (void)gpuPreprocessor->waitForTexture(gpuMtx,0);
+                    YoloRunStats gpuStats{},cpuStats{};
+                    const auto gpuResult=detector->inferGpu(testTexture.get(),testW,testH,gpuStats);
+                    const auto cpuResult=detector->infer(testPixels,testW,testH,cpuStats);
+                    bool same=gpuStats.detectionCount==cpuStats.detectionCount&&
+                        std::abs(gpuStats.topScore-cpuStats.topScore)<=1.0e-3f;
+                    for(size_t i=0;i<gpuStats.rawRow0.size();++i) {
+                        const float a=gpuStats.rawRow0[i],b=cpuStats.rawRow0[i];
+                        if(std::isfinite(a)!=std::isfinite(b)||
+                           (std::isfinite(a)&&std::abs(a-b)>1.0e-3f))same=false;
+                    }
+                    if(gpuResult.size()!=cpuResult.size())same=false;
+                    if(same)for(size_t i=0;i<gpuResult.size();++i) {
+                        const auto& a=gpuResult[i];const auto& b=cpuResult[i];
+                        if(a.classId!=b.classId||std::abs(a.x1-b.x1)>1.0e-3f||
+                           std::abs(a.y1-b.y1)>1.0e-3f||std::abs(a.x2-b.x2)>1.0e-3f||
+                           std::abs(a.y2-b.y2)>1.0e-3f||
+                           std::abs(a.confidence-b.confidence)>1.0e-4f){same=false;break;}
+                    }
+                    if(!same)throw std::runtime_error("DML GPU input failed CPU-reference output parity");
+                    dmlGpuInputEnabled=true;
+                    gpuPathEnabled.store(true,std::memory_order_release);
+                    gpuFramePool.reserve(4);
+                    preprocessPathName="D3D11_SHARED_TEXTURE_D3D12_DML_FP32";
+                    std::cout<<"[DML-GPU-INPUT] Enabled: shared BGRA8 texture -> D3D12 NCHW FP32 -> persistent ORT IOBinding; CPU reference parity passed."<<std::endl;
+                } catch(const std::exception& gpuInputError) {
+                    detector->disableGpuInput();
+                    gpuPreprocessor.reset();
+                    gpuPathEnabled.store(false,std::memory_order_release);
+                    dmlGpuInputEnabled=false;
+                    preprocessPathName="DML_HOST_INPUT_FALLBACK";
+                    std::cerr<<"[DML-GPU-INPUT] Shared GPU input rejected; retaining DirectML host-input path. Reason: "
+                             <<gpuInputError.what()<<std::endl;
+                }
+            }
         }
         const int actualModelSize=modelInputSize.load(std::memory_order_relaxed);
         if(actualModelSize!=256&&actualModelSize!=320&&actualModelSize!=416&&actualModelSize!=512&&actualModelSize!=640)
@@ -3607,7 +3669,7 @@ int wmain(int argc,wchar_t** argv) {
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
-             preferOpenVino=true,noPreview=false,captureWindow=false;
+             preferOpenVino=false,noPreview=false,captureWindow=false,dmlGpuInput=true;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
@@ -3762,6 +3824,7 @@ int wmain(int argc,wchar_t** argv) {
                 if(ovWorkers!=1&&ovWorkers!=2)
                     throw std::runtime_error("--ov-requests must be 1 or 2");
             }
+            else if(a==L"--dml-host-input")dmlGpuInput=false;
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
                 if(backend==L"openvino")preferOpenVino=true;
@@ -3947,7 +4010,7 @@ int wmain(int argc,wchar_t** argv) {
             throw std::runtime_error("Could not start the global hotkey poller.");
         e.start(window,captureMonitor,targetWindow,captureWindow,captureMode,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput,dmlGpuInput);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
         std::cout<<"[V3.1.10] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"

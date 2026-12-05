@@ -92,9 +92,10 @@ public:
     const char* syncMode() const noexcept {return fence_?"FENCE_EVENT":"QUERY_POLL";}
     ID3D11Buffer* buffer(int i) const {return slots_.at(i).buffer.get();}
     // GPU crop texture, owned by the caller until commands complete.
-    winrt::com_ptr<ID3D11Texture2D> makeTexture(UINT w,UINT h) {
+    winrt::com_ptr<ID3D11Texture2D> makeTexture(UINT w,UINT h,bool shared=false) {
         D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=1;td.ArraySize=1;
         td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;td.SampleDesc.Count=1;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        if(shared)td.MiscFlags=D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
         winrt::com_ptr<ID3D11Texture2D> t;winrt::check_hresult(dev_->CreateTexture2D(&td,nullptr,t.put()));return t;
     }
     winrt::com_ptr<ID3D11ShaderResourceView> makeView(ID3D11Texture2D* texture) {
@@ -160,6 +161,32 @@ public:
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
+    // Wait for prior D3D11 producer commands before a separate D3D12 queue
+    // consumes the shared texture. This is synchronization only, not pixel readback.
+    double waitForTexture(std::mutex& immediateMutex,int id) {
+        auto& s=slots_.at(id);
+        using clock=std::chrono::steady_clock;
+        const auto started=clock::now();
+        {
+            std::lock_guard<std::mutex> lock(immediateMutex);
+            ctx_->End(s.query.get());
+            ctx_->Flush();
+        }
+        const auto deadline=started+std::chrono::seconds(2);
+        for(;;) {
+            BOOL done=FALSE;HRESULT hr;
+            {
+                std::lock_guard<std::mutex> lock(immediateMutex);
+                hr=ctx_->GetData(s.query.get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            }
+            if(hr==S_OK&&done)
+                return std::chrono::duration<double,std::milli>(clock::now()-started).count();
+            if(hr!=S_FALSE)winrt::check_hresult(hr);
+            if(clock::now()>=deadline)throw std::runtime_error("D3D11 shared-texture producer wait timed out");
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
     // Diagnostic-only paired readback: snapshots the exact BGRA ROI and the
     // D3D11 NCHW buffer after the preprocessing fence. This path is sampled,
     // never used for normal inference, and intentionally pays a CPU readback cost.
