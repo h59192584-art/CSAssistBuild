@@ -337,7 +337,7 @@ class Engine {
         double gpuMutexWait=-1,gpuSyncWait=-1,callbackLockWait=-1,submitCall=-1,gpuSubmit=-1,gpuShader=-1;
         std::exception_ptr error;
     };
-    std::array<AsyncJob,2> asyncJobs{};
+    std::array<AsyncJob,8> asyncJobs{};
     std::thread completionThread;
     std::mutex resultMtx;
     std::atomic<uint64_t> callbackCompleted{0};
@@ -2064,7 +2064,7 @@ public:
         const std::wstring& targetTitle,const std::wstring& targetProcess,
         const std::filesystem::path& modelPath,bool forceCpu,
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
-        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput) {
+        int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput,const std::string& ovPerformanceHint,bool expandedReadOnly) {
         captureBackend=captureMode==L"dxgi"?"DXGI":captureMode==L"gdi"?"GDI":"WGC";
         if(captureBackend=="WGC"&&!GraphicsCaptureSession::IsSupported())
             throw std::runtime_error("Windows Graphics Capture unavailable");
@@ -2084,7 +2084,7 @@ public:
                 bool remoteContextReady=ovRemote;
                 try {
                     native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
-                        remoteContextReady?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
+                        remoteContextReady?dev.get():nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile,ovPerformanceHint,expandedReadOnly);
                 } catch(const std::exception& remoteContextError) {
                     if(!ovRemote)throw;
                     remoteContextReady=false;
@@ -2092,13 +2092,13 @@ public:
                              <<remoteContextError.what()<<std::endl;
                     native=std::make_unique<OpenVinoDetector>();
                     native->initialize(modelPath,ovWorkers,ovQueuePriority,ovQueueThrottle,callbackPipeline,
-                        nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile);
+                        nullptr,ovInt8,ovInputPrecision,ovNativeInput,reuseGpuState,ovOpProfile,ovPerformanceHint,expandedReadOnly);
                 }
                 providerName=native->provider();
                 preprocessPathName=native->preprocessPath();
                 modelInputSize.store(native->inputSize(),std::memory_order_relaxed);
                 ovDetector=std::move(native);
-                inferenceWorkerCount=std::clamp(ovWorkers,1,2);
+                inferenceWorkerCount=ovWorkers;
                 if(ovRemote&&remoteContextReady) {
                     try {
                         // Compatibility mode defaults to the original Query synchronization; explicit Fence remains available.
@@ -3612,7 +3612,8 @@ int wmain(int argc,wchar_t** argv) {
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
+        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false,ovReadOnlyAsync=false;
+        std::wstring ovPerformanceHint=L"auto";
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
         bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
         bool gpuRemoteDiagnostics=false;
@@ -3744,6 +3745,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--readback-wake")readbackWake=true;
             else if(a==L"--ov-native-input")ovNativeInput=true;
             else if(a==L"--ov-async")ovAsync=true;
+            else if(a==L"--ov-readonly-async")ovReadOnlyAsync=true;
+            else if(a==L"--ov-performance-hint"&&i+1<argc){ovPerformanceHint=lowerWide(argv[++i]);if(ovPerformanceHint!=L"auto"&&ovPerformanceHint!=L"latency"&&ovPerformanceHint!=L"throughput")throw std::runtime_error("Invalid OpenVINO performance hint");}
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--gpu-persistent-binding")persistentGpuBinding=true;
             else if(a==L"--remote-execution"&&i+1<argc){auto mode=lowerWide(argv[++i]);if(mode!=L"sync"&&mode!=L"callback")throw std::runtime_error("--remote-execution must be sync or callback");remoteCallback=mode==L"callback";}
@@ -3759,8 +3762,8 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-int8")ovInt8=true;
             else if(a==L"--ov-requests"&&i+1<argc) {
                 ovWorkers=std::stoi(argv[++i]);
-                if(ovWorkers!=1&&ovWorkers!=2)
-                    throw std::runtime_error("--ov-requests must be 1 or 2");
+                if(ovWorkers!=1&&ovWorkers!=2&&ovWorkers!=4&&ovWorkers!=8)
+                    throw std::runtime_error("--ov-requests must be 1, 2, 4 or 8");
             }
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
@@ -3789,6 +3792,13 @@ int wmain(int argc,wchar_t** argv) {
         RuntimeSettingsFile startupBase;startupBase.pid=pidSettings;
         startupBase.roi=roi;startupBase.crosshairEnabled=crosshairEnable;
         RuntimeSettingsFile startupSettings=startupBase;std::string runtimeConfigError;
+        if(ovReadOnlyAsync){
+            if(assistArm||makcuTest||!preferOpenVino||cpu||ovRemote||!eventDispatch||!puzzlePath.empty()||physicalMotionMask)
+                throw std::runtime_error("Expanded asynchronous inference requires read-only OpenVINO GPU HOST input without device output");
+            ovAsync=true;
+            std::cout<<"[OpenVINO] Expanded live read-only async mode; device output disabled"<<std::endl;
+        }else if(ovWorkers>2||ovPerformanceHint!=L"auto")
+            throw std::runtime_error("Expanded request count and explicit hint require --ov-readonly-async");
         if(ovRemote)ovAsync=true; // Remote tensor uses the existing callback pipeline.
         if(gpuRemoteDiagnostics){
             if(!ovRemote||!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||
@@ -3947,7 +3957,7 @@ int wmain(int argc,wchar_t** argv) {
             throw std::runtime_error("Could not start the global hotkey poller.");
         e.start(window,captureMonitor,targetWindow,captureWindow,captureMode,targetTitle,targetProcess,
             modelPath,cpu,highPriorityDmlQueue,preferOpenVino,ovWorkers,
-            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput);
+            expectedModelSize,wideToUtf8(ovQueuePriority),wideToUtf8(ovQueueThrottle),ovAsync,ovRemote,ovInt8,wideToUtf8(ovInputPrecision),ovNativeInput,wideToUtf8(ovPerformanceHint),ovReadOnlyAsync);
         if(puzzleData)e.startPuzzle(std::move(*puzzleData),puzzlePath,puzzleProcess);
         if(!fixedReadOnly)e.activateRuntimeConfigWatcher(runtimeConfigPath);
         std::cout<<"[V3.1.10] WGC / DXGI / GDI capture; selectable GPU remote input, fence/SRV optimization; default cap=0 (unpaced)"
