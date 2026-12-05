@@ -4,7 +4,7 @@
   "roi": 416,
   "capture": "monitor",
   "buffers": 2,
-  "backend": "openvino",
+  "backend": "directml",
   "requests": 1,
   "preview": false,
   "model_size": 416,
@@ -38,5 +38,8 @@
   "assist_enabled": false,
   "v3_downstream_latency_ms": "8",
   "puzzle_mode": "json",
-  "puzzle_stages": "0,1"
+  "puzzle_stages": "0,1",
+  "dml_gpu_input": true,
+  "gpu_sync": "auto",
+  "_dml_d3d11_bridge_v405_migrated": true
 }
