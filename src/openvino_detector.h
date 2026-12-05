@@ -9,6 +9,8 @@
 #include <openvino/runtime/intel_gpu/ocl/dx.hpp>
 #include <openvino/runtime/remote_tensor.hpp>
 #include <d3d11.h>
+#include <dxgi.h>
+#include <cstdint>
 #include <CL/cl_d3d11.h>
 #include <memory>
 #include <functional>
@@ -42,20 +44,21 @@ private:
         std::vector<float> outputFloat;
         std::vector<float> inputScratch;
         ov::Tensor hostInput;
-        ov::RemoteTensor remoteInput;
-        cl::Buffer bridgeBuffer;
-        ov::RemoteTensor bridgeInput;
-        cl_mem sharedMemory=nullptr;
-        cl::CommandQueue bridgeQueue;
-        bool bridgePoisoned=false;
-        bool remoteBound=false;
+        int remoteBoundSlot=-1;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
     };
     std::vector<WorkerState> workers_;
+    std::vector<ov::RemoteTensor> remoteInputs_;
+    std::vector<ID3D11Buffer*> remoteBuffers_;
+    cl::CommandQueue diagnosticQueue_;
+    ID3D11Device* sharedD3DDevice_=nullptr;
+    bool adapterLuidMatched_=false;
+    std::string matchedGpuDevice_;
     std::string provider_="OpenVINO uninitialized";
     std::string preprocessPath_=preprocessBackendName();
     int activeRequests_=1;
+    int activeInflight_=1;
     bool asyncMode_=false;
     int inputSize_=416;
     ov::element::Type inputType_=ov::element::f32;
@@ -74,6 +77,40 @@ private:
     static std::string openClErrorText(cl_int error) {
         return "OpenCL error "+std::to_string(static_cast<int>(error));
     }
+    void validateAdapterLuid(ID3D11Device* device,const std::vector<std::string>& available) {
+        if(!device)throw std::runtime_error("DXGI adapter validation received an empty D3D11 device");
+        IDXGIDevice* dxgi=nullptr;
+        HRESULT hr=device->QueryInterface(__uuidof(IDXGIDevice),reinterpret_cast<void**>(&dxgi));
+        if(FAILED(hr)||!dxgi)throw std::runtime_error("Cannot query IDXGIDevice for adapter identity");
+        IDXGIAdapter* adapter=nullptr;
+        hr=dxgi->GetAdapter(&adapter);
+        dxgi->Release();
+        if(FAILED(hr)||!adapter)throw std::runtime_error("Cannot resolve the DXGI adapter for the capture device");
+        DXGI_ADAPTER_DESC desc{};
+        hr=adapter->GetDesc(&desc);
+        adapter->Release();
+        if(FAILED(hr))throw std::runtime_error("Cannot read the DXGI adapter LUID");
+        const auto* dxgiBytes=reinterpret_cast<const uint8_t*>(&desc.AdapterLuid);
+        bool propertyExposed=false;
+        for(const auto& name:available){
+            if(name!="GPU"&&name.rfind("GPU.",0)!=0)continue;
+            try{
+                const auto luid=core_.get_property(name,ov::device::luid);
+                propertyExposed=true;
+                if(std::equal(luid.luid.begin(),luid.luid.end(),dxgiBytes)){
+                    adapterLuidMatched_=true;matchedGpuDevice_=name;break;
+                }
+            }catch(const std::exception&){/* DEVICE_LUID may be unavailable on older plugin/driver. */}
+        }
+        if(propertyExposed&&!adapterLuidMatched_)
+            throw std::runtime_error("DXGI capture adapter LUID does not match any OpenVINO GPU device");
+        std::cout<<"[GPU-DEVICE] DXGI LUID="<<std::hex
+                 <<static_cast<unsigned>(desc.AdapterLuid.HighPart)<<":"
+                 <<desc.AdapterLuid.LowPart<<std::dec
+                 <<" | OpenVINO GPU="<<(adapterLuidMatched_?matchedGpuDevice_:"LUID_UNAVAILABLE_PENDING_CL_ASSOCIATION")
+                 <<std::endl;
+    }
+
     void initializeD3D11Readback() {
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
         sharedClContext_=context.get();
@@ -90,6 +127,20 @@ private:
         cl_platform_id platform=nullptr;
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_PLATFORM,sizeof(platform),&platform,nullptr);
         if(error!=CL_SUCCESS||!platform)
+        auto getD3DDevices=reinterpret_cast<clGetDeviceIDsFromD3D11KHR_fn>(
+            clGetExtensionFunctionAddressForPlatform(platform,"clGetDeviceIDsFromD3D11KHR"));
+        if(getD3DDevices&&sharedD3DDevice_){
+            cl_uint count=0;
+            error=getD3DDevices(platform,CL_D3D11_DEVICE_KHR,sharedD3DDevice_,CL_PREFERRED_DEVICES_FOR_D3D11_KHR,0,nullptr,&count);
+            if(error!=CL_SUCCESS||count==0)throw std::runtime_error("OpenCL cannot enumerate the selected D3D11 adapter");
+            std::vector<cl_device_id> associated(count);
+            error=getD3DDevices(platform,CL_D3D11_DEVICE_KHR,sharedD3DDevice_,CL_PREFERRED_DEVICES_FOR_D3D11_KHR,count,associated.data(),nullptr);
+            if(error!=CL_SUCCESS||std::find(associated.begin(),associated.end(),sharedClDevice_)==associated.end())
+                throw std::runtime_error("OpenVINO shared OpenCL context does not match the selected DXGI/D3D11 adapter");
+            std::cout<<"[GPU-DEVICE] clGetDeviceIDsFromD3D11KHR association verified"<<std::endl;
+        }else if(!adapterLuidMatched_){
+            throw std::runtime_error("GPU identity ambiguous: neither ov::device::luid nor clGetDeviceIDsFromD3D11KHR verified the adapter");
+        }
             throw std::runtime_error("Cannot resolve the OpenCL platform for D3D11 interop: "+openClErrorText(error));
         size_t extensionBytes=0;
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes);
@@ -119,13 +170,17 @@ private:
             clGetExtensionFunctionAddressForPlatform(platform,"clEnqueueReleaseD3D11ObjectsKHR"));
         if(!acquireD3D11Objects_||!releaseD3D11Objects_)
             throw std::runtime_error("OpenCL D3D11 acquire/release entry points are unavailable");
+        cl_int queueError=CL_SUCCESS;
+        cl_command_queue queue=clCreateCommandQueue(sharedClContext_,sharedClDevice_,0,&queueError);
+        if(queueError!=CL_SUCCESS||!queue)throw std::runtime_error("Cannot create diagnostic-only OpenCL queue: "+openClErrorText(queueError));
+        diagnosticQueue_=cl::CommandQueue(queue,false);
         wchar_t mode[16]{};
         const DWORD modeLength=GetEnvironmentVariableW(L"CSASSIST_GPU_BRIDGE_SYNC",mode,16);
         bridgeFinishMode_=modeLength>0&&modeLength<16&&_wcsicmp(mode,L"finish")==0;
         interopInitialized_=true;
         char deviceName[256]{};
         clGetDeviceInfo(sharedClDevice_,CL_DEVICE_NAME,sizeof(deviceName),deviceName,nullptr);
-        std::cout<<"[GPU-INPUT] Explicit OpenCL/D3D11 interop readback enabled | Device="<<deviceName<<std::endl;
+        std::cout<<"[GPU-INPUT] Diagnostic-only OpenCL readback initialized | Device="<<deviceName<<std::endl;
     }
     static bool sameD3D11Identity(ID3D11Resource* imported,ID3D11Buffer* expected) {
         if(!imported||!expected)return false;
@@ -141,8 +196,9 @@ private:
 public:
     ~OpenVinoDetector() = default;
     void setPersistentBridgeBinding(bool enabled) noexcept {persistentBridgeBinding_=enabled;}
-    const char* bridgeBindingMode() const noexcept {return persistentBridgeBinding_?"PERSISTENT":"PER_FRAME";}
-    const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
+    void setInflightRequests(int count) noexcept {activeInflight_=std::clamp(count,1,2);}
+    const char* bridgeBindingMode() const noexcept {return "DIRECT_PER_SLOT_REMOTE_TENSOR";}
+    const char* bridgeSyncMode() const noexcept {return "OPENVINO_PLUGIN_OWNED";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
         reuseBindings_=reuseBindings;profileOps_=profileOps;
@@ -150,6 +206,7 @@ public:
         if(nativeInput_&&sharedDevice)throw std::runtime_error("Native host input experiment does not support remote buffers");
         asyncMode_=asyncMode;
         activeRequests_=std::clamp(requestedWorkers,1,2);
+        sharedD3DDevice_=sharedDevice;
         const auto toPriority=[](const std::string& value) {
             if(value=="low")return ov::hint::Priority::LOW;
             if(value=="high")return ov::hint::Priority::HIGH;
@@ -173,6 +230,7 @@ public:
                 return d=="GPU" || d.rfind("GPU.",0)==0;
             })==available.end())
             throw std::runtime_error("OpenVINO GPU plugin is unavailable");
+        if(sharedDevice)validateAdapterLuid(sharedDevice,available);
 
         const auto cachePath=modelPath.parent_path()/"ov_cache";
         const auto cacheWide=cachePath.wstring();
@@ -239,11 +297,11 @@ public:
         // Single request: choose low single-image latency.
         // Two independent requests: choose throughput mode with two inflight frames.
         // This is A/B testable because parallel work can compete with game graphics.
-        const auto mode=activeRequests_==2
+        const auto mode=activeInflight_>=2
             ?ov::hint::PerformanceMode::THROUGHPUT
             :ov::hint::PerformanceMode::LATENCY;
         std::cout<<"[OpenVINO] Compiling GPU model with "<<activeRequests_
-            <<" request(s), "<<(activeRequests_==2?"THROUGHPUT":"LATENCY")
+            <<" request(s), "<<activeInflight_<<" in-flight, "<<(activeInflight_>=2?"THROUGHPUT":"LATENCY")
             <<" hint..."<<std::endl;
         auto compileWithOptions=[&](bool forceFp16,bool applyQueueHints) {
             ov::AnyMap properties;
@@ -297,14 +355,14 @@ public:
             if(!nativeInput_)request.set_input_tensor(workers_[static_cast<size_t>(i)].hostInput);
             workers_[static_cast<size_t>(i)].outputFloat.resize(static_cast<size_t>(outputRows_)*6);
         }
-        provider_="OpenVINO GPU "+std::string(activeRequests_==2?"THROUGHPUT":"LATENCY")+
-            " ("+std::to_string(activeRequests_)+" req, "+precisionName_+
+        provider_="OpenVINO GPU "+std::string(activeInflight_>=2?"THROUGHPUT":"LATENCY")+
+            " ("+std::to_string(activeRequests_)+" req, "+std::to_string(activeInflight_)+" in-flight, "+precisionName_+
             ", queue="+queuePriorityName_+", throttle="+queueThrottleName_+", "+
             core_.get_property("GPU",ov::device::full_name)+")";
         provider_+=" [INPUT="+std::string(inputPrecisionName())+"]";
         provider_+=nativeInput_?" [NATIVE-HOST-TENSOR]":" [EXTERNAL-HOST-TENSOR]";
         provider_+=asyncMode_?" [ASYNC-CALLBACK]":" [SYNC]";
-        if(sharedDevice)provider_+=" [D3D11-CONTEXT]";
+        if(sharedDevice){provider_+=" [D3D11-CONTEXT]";remoteInputs_.resize(3);remoteBuffers_.resize(3,nullptr);}
         try {std::cout<<"[OpenVINO] Runtime recommended requests="<<compiled_.get_property(ov::optimal_number_of_infer_requests)<<std::endl;}catch(const std::exception& e){std::cout<<"[OpenVINO] Request recommendation unavailable: "<<e.what()<<std::endl;}
         for(int i=0;i<activeRequests_;++i) {
             auto input=requests_[static_cast<size_t>(i)].get_input_tensor();
@@ -345,7 +403,7 @@ public:
             worker.mapWidth=width;worker.mapHeight=height;
         }
         worker.prepStart=clock::now();
-        if(!nativeInput_&&(!reuseBindings_||worker.remoteBound)){request.set_input_tensor(worker.hostInput);worker.remoteBound=false;}
+        if(!nativeInput_&&(!reuseBindings_||worker.remoteBoundSlot>=0)){request.set_input_tensor(worker.hostInput);worker.remoteBoundSlot=-1;}
         auto input=worker.hostInput;
         float* dst=inputType_==ov::element::f16?worker.inputScratch.data():input.data<float>();
         preprocessBgraToNchw(
@@ -357,152 +415,154 @@ public:
         }
         worker.inferStart=clock::now();
     }
-    // Explicit GPU-only resource handoff; each request owns its destination.
-    // Keep the producer/consumer ownership boundary intact. Each request has
-    // a private in-order queue. The normal path waits for its release event,
-    // not for every command submitted to a shared queue.
-    void transferRemoteInput(int id,BridgeTimings* timing=nullptr) {
-        using clock=std::chrono::steady_clock;
-        const auto elapsed=[](clock::time_point t){return std::chrono::duration<double,std::milli>(clock::now()-t).count();};
-        auto& w=workers_.at(id);
-        cl_mem src=w.sharedMemory,dst=w.bridgeBuffer();
-        cl_command_queue queue=w.bridgeQueue();
-        if(!src||!dst||!queue||w.bridgePoisoned)throw std::runtime_error("GPU bridge unavailable or quarantined");
-        const size_t bytes=w.hostInput.get_byte_size();
-        // In-order queue: copy follows acquire, and release follows copy.
-        auto t=clock::now();
-        const cl_int acquired=acquireD3D11Objects_(queue,1,&src,0,nullptr,nullptr);
-        if(timing)timing->acquireEnqueueMs=elapsed(t);
-        if(acquired!=CL_SUCCESS){
-            w.bridgePoisoned=true;
-            throw std::runtime_error("GPU bridge acquire: "+openClErrorText(acquired));
-        }
-        t=clock::now();
-        const cl_int copied=clEnqueueCopyBuffer(queue,src,dst,0,0,bytes,0,nullptr,nullptr);
-        if(timing)timing->copyEnqueueMs=elapsed(t);
-        // Release even when copy enqueue fails. If release cannot be enqueued,
-        // drain and attempt recovery once; never reuse the slot on an error.
-        cl_event releaseEvent=nullptr;
-        t=clock::now();
-        const cl_int released=releaseD3D11Objects_(queue,1,&src,0,nullptr,&releaseEvent);
-        if(timing)timing->releaseEnqueueMs=elapsed(t);
-        cl::Event completion(releaseEvent,false);
-        t=clock::now();
-        cl_int waited=CL_INVALID_EVENT,execution=CL_INVALID_EVENT,queryStatus=CL_INVALID_EVENT;
-        if(released==CL_SUCCESS&&releaseEvent){
-            waited=bridgeFinishMode_?clFinish(queue):clWaitForEvents(1,&releaseEvent);
-            if(waited==CL_SUCCESS)
-                queryStatus=clGetEventInfo(releaseEvent,CL_EVENT_COMMAND_EXECUTION_STATUS,sizeof(execution),&execution,nullptr);
-        }
-        if(timing)timing->waitMs=elapsed(t);
-        if(copied!=CL_SUCCESS||released!=CL_SUCCESS||waited!=CL_SUCCESS||queryStatus!=CL_SUCCESS||execution!=CL_COMPLETE){
-            w.bridgePoisoned=true;
-            // Exceptional cleanup only. A successful release enqueue must not
-            // be repeated, even if its completion status was not established.
-            const cl_int drain=clFinish(queue);
-            cl_int recovery=CL_SUCCESS;
-            if(released!=CL_SUCCESS&&drain==CL_SUCCESS){
-                recovery=releaseD3D11Objects_(queue,1,&src,0,nullptr,nullptr);
-                if(recovery==CL_SUCCESS)recovery=clFinish(queue);
-            }
-            throw std::runtime_error("GPU bridge copy/release/wait/event/query/drain/recovery: "+
-                std::to_string(copied)+"/"+std::to_string(released)+"/"+std::to_string(waited)+"/"+
-                std::to_string(execution)+"/"+std::to_string(queryStatus)+"/"+
-                std::to_string(drain)+"/"+std::to_string(recovery));
-        }
-    }
-    uint64_t bindRemote(int id,ID3D11Buffer* buffer,const std::vector<float>& expectedInput,std::vector<float>* referenceOutput=nullptr) {
+    // Each D3D11 typed input buffer is wrapped once as an OpenVINO RemoteTensor.
+    // The production path performs no app-owned CL allocation or per-frame copy.
+    uint64_t bindRemoteSlot(int slotId,ID3D11Buffer* buffer,
+        const std::vector<float>& expectedInput,std::vector<float>* referenceOutput=nullptr) {
         if(!buffer)throw std::runtime_error("Empty D3D11 input buffer");
-        auto& w=workers_.at(id);
+        if(slotId<0||static_cast<size_t>(slotId)>=remoteInputs_.size())
+            throw std::runtime_error("Remote input slot out of range");
         if(!interopInitialized_)initializeD3D11Readback();
         auto context=compiled_.get_context().as<ov::intel_gpu::ocl::D3DContext>();
-        w.remoteInput=context.create_tensor(ov::element::f32,w.hostInput.get_shape(),buffer);
-        auto importedTensor=w.remoteInput.as<ov::intel_gpu::ocl::D3DBufferTensor>();
-        w.sharedMemory=importedTensor.get();
-        if(!w.sharedMemory)throw std::runtime_error("GPU bridge imported memory empty");
-        const size_t bytes=w.hostInput.get_size()*sizeof(float);
+        auto remote=context.create_tensor(ov::element::f32,workers_.front().hostInput.get_shape(),buffer);
+        auto imported=remote.as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem memory=imported.get();
+        if(!memory)throw std::runtime_error("OpenVINO D3D11 RemoteTensor returned empty imported memory");
+        const size_t bytes=workers_.front().hostInput.get_size()*sizeof(float);
         size_t actual=0;
-        cl_int error=clGetMemObjectInfo(w.sharedMemory,CL_MEM_SIZE,sizeof(actual),&actual,nullptr);
-        if(error!=CL_SUCCESS||actual!=bytes)throw std::runtime_error("GPU bridge source size mismatch");
-        ID3D11Resource* imported=nullptr;
-        error=clGetMemObjectInfo(w.sharedMemory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(imported),&imported,nullptr);
-        if(error!=CL_SUCCESS||!sameD3D11Identity(imported,buffer))throw std::runtime_error("GPU bridge resource identity mismatch");
-        cl_mem allocation=clCreateBuffer(sharedClContext_,CL_MEM_READ_WRITE,bytes,nullptr,&error);
-        if(error!=CL_SUCCESS||!allocation)throw std::runtime_error("GPU bridge allocation: "+openClErrorText(error));
-        w.bridgeBuffer=cl::Buffer(allocation,false);
-        cl_command_queue queue=clCreateCommandQueue(sharedClContext_,sharedClDevice_,0,&error);
-        if(error!=CL_SUCCESS||!queue)throw std::runtime_error("GPU bridge request queue: "+openClErrorText(error));
-        w.bridgeQueue=cl::CommandQueue(queue,false);
-        auto clContext=compiled_.get_context().as<ov::intel_gpu::ocl::ClContext>();
-        w.bridgeInput=clContext.create_tensor(ov::element::f32,w.hostInput.get_shape(),allocation);
-        return validateRemoteInput(id,expectedInput,referenceOutput);
+        cl_int error=clGetMemObjectInfo(memory,CL_MEM_SIZE,sizeof(actual),&actual,nullptr);
+        if(error!=CL_SUCCESS||actual!=bytes)throw std::runtime_error("D3D11 RemoteTensor byte size mismatch");
+        ID3D11Resource* importedResource=nullptr;
+        error=clGetMemObjectInfo(memory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(importedResource),&importedResource,nullptr);
+        if(error!=CL_SUCCESS||!sameD3D11Identity(importedResource,buffer))
+            throw std::runtime_error("D3D11 RemoteTensor resource identity mismatch");
+        remoteInputs_[static_cast<size_t>(slotId)]=remote;
+        remoteBuffers_[static_cast<size_t>(slotId)]=buffer;
+        return validateRemoteInput(slotId,expectedInput,referenceOutput);
     }
-    uint64_t validateRemoteInput(int id,const std::vector<float>& expectedInput,std::vector<float>* referenceOutput=nullptr) {
-        auto& w=workers_.at(id);auto& request=requests_.at(id);
-        if(expectedInput.size()!=w.hostInput.get_size())throw std::runtime_error("GPU bridge reference size mismatch");
+
+    uint64_t validateRemoteInput(int slotId,const std::vector<float>& expectedInput,
+        std::vector<float>* referenceOutput=nullptr) {
+        if(slotId<0||static_cast<size_t>(slotId)>=remoteInputs_.size()||
+           remoteBuffers_[static_cast<size_t>(slotId)]==nullptr)
+            throw std::runtime_error("Remote input slot is not initialized");
+        auto& worker=workers_.front();
+        auto& request=requests_.front();
+        if(expectedInput.size()!=worker.hostInput.get_size())
+            throw std::runtime_error("Remote input reference size mismatch");
         try {
             YoloRunStats stats;
-            prepareRemote(id,std::chrono::steady_clock::now(),stats);
+            prepareRemote(0,slotId,std::chrono::steady_clock::now(),stats);
             request.infer();
-            const auto remoteOutput=copyOutput(id);
+            const auto remoteOutput=copyOutput(0);
             double readbackMs=-1.0;
-            const auto input=copyRemoteInput(id,nullptr,&readbackMs);
+            const auto input=copyRemoteInput(slotId,remoteBuffers_[static_cast<size_t>(slotId)],&readbackMs);
             const auto check=compareGpuRemoteTensorInput(input,expectedInput,readbackMs);
-            if(!check.valid||!check.matches)throw std::runtime_error("GPU bridge input mismatch: "+check.error+" max="+std::to_string(check.maxAbsDiff));
-            releaseRemoteBinding(id);
-            std::copy(input.begin(),input.end(),w.hostInput.data<float>());
+            if(!check.valid||!check.matches)
+                throw std::runtime_error("Direct RemoteTensor input mismatch: "+check.error+
+                    " max="+std::to_string(check.maxAbsDiff));
+            releaseRemoteBinding(0);
+            std::copy(input.begin(),input.end(),worker.hostInput.data<float>());
             request.infer();
-            const auto hostOutput=copyOutput(id);
+            const auto hostOutput=copyOutput(0);
             const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
-            if(!comparison.valid||!comparison.matches)throw std::runtime_error("GPU bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
-            std::cout<<"[GPU-INPUT] GPU bridge startup pattern passed | slot="<<id<<" | input_hash="<<std::hex<<check.remoteHash<<" | output_hash="<<comparison.remoteHash<<std::dec<<std::endl;
+            if(!comparison.valid||!comparison.matches)
+                throw std::runtime_error("Direct RemoteTensor output mismatch: "+comparison.error+
+                    " max="+std::to_string(comparison.maxAbsDiff));
+            std::cout<<"[GPU-INPUT] Direct D3D11 RemoteTensor startup pattern passed | slot="
+                <<slotId<<" | input_hash="<<std::hex<<check.remoteHash
+                <<" | output_hash="<<comparison.remoteHash<<std::dec<<std::endl;
             if(referenceOutput)*referenceOutput=hostOutput;
             return comparison.remoteHash;
-        }catch(...){releaseRemoteBinding(id);throw;}
+        }catch(...){releaseRemoteBinding(0);throw;}
     }
-    // Startup-only consecutive inference validation without input readback or rebinding.
-    void validatePersistentFrame(int id,const std::vector<float>& referenceOutput,bool callbackExecution) {
-        if(!persistentBridgeBinding_||referenceOutput.empty())throw std::runtime_error("Persistent binding validation not initialized");
+
+    void validateRemoteSlotFrame(int slotId,const std::vector<float>& referenceOutput,bool callbackExecution) {
+        if(referenceOutput.empty())throw std::runtime_error("Remote slot reference output is empty");
         YoloRunStats stats;
-        prepareRemote(id,std::chrono::steady_clock::now(),stats);
-        auto& request=requests_.at(id);
+        prepareRemote(0,slotId,std::chrono::steady_clock::now(),stats);
+        auto& request=requests_.front();
         if(callbackExecution){request.start_async();request.wait();}
         else request.infer();
-        const auto comparison=compareGpuRemoteAndHostOutputs(copyOutput(id),referenceOutput);
+        const auto comparison=compareGpuRemoteAndHostOutputs(copyOutput(0),referenceOutput);
         if(!comparison.valid||!comparison.matches)
-            throw std::runtime_error("Persistent bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
+            throw std::runtime_error("Direct RemoteTensor repeated-frame mismatch: "+comparison.error+
+                " max="+std::to_string(comparison.maxAbsDiff));
+        releaseRemoteBinding(0);
     }
-    void completeRemoteFrame(int id){if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
-    void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats,BridgeTimings* timing=nullptr) {
-        auto& w=workers_.at(id);w.prepStart=start;
-        transferRemoteInput(id,timing);
+
+    void prepareRemote(int requestId,int slotId,std::chrono::steady_clock::time_point start,
+        YoloRunStats& stats,BridgeTimings* timing=nullptr) {
+        if(slotId<0||static_cast<size_t>(slotId)>=remoteInputs_.size()||
+           remoteBuffers_[static_cast<size_t>(slotId)]==nullptr)
+            throw std::runtime_error("Direct RemoteTensor slot is not initialized");
+        auto& worker=workers_.at(static_cast<size_t>(requestId));
+        auto& request=requests_.at(static_cast<size_t>(requestId));
+        worker.prepStart=start;
         const auto bindStart=std::chrono::steady_clock::now();
-        if(!persistentBridgeBinding_||!w.remoteBound){requests_.at(id).set_input_tensor(w.bridgeInput);w.remoteBound=true;}
-        w.inferStart=std::chrono::steady_clock::now();
-        if(timing)timing->bindMs=std::chrono::duration<double,std::milli>(w.inferStart-bindStart).count();
+        if(worker.remoteBoundSlot!=slotId){
+            request.set_input_tensor(remoteInputs_[static_cast<size_t>(slotId)]);
+            worker.remoteBoundSlot=slotId;
+        }
+        worker.inferStart=std::chrono::steady_clock::now();
+        if(timing)timing->bindMs=std::chrono::duration<double,std::milli>(worker.inferStart-bindStart).count();
         stats.inputMean=stats.inputMax=-1.0f;
     }
-    std::vector<float> copyRemoteInput(int id,ID3D11Buffer* expectedBuffer=nullptr,double* elapsedMs=nullptr) {
-        using clock=std::chrono::steady_clock;const auto started=clock::now();auto& w=workers_.at(id);
+
+    // Explicit CPU readback is diagnostic/startup-only. Normal inference never
+    // reads, maps, acquires or copies the input buffer from the application.
+    std::vector<float> copyRemoteInput(int slotId,ID3D11Buffer* expectedBuffer=nullptr,double* elapsedMs=nullptr) {
+        using clock=std::chrono::steady_clock;
+        const auto started=clock::now();
+        if(!interopInitialized_||!diagnosticQueue_())throw std::runtime_error("Diagnostic OpenCL readback is not initialized");
+        auto remote=remoteInputs_.at(static_cast<size_t>(slotId)).as<ov::intel_gpu::ocl::D3DBufferTensor>();
+        cl_mem memory=remote.get();
+        if(!memory)throw std::runtime_error("Direct RemoteTensor imported memory is empty");
         if(expectedBuffer){
             ID3D11Resource* imported=nullptr;
-            const cl_int status=clGetMemObjectInfo(w.sharedMemory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(imported),&imported,nullptr);
-            if(status!=CL_SUCCESS||!sameD3D11Identity(imported,expectedBuffer))throw std::runtime_error("GPU bridge source identity mismatch");
+            const cl_int status=clGetMemObjectInfo(memory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(imported),&imported,nullptr);
+            if(status!=CL_SUCCESS||!sameD3D11Identity(imported,expectedBuffer))
+                throw std::runtime_error("Direct RemoteTensor source identity mismatch");
         }
-        std::vector<float> values(w.hostInput.get_size());
-        const cl_int error=clEnqueueReadBuffer(w.bridgeQueue(),w.bridgeBuffer(),CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
-        if(error!=CL_SUCCESS)throw std::runtime_error("GPU bridge readback: "+openClErrorText(error));
+        std::vector<float> values(workers_.front().hostInput.get_size());
+        cl_event acquireEvent=nullptr,releaseEvent=nullptr;
+        cl_int error=acquireD3D11Objects_(diagnosticQueue_(),1,&memory,0,nullptr,&acquireEvent);
+        if(error!=CL_SUCCESS)throw std::runtime_error("Diagnostic D3D11 acquire: "+openClErrorText(error));
+        if(acquireEvent){clWaitForEvents(1,&acquireEvent);clReleaseEvent(acquireEvent);}
+        error=clEnqueueReadBuffer(diagnosticQueue_(),memory,CL_TRUE,0,values.size()*sizeof(float),values.data(),0,nullptr,nullptr);
+        const cl_int releaseError=releaseD3D11Objects_(diagnosticQueue_(),1,&memory,0,nullptr,&releaseEvent);
+        if(releaseError==CL_SUCCESS&&releaseEvent){
+            if(bridgeFinishMode_)clFinish(diagnosticQueue_());
+            else clWaitForEvents(1,&releaseEvent);
+            clReleaseEvent(releaseEvent);
+        }
+        if(error!=CL_SUCCESS)throw std::runtime_error("Diagnostic direct RemoteTensor readback: "+openClErrorText(error));
+        if(releaseError!=CL_SUCCESS)throw std::runtime_error("Diagnostic D3D11 release: "+openClErrorText(releaseError));
         if(elapsedMs)*elapsedMs=std::chrono::duration<double,std::milli>(clock::now()-started).count();
         return values;
     }
-    void runBoundRemote(int id){if(!workers_.at(id).remoteBound)throw std::runtime_error("Remote tensor not bound");requests_.at(id).infer();}
-    void releaseRemoteBinding(int id){auto& worker=workers_.at(id);if(worker.remoteBound){requests_.at(id).set_input_tensor(worker.hostInput);worker.remoteBound=false;}}
+
+    void runBoundRemote(int id) {
+        if(workers_.at(static_cast<size_t>(id)).remoteBoundSlot<0)throw std::runtime_error("Direct RemoteTensor is not bound");
+        requests_.at(static_cast<size_t>(id)).infer();
+    }
+    void releaseRemoteBinding(int id) {
+        auto& worker=workers_.at(static_cast<size_t>(id));
+        if(worker.remoteBoundSlot>=0){
+            requests_.at(static_cast<size_t>(id)).set_input_tensor(worker.hostInput);
+            worker.remoteBoundSlot=-1;
+        }
+    }
+    void completeRemoteFrame(int id){releaseRemoteBinding(id);}
     void submit(int id,std::function<void(std::exception_ptr)> cb) {
         auto& req=requests_.at(id);req.set_callback(std::move(cb));req.start_async();
     }
     void wait(int id){requests_.at(id).wait();}
-    std::vector<float> copyOutput(int id) {
-        auto out=requests_.at(id).get_output_tensor();
+    std::vector<float> copyOutput(int id,YoloRunStats* stats=nullptr,
+        std::chrono::steady_clock::time_point completed=std::chrono::steady_clock::time_point{}) {
+        using clock=std::chrono::steady_clock;
+        auto& request=requests_.at(static_cast<size_t>(id));
+        auto out=request.get_output_tensor();
         const auto shape=out.get_shape();
         if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
             throw std::runtime_error("OpenVINO output snapshot expected [1,N,6]");
@@ -515,38 +575,37 @@ public:
         }else if(type==ov::element::f16){
             const auto* src=out.data<const ov::float16>();
             for(size_t i=0;i<count;++i)values[i]=static_cast<float>(src[i]);
-        }else{
-            throw std::runtime_error("Unsupported OpenVINO output snapshot type");
+        }else throw std::runtime_error("Unsupported OpenVINO output snapshot type");
+        if(stats){
+            auto& worker=workers_.at(static_cast<size_t>(id));
+            const auto done=completed==clock::time_point{}?clock::now():completed;
+            stats->preprocessMs=std::chrono::duration<double,std::milli>(worker.inferStart-worker.prepStart).count();
+            stats->inferenceMs=std::chrono::duration<double,std::milli>(done-worker.inferStart).count();
+            if(profileOps_){
+                try{
+                    const auto profilingStart=clock::now();const auto info=request.get_profiling_info();
+                    double sum=0;size_t n=0;
+                    for(const auto& op:info)if(op.status==ov::ProfilingInfo::Status::EXECUTED){
+                        sum+=std::chrono::duration<double,std::milli>(op.real_time).count();++n;
+                    }
+                    if(n){stats->ovProfileSumMs=sum;stats->ovProfileNodes=static_cast<double>(n);}
+                    stats->ovProfileReadMs=std::chrono::duration<double,std::milli>(clock::now()-profilingStart).count();
+                }catch(const std::exception&){/* Profiling unavailable is reported as NA. */}
+            }
         }
         return values;
     }
     std::vector<YoloDetection> infer(const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int id=0) {
-        prepareCpu(bgra,width,height,stats,id);requests_.at(id).infer();return decode(id,stats,std::chrono::steady_clock::now());
+        prepareCpu(bgra,width,height,stats,id);requests_.at(static_cast<size_t>(id)).infer();
+        return decode(id,stats,std::chrono::steady_clock::now());
     }
-    std::vector<YoloDetection> decode(int id,YoloRunStats& stats,std::chrono::steady_clock::time_point completed) {
+    std::vector<YoloDetection> decodeOutput(std::vector<float> output,YoloRunStats& stats) {
         using clock=std::chrono::steady_clock;
-        auto& worker=workers_.at(id);auto& request=requests_.at(id);
-        const auto t0=worker.prepStart,t1=worker.inferStart,t2=completed;
         const auto decodeStart=clock::now();
-        const auto out=request.get_output_tensor();
-        const auto type=out.get_element_type();
-        const auto outShape=out.get_shape();
-        if(outShape.size()!=3 || outShape[0]!=1 || outShape[1]<=0 || outShape[2]!=6)
-            throw std::runtime_error("OpenVINO output tensor changed; expected [1,N,6].");
-        const int count=static_cast<int>(outShape[1]);
-        const float* values=nullptr;
-        if(type==ov::element::f32) {
-            values=out.data<const float>();
-        } else if(type==ov::element::f16) {
-            const auto* src=out.data<const ov::float16>();
-            const size_t countValues=static_cast<size_t>(count)*6;
-            if(worker.outputFloat.size()<countValues)worker.outputFloat.resize(countValues);
-            for(size_t i=0;i<countValues;++i)
-                worker.outputFloat[i]=static_cast<float>(src[i]);
-            values=worker.outputFloat.data();
-        } else {
-            throw std::runtime_error("Unsupported OpenVINO output type");
-        }
+        const int count=outputRows_;
+        if(output.size()!=static_cast<size_t>(count)*6)
+            throw std::runtime_error("Owned OpenVINO output snapshot has an unexpected size");
+        const float* values=output.data();
         std::vector<YoloDetection> detections;
         detections.reserve(32);
         float maxAbs=0.0f;
@@ -555,7 +614,7 @@ public:
         stats.scoreNonZeroRows=0;
         stats.scoreMin=std::numeric_limits<float>::infinity();
         stats.scoreMax=-std::numeric_limits<float>::infinity();
-        stats.outputHash=gpuDiagnosticHashFloats(std::vector<float>(values,values+static_cast<size_t>(count)*6));
+        stats.outputHash=gpuDiagnosticHashFloats(output);
         for(int i=0;i<count*6;++i) {
             const float v=values[i];
             if(std::isfinite(v))outputAbsMax=std::max(outputAbsMax,std::abs(v));
@@ -611,19 +670,14 @@ public:
         if(!std::isfinite(stats.scoreMax))stats.scoreMax=0.0f;
 
         const auto t3=clock::now();
-        if(profileOps_){
-            try{const auto profilingStart=clock::now();const auto info=request.get_profiling_info();double sum=0;size_t n=0;
-                for(const auto& op:info)if(op.status==ov::ProfilingInfo::Status::EXECUTED){sum+=std::chrono::duration<double,std::milli>(op.real_time).count();++n;}
-                if(n){stats.ovProfileSumMs=sum;stats.ovProfileNodes=static_cast<double>(n);}
-                stats.ovProfileReadMs=std::chrono::duration<double,std::milli>(clock::now()-profilingStart).count();
-            }catch(const std::exception&){/* unavailable profiling is reported as NA */}
-        }
-        stats.preprocessMs=std::chrono::duration<double,std::milli>(t1-t0).count();
-        stats.inferenceMs=std::chrono::duration<double,std::milli>(t2-t1).count();
         stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-decodeStart).count();
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
         stats.modelInputSize=inputSize_;
         return detections;
+    }
+    std::vector<YoloDetection> decode(int id,YoloRunStats& stats,std::chrono::steady_clock::time_point completed) {
+        auto owned=copyOutput(id,&stats,completed);
+        return decodeOutput(std::move(owned),stats);
     }
 };
