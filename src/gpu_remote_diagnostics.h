@@ -50,13 +50,20 @@ inline uint64_t gpuDiagnosticHashBytes(const uint8_t* data,size_t size) noexcept
     return hash;
 }
 
-inline uint64_t gpuDiagnosticHashFloats(const std::vector<float>& values) noexcept {
+// PERF(3.1.12-perf #1): pointer/count form hashes the live tensor in place and
+// avoids building a temporary std::vector<float> on every inference frame.
+inline uint64_t gpuDiagnosticHashFloats(const float* values,size_t count) noexcept {
     uint64_t hash=1469598103934665603ULL;
-    for(float value:values){
-        const uint32_t bits=std::bit_cast<uint32_t>(value);
+    if(!values)return hash;
+    for(size_t i=0;i<count;++i){
+        const uint32_t bits=std::bit_cast<uint32_t>(values[i]);
         for(unsigned shift=0;shift<32;shift+=8){hash^=static_cast<uint8_t>((bits>>shift)&0xffu);hash*=1099511628211ULL;}
     }
     return hash;
+}
+
+inline uint64_t gpuDiagnosticHashFloats(const std::vector<float>& values) noexcept {
+    return gpuDiagnosticHashFloats(values.data(),values.size());
 }
 
 inline GpuRemoteTensorInputDiagnostics compareGpuRemoteTensorInput(
