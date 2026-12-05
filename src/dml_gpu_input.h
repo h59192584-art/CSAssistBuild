@@ -45,7 +45,11 @@ class DmlGpuInput {
     ComPtr<ID3D12CommandAllocator> allocator_;
     ComPtr<ID3D12GraphicsCommandList> list_;
     UINT descriptorIncrement_=0;
-    std::unordered_map<ID3D11Texture2D*,ComPtr<ID3D12Resource>> sharedTextures_;
+    struct SharedTextureEntry {
+        ComPtr<ID3D11Texture2D> owner;
+        ComPtr<ID3D12Resource> resource;
+    };
+    std::unordered_map<ID3D11Texture2D*,SharedTextureEntry> sharedTextures_;
 
     static void check(HRESULT hr,const char* what) {
         if(FAILED(hr))throw std::runtime_error(std::string(what)+" HRESULT="+
@@ -53,7 +57,7 @@ class DmlGpuInput {
     }
     ID3D12Resource* openTexture(ID3D11Texture2D* texture) {
         auto it=sharedTextures_.find(texture);
-        if(it!=sharedTextures_.end())return it->second.Get();
+        if(it!=sharedTextures_.end())return it->second.resource.Get();
         D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);
         if(td.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||td.SampleDesc.Count!=1||
            !(td.MiscFlags&D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
@@ -67,8 +71,11 @@ class DmlGpuInput {
         HRESULT hr=device_->OpenSharedHandle(handle,IID_PPV_ARGS(&opened));
         CloseHandle(handle);
         check(hr,"Open D3D11 texture in D3D12");
-        auto inserted=sharedTextures_.emplace(texture,std::move(opened));
-        return inserted.first->second.Get();
+        SharedTextureEntry entry;
+        entry.owner=texture;
+        entry.resource=std::move(opened);
+        auto inserted=sharedTextures_.emplace(texture,std::move(entry));
+        return inserted.first->second.resource.Get();
     }
     void createPipeline() {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
