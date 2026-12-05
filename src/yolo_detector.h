@@ -136,6 +136,7 @@ private:
         stats.modelInputSize=inputSize_;
         return detections;
     }
+public:
     void enableGpuInput() {
         if(!session_||!dmlApi_||!d3d12Device_||!dmlQueue_)
             throw std::runtime_error("DML1 device/queue unavailable for GPU input binding");
