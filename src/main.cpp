@@ -3669,7 +3669,7 @@ int wmain(int argc,wchar_t** argv) {
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
-             preferOpenVino=false,noPreview=false,captureWindow=false,dmlGpuInput=true;
+             preferOpenVino=false,noPreview=false,captureWindow=false,dmlGpuInput=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
         int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
@@ -3824,6 +3824,7 @@ int wmain(int argc,wchar_t** argv) {
                 if(ovWorkers!=1&&ovWorkers!=2)
                     throw std::runtime_error("--ov-requests must be 1 or 2");
             }
+            else if(a==L"--dml-gpu-input")dmlGpuInput=true;
             else if(a==L"--dml-host-input")dmlGpuInput=false;
             else if(a==L"--backend"&&i+1<argc) {
                 std::wstring backend=argv[++i];
