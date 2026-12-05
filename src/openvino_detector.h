@@ -66,6 +66,10 @@ private:
     clEnqueueAcquireD3D11ObjectsKHR_fn acquireD3D11Objects_=nullptr;
     clEnqueueReleaseD3D11ObjectsKHR_fn releaseD3D11Objects_=nullptr;
     bool reuseBindings_=true,profileOps_=false;
+    // PERF(#2): when enabled, the D3D11 UAV written by the preprocess shader is
+    // bound directly as an OpenVINO RemoteTensor. The per-frame D3D11->OpenCL
+    // bridge buffer, its 2 MB copy and the blocking clWaitForEvents disappear.
+    bool directRemote_=false;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -141,7 +145,7 @@ private:
 public:
     ~OpenVinoDetector() = default;
     void setPersistentBridgeBinding(bool enabled) noexcept {persistentBridgeBinding_=enabled;}
-    const char* bridgeBindingMode() const noexcept {return persistentBridgeBinding_?"PERSISTENT":"PER_FRAME";}
+    const char* bridgeBindingMode() const noexcept {return directRemote_?"DIRECT_D3D11":(persistentBridgeBinding_?"PERSISTENT":"PER_FRAME");}
     const char* bridgeSyncMode() const noexcept {return bridgeFinishMode_?"FINISH":"RELEASE_EVENT";}
     void initialize(const std::filesystem::path& modelPath,int requestedWorkers=1,
         const std::string& queuePriority="medium",const std::string& queueThrottle="medium",bool asyncMode=false,ID3D11Device* sharedDevice=nullptr,bool requireInt8=false,const std::string& inputPrecision="fp32",bool nativeInput=false,bool reuseBindings=true,bool profileOps=false) {
@@ -250,7 +254,22 @@ public:
             properties.insert(ov::hint::performance_mode(mode));
             if(profileOps_)properties.insert(ov::enable_profiling(true));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
-            if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            // PERF(OV #2): always tell the plugin how many requests we hold; the
+            // LATENCY path previously omitted it and let the plugin guess.
+            properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            // PERF(OV #3): optional execution hint, opt-in only so the default
+            // behaviour is unchanged. CSASSIST_OV_EXECUTION_MODE=performance|accuracy
+            {
+                char executionMode[32]{};
+                const DWORD executionLength=GetEnvironmentVariableA("CSASSIST_OV_EXECUTION_MODE",executionMode,32);
+                if(executionLength>0&&executionLength<32) {
+                    const std::string requested(executionMode);
+                    if(requested=="performance")
+                        properties.insert(ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE));
+                    else if(requested=="accuracy")
+                        properties.insert(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+                }
+            }
             if(applyQueueHints){properties.insert(ov::intel_gpu::hint::queue_priority(gpuQueuePriority));properties.insert(ov::intel_gpu::hint::queue_throttle(gpuQueueThrottle));}
             compiled_=shared?core_.compile_model(model,*shared,properties):core_.compile_model(model,"GPU",properties);
         };
@@ -472,7 +491,50 @@ public:
         if(!comparison.valid||!comparison.matches)
             throw std::runtime_error("Persistent bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
     }
-    void completeRemoteFrame(int id){if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
+    void completeRemoteFrame(int id){if(directRemote_)return;if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
+    // PERF(#2) entry points -------------------------------------------------
+    void enableDirectRemote() {if(!workers_.empty()&&workers_.front().remoteInput)directRemote_=true;}
+    void disableDirectRemote() noexcept {directRemote_=false;}
+    bool directRemoteEnabled() const noexcept {return directRemote_;}
+    // Startup-only proof: inferring straight from the D3D11 shader buffer must
+    // produce the same output tensor as feeding those exact values as a host
+    // tensor. Any mismatch throws and the caller falls back to the bridge path.
+    void validateDirectRemote(int id,const std::vector<float>& expectedInput) {
+        auto& w=workers_.at(id);auto& request=requests_.at(id);
+        if(!w.remoteInput)throw std::runtime_error("Direct RemoteTensor is not available");
+        if(expectedInput.size()!=w.hostInput.get_size())
+            throw std::runtime_error("Direct RemoteTensor reference size mismatch");
+        try {
+            request.set_input_tensor(w.remoteInput);
+            w.remoteBound=true;
+            request.infer();
+            const auto remoteOutput=copyOutput(id);
+            request.set_input_tensor(w.hostInput);
+            w.remoteBound=false;
+            std::copy(expectedInput.begin(),expectedInput.end(),w.hostInput.data<float>());
+            request.infer();
+            const auto hostOutput=copyOutput(id);
+            const auto comparison=compareGpuRemoteAndHostOutputs(remoteOutput,hostOutput);
+            if(!comparison.valid||!comparison.matches)
+                throw std::runtime_error("Direct RemoteTensor output mismatch: "+comparison.error+
+                    " max="+std::to_string(comparison.maxAbsDiff));
+            std::cout<<"[GPU-INPUT] Direct D3D11 RemoteTensor passed same-input inference validation | slot="
+                     <<id<<" | output_hash="<<std::hex<<comparison.remoteHash<<std::dec<<std::endl;
+        } catch(...) {
+            request.set_input_tensor(w.hostInput);
+            w.remoteBound=false;
+            throw;
+        }
+    }
+    // Per-frame direct submission: no bridge buffer, no copy, no CL event wait.
+    void prepareRemoteDirect(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
+        auto& w=workers_.at(id);
+        if(!w.remoteInput)throw std::runtime_error("Direct RemoteTensor is not available");
+        w.prepStart=start;
+        if(!w.remoteBound){requests_.at(id).set_input_tensor(w.remoteInput);w.remoteBound=true;}
+        w.inferStart=std::chrono::steady_clock::now();
+        stats.inputMean=stats.inputMax=-1.0f;
+    }
     void prepareRemote(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats,BridgeTimings* timing=nullptr) {
         auto& w=workers_.at(id);w.prepStart=start;
         transferRemoteInput(id,timing);
@@ -555,7 +617,9 @@ public:
         stats.scoreNonZeroRows=0;
         stats.scoreMin=std::numeric_limits<float>::infinity();
         stats.scoreMax=-std::numeric_limits<float>::infinity();
-        stats.outputHash=gpuDiagnosticHashFloats(std::vector<float>(values,values+static_cast<size_t>(count)*6));
+        // PERF(#1): hash the live output tensor in place; the previous form
+        // allocated a 1800-float temporary vector on every inference frame.
+        stats.outputHash=gpuDiagnosticHashFloats(values,static_cast<size_t>(count)*6);
         for(int i=0;i<count*6;++i) {
             const float v=values[i];
             if(std::isfinite(v))outputAbsMax=std::max(outputAbsMax,std::abs(v));
