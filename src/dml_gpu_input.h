@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 struct OrtDmlApiV1 {
     OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML)(
@@ -32,7 +33,7 @@ struct OrtDmlApiV1 {
 // buffer -> ORT DirectML device tensor. All frame pixels remain GPU-resident;
 // the caller is responsible for ordering the D3D11 producer before dispatch.
 class DmlGpuInput {
-    using ComPtr = Microsoft::WRL::ComPtr;
+    template<typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
     const OrtDmlApiV1* api_=nullptr;
