@@ -127,6 +127,7 @@ private:
         cl_platform_id platform=nullptr;
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_PLATFORM,sizeof(platform),&platform,nullptr);
         if(error!=CL_SUCCESS||!platform)
+            throw std::runtime_error("Cannot resolve the OpenCL platform for D3D11 interop: "+openClErrorText(error));
         auto getD3DDevices=reinterpret_cast<clGetDeviceIDsFromD3D11KHR_fn>(
             clGetExtensionFunctionAddressForPlatform(platform,"clGetDeviceIDsFromD3D11KHR"));
         if(getD3DDevices&&sharedD3DDevice_){
@@ -141,7 +142,6 @@ private:
         }else if(!adapterLuidMatched_){
             throw std::runtime_error("GPU identity ambiguous: neither ov::device::luid nor clGetDeviceIDsFromD3D11KHR verified the adapter");
         }
-            throw std::runtime_error("Cannot resolve the OpenCL platform for D3D11 interop: "+openClErrorText(error));
         size_t extensionBytes=0;
         error=clGetDeviceInfo(sharedClDevice_,CL_DEVICE_EXTENSIONS,0,nullptr,&extensionBytes);
         if(error!=CL_SUCCESS||extensionBytes==0)
