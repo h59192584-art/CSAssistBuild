@@ -1659,6 +1659,7 @@ class Engine {
                     OpenVinoDetector::BridgeTimings bridgeTiming;
                     try {ovDetector->prepareRemote(id,job.gpuSlot,job.dispatched,job.stats,&bridgeTiming);}
                     catch(...){++gpuBridgeFailures;throw;}
+                    ++gpuBridgeCopies;
                     gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bindStart).count(),std::memory_order_relaxed);
                     gpuBridgeAcquireEnqueueMs.store(bridgeTiming.acquireEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeCopyEnqueueMs.store(bridgeTiming.copyEnqueueMs,std::memory_order_relaxed);
@@ -1857,7 +1858,11 @@ class Engine {
                 if(!requestReleased){
                     try{ovDetector->completeRemoteFrame(id);}catch(...){}
                     if(gpuSlot>=0){try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}}
-                    {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);
+                        auto& current=asyncJobs[id];
+                        if(current.creditReserved&&!current.creditReturned&&inFlightCount>0)--inFlightCount;
+                        if(gpuSlot>=0)gpuSlotRetired[static_cast<size_t>(gpuSlot)]=true;
+                        asyncJobs[id]=AsyncJob{};}
                     wakeAsyncDispatch();
                 }
                 asyncFailure("completion",e);
@@ -2285,7 +2290,6 @@ public:
                         std::cerr<<"[GPU-INPUT] Direct RemoteTensor path rejected; falling back to OpenVINO GPU host input. Reason: "
                                  <<remoteError.what()<<std::endl;
                     }
-                }
                 } else if(ovRemote) {
                     preprocessPathName="OPENVINO_GPU_HOST_INPUT_REMOTE_CONTEXT_UNAVAILABLE";
                 }
