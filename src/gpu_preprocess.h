@@ -90,7 +90,7 @@ public:
             bool ok=SUCCEEDED(dev_->QueryInterface(__uuidof(ID3D11Device5),device5.put_void()))&&
                 SUCCEEDED(ctx_->QueryInterface(__uuidof(ID3D11DeviceContext4),fenceContext_.put_void()))&&
                 SUCCEEDED(device5->CreateFence(0,D3D11_FENCE_FLAG_NONE,__uuidof(ID3D11Fence),fence_.put_void()));
-            if(ok)for(int i=0;i<requests;++i){slots_[i].ready.value=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!slots_[i].ready.value)ok=false;}
+            if(ok)for(int i=0;i<slotCount_;++i){slots_[i].ready.value=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!slots_[i].ready.value)ok=false;}
             if(!ok){fence_=nullptr;fenceContext_=nullptr;if(syncMode=="fence")throw std::runtime_error("D3D11 fence unavailable; select query or auto");}
         }
     }
