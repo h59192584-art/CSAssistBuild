@@ -2581,6 +2581,7 @@ public:
         GpuInputDiagnostics gpuInputDiagnostics;
         GpuOutputDiagnostics gpuOutputDiagnostics;
         const auto now=std::chrono::steady_clock::now();
+        int inFlightSnapshot=0;{std::lock_guard<std::mutex> lock(inferenceMtx);inFlightSnapshot=inFlightCount;}
         static auto integritySampleAt=std::chrono::steady_clock::time_point{};
         static DWORD foregroundPidCache=0,foregroundIntegrityCache=0xFFFFFFFFu,hostIntegrityCache=0xFFFFFFFFu;
         static std::string foregroundExeCache="UNKNOWN";
@@ -2842,6 +2843,7 @@ public:
                 <<" | PendingOverwrite/s="<<overwritePerSecond
                 <<" | SupersededResults/s="<<supersededPerSecond
                 <<" | ActiveWorkers="<<inferenceWorkerCount
+                <<" | InFlightCredits="<<inFlightSnapshot<<"/"<<maxInFlightRequests
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
                 <<" | WGCBufferCount="<<(captureBackend=="WGC"?wgcBufferCount:0)
                 <<" | OVInputPrecision="<<(ovDetector?ovDetector->inputPrecisionName():"FP32")
