@@ -1610,31 +1610,38 @@ class Engine {
         if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Dispatcher priority request failed"<<std::endl;
         asyncDispatchPriority.store(GetThreadPriority(GetCurrentThread()));
         while(!stopping.load()) {
-            int id=-1;
+            int id=-1;bool gpuSlotClaimed=true;uint64_t generation=0;
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                asyncWake.dispatch.wait(lock,[&]{return stopping.load()||(pendingInference&&freeAsyncSlot()>=0);});
+                asyncWake.dispatch.wait(lock,[&]{return stopping.load()||
+                    (pendingInference&&freeAsyncSlot()>=0&&inFlightCount<maxInFlightRequests);});
                 if(stopping.load())break;
                 id=freeAsyncSlot();auto& job=asyncJobs[id];job=AsyncJob{};job.busy=true;
+                job.generation=generation=++nextAsyncGeneration;
                 job.pixels=std::move(inferencePixels);job.gpu=std::move(inferenceGpuFrame);
-                job.width=inferenceWidth;job.height=inferenceHeight;job.captured=inferenceCapturedAt;job.dispatched=inferenceDispatchedAt;pendingInference=false;
+                job.gpuSlot=inferenceGpuSlot;inferenceGpuSlot=-1;
+                if(job.gpu&&job.gpuSlot>=0)gpuSlotClaimed=gpuPreprocessor->claimPending(job.gpuSlot);
+                job.width=inferenceWidth;job.height=inferenceHeight;job.captured=inferenceCapturedAt;
+                job.dispatched=inferenceDispatchedAt;pendingInference=false;
             }
             try {
+                if(!gpuSlotClaimed)throw std::runtime_error("Latest GPU slot could not transition PendingLatest -> Claimed");
                 auto& job=asyncJobs[id];const auto now=Clock::now();
                 job.stats.frameAgeMs=static_cast<float>(std::chrono::duration<double,std::milli>(now-job.captured).count());
                 job.dispatchWait=std::chrono::duration<double,std::milli>(now-job.dispatched).count();
                 if(job.gpu){
                     ++gpuPrepStarted;
-                    const double wait=gpuPreprocessor->run(job.gpu->texture.get(),job.gpu->width,job.gpu->height,id,gpuMtx,job.gpu->view.get(),&job.gpuMutexWait,&job.gpuSubmit,&job.gpuShader);
-                    job.gpuSyncWait=wait;
-                    gpuSyncWaitLastMs.store(wait,std::memory_order_relaxed);
+                    job.gpuMutexWait=job.gpu->gpuDispatchMutexMs;
+                    job.gpuSubmit=job.gpu->gpuDispatchSubmitMs;
+                    job.gpuSyncWait=gpuPreprocessor->wait(job.gpuSlot,gpuMtx,&job.gpuShader);
+                    gpuSyncWaitLastMs.store(job.gpuSyncWait,std::memory_order_relaxed);
                     ++gpuPrepFinished;
                     if(gpuRemoteDiagnostics){
                         const uint64_t sequence=gpuDiagDispatchCount.fetch_add(1,std::memory_order_relaxed)+1;
                         if(sequence%static_cast<uint64_t>(gpuDiagEvery)==0){
                             try{
                                 gpuPreprocessor->diagnose(job.gpu->texture.get(),job.gpu->width,job.gpu->height,
-                                    id,gpuMtx,job.diagnosticBgra,job.stats.gpuInput,&job.diagnosticGpuTensor);
+                                    job.gpuSlot,gpuMtx,job.diagnosticBgra,job.stats.gpuInput,&job.diagnosticGpuTensor);
                                 if(job.stats.gpuInput.valid){
                                     gpuDiagInputSamples.fetch_add(1,std::memory_order_relaxed);
                                     const uint64_t previous=gpuDiagLastSourceHash.exchange(
@@ -1648,22 +1655,22 @@ class Engine {
                             }
                         }
                     }
-                    const auto bridgeStart=Clock::now();
+                    const auto bindStart=Clock::now();
                     OpenVinoDetector::BridgeTimings bridgeTiming;
-                    try {ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming); }
+                    try {ovDetector->prepareRemote(id,job.gpuSlot,job.dispatched,job.stats,&bridgeTiming);}
                     catch(...){++gpuBridgeFailures;throw;}
-                    gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bridgeStart).count(),std::memory_order_relaxed);
+                    gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bindStart).count(),std::memory_order_relaxed);
                     gpuBridgeAcquireEnqueueMs.store(bridgeTiming.acquireEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeCopyEnqueueMs.store(bridgeTiming.copyEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeReleaseEnqueueMs.store(bridgeTiming.releaseEnqueueMs,std::memory_order_relaxed);
                     gpuBridgeWaitMs.store(bridgeTiming.waitMs,std::memory_order_relaxed);
                     gpuBridgeBindMs.store(bridgeTiming.bindMs,std::memory_order_relaxed);
-                    ++gpuBridgeCopies;
+                    gpuPreprocessor->markInFlight(job.gpuSlot);
                     if(gpuRemoteDiagnostics&&!job.diagnosticGpuTensor.empty()) {
                         try {
                             double readbackMs=-1.0;
                             const auto remoteValues=ovDetector->copyRemoteInput(
-                                id,gpuPreprocessor->buffer(id),&readbackMs);
+                                job.gpuSlot,gpuPreprocessor->buffer(job.gpuSlot),&readbackMs);
                             job.stats.gpuInput.remoteTensor=compareGpuRemoteTensorInput(
                                 remoteValues,job.diagnosticGpuTensor,readbackMs);
                             if(job.stats.gpuInput.remoteTensor.valid&&job.stats.gpuInput.remoteTensor.matches) {
@@ -1671,36 +1678,74 @@ class Engine {
                             } else {
                                 gpuDiagRemoteInputMismatchSamples.fetch_add(1,std::memory_order_relaxed);
                                 const auto& check=job.stats.gpuInput.remoteTensor;
-                                std::cerr<<"[GPU-DIAG] RemoteTensor input mismatch: "<<check.error
+                                std::cerr<<"[GPU-DIAG] Direct RemoteTensor input mismatch: "<<check.error
                                          <<" | max_abs_diff="<<check.maxAbsDiff
                                          <<" | mean_abs_diff="<<check.meanAbsDiff
                                          <<" | remote_hash="<<std::hex<<check.remoteHash
                                          <<" | source_hash="<<check.sourceHash<<std::dec<<std::endl;
-                                throw std::runtime_error("RemoteTensor input validation failed; refusing to infer from unverified GPU input: "+check.error);
+                                throw std::runtime_error("Direct RemoteTensor input validation failed: "+check.error);
                             }
                         } catch(const std::exception& e) {
                             if(job.stats.gpuInput.remoteTensor.error.empty())
                                 gpuDiagRemoteInputMismatchSamples.fetch_add(1,std::memory_order_relaxed);
                             job.stats.gpuInput.remoteTensor.error=e.what();
-                            std::cerr<<"[GPU-DIAG] OpenVINO RemoteTensor validation failed; stopping diagnostic inference: "<<e.what()<<std::endl;
+                            std::cerr<<"[GPU-DIAG] Direct RemoteTensor validation failed: "<<e.what()<<std::endl;
                             throw;
                         }
                     }
-                }
-                else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
+                }else if(job.pixels&&!job.pixels->empty())ovDetector->prepareCpu(*job.pixels,job.width,job.height,job.stats,id);
                 else throw std::runtime_error("Empty asynchronous frame");
+
+                // In-flight credit is independent from request/slot ownership.
+                // The callback returns it before T3 copies and postprocesses output.
+                {
+                    std::lock_guard<std::mutex> lock(inferenceMtx);
+                    auto& current=asyncJobs[id];
+                    if(current.generation!=generation)throw std::runtime_error("Async request generation changed before submit");
+                    if(inFlightCount>=maxInFlightRequests)throw std::runtime_error("In-flight credit overrun");
+                    ++inFlightCount;current.creditReserved=true;
+                }
                 const auto submitStart=Clock::now();
                 if(job.gpu&&!remoteCallback){
-                    // Use the same RemoteTensor but do not depend on driver callback delivery.
                     ++gpuInferStarted;
                     ovDetector->runBoundRemote(id);
-                    ++gpuInferReturned;
-                    const auto finished=Clock::now();
-                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];j.submitCall=-1;j.completed=finished;j.complete=true;j.submitted=true;}
+                    finishAsyncSubmission(id,generation,nullptr,Clock::now());
+                    const double callMs=std::chrono::duration<double,std::milli>(Clock::now()-submitStart).count();
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);auto& current=asyncJobs[id];current.submitCall=callMs;current.submitted=true;}
                     wakeAsyncCompletion();
                     continue;
                 }
                 if(job.gpu)++gpuInferStarted;
+                ovDetector->submit(id,[this,id,generation](std::exception_ptr error){
+                    const auto entered=Clock::now();
+                    finishAsyncSubmission(id,generation,error,entered);
+                });
+                const double callMs=std::chrono::duration<double,std::milli>(Clock::now()-submitStart).count();
+                {std::lock_guard<std::mutex> lock(inferenceMtx);auto& current=asyncJobs[id];current.submitCall=callMs;current.submitted=true;}
+                wakeAsyncCompletion();
+            }catch(...) {
+                std::string message="Unknown async dispatch failure";
+                try{throw;}catch(winrt::hresult_error const& e){message=wideToUtf8(e.message().c_str());}catch(const std::exception& e){message=e.what();}catch(...){}
+                try{ovDetector->wait(id);}catch(...){}
+                try{ovDetector->completeRemoteFrame(id);}catch(...){}
+                int failedSlot=-1;
+                {
+                    std::lock_guard<std::mutex> lock(inferenceMtx);
+                    auto& current=asyncJobs[id];
+                    if(current.generation==generation){
+                        failedSlot=current.gpuSlot;
+                        if(current.creditReserved&&!current.creditReturned&&inFlightCount>0)--inFlightCount;
+                        current.creditReturned=true;
+                        asyncJobs[id]=AsyncJob{};
+                    }
+                    if(failedSlot>=0)gpuSlotRetired[static_cast<size_t>(failedSlot)]=true;
+                }
+                if(failedSlot>=0)gpuPreprocessor->retireSlot(failedSlot);
+                wakeAllInference();std::runtime_error e(message);asyncFailure("dispatch",e);break;
+            }
+        }
+        wakeAllInference();
+    }
                 ovDetector->submit(id,[this,id](std::exception_ptr error){
                     const auto entered=Clock::now();
                     {std::lock_guard<std::mutex> lock(inferenceMtx);auto& j=asyncJobs[id];if(j.gpu)++gpuInferReturned;j.error=error;j.completed=Clock::now();j.callbackLockWait=std::chrono::duration<double,std::milli>(j.completed-entered).count();j.complete=true;}
@@ -1727,26 +1772,33 @@ class Engine {
             int id=-1;
             {
                 std::unique_lock<std::mutex> lock(inferenceMtx);
-                completionWaitCv().wait(lock,[&]{return completedAsyncSlot()>=0||(stopping.load()&&std::none_of(asyncJobs.begin(),asyncJobs.end(),[](const auto& j){return j.busy;}));});
+                completionWaitCv().wait(lock,[&]{return completedAsyncSlot()>=0||
+                    (stopping.load()&&std::none_of(asyncJobs.begin(),asyncJobs.end(),[](const auto& j){return j.busy;}));});
                 id=completedAsyncSlot();if(id<0)break;
             }
+            bool requestReleased=false;
+            int gpuSlot=-1;
             try {
                 const auto completionAwake=Clock::now();
-                // The callback already signaled completion; wait here only drains the callback itself.
                 auto& job=asyncJobs[id];
                 if(!job.gpu||remoteCallback)ovDetector->wait(id);
                 if(job.error)std::rethrow_exception(job.error);
                 const double callbackWake=std::chrono::duration<double,std::milli>(completionAwake-job.completed).count();
-                std::vector<float> remoteOutput;
-                if(job.gpu&&!job.diagnosticBgra.empty()){
-                    try{remoteOutput=ovDetector->copyOutput(id);}
-                    catch(const std::exception& e){job.stats.gpuOutput.error=e.what();}
-                }
-                auto results=ovDetector->decode(id,job.stats,job.completed);
+                auto remoteOutput=ovDetector->copyOutput(id,&job.stats,job.completed);
                 if(!job.gpu||remoteCallback)++callbackCompleted;
                 if(job.gpu){
-                    ovDetector->completeRemoteFrame(id);++gpuCompleted;
-                    if(!job.diagnosticBgra.empty()&&!remoteOutput.empty()){
+                    gpuSlot=job.gpuSlot;
+                    // T3 owns the request and input slot only until output is
+                    // copied into its own buffer. NMS/coordinate work follows.
+                    ovDetector->completeRemoteFrame(id);
+                    if(gpuSlot>=0){
+                        gpuPreprocessor->releaseSlot(gpuSlot);
+                        std::lock_guard<std::mutex> lock(inferenceMtx);
+                        gpuSlotFrames[static_cast<size_t>(gpuSlot)].reset();
+                        gpuSlotRetired[static_cast<size_t>(gpuSlot)]=false;
+                    }
+                    ++gpuCompleted;
+                    if(!job.diagnosticBgra.empty()){
                         try{
                             YoloRunStats hostStats;
                             (void)ovDetector->infer(job.diagnosticBgra,job.width,job.height,hostStats,id);
@@ -1766,15 +1818,52 @@ class Engine {
                             std::cerr<<"[GPU-DIAG] Host comparison failed: "<<e.what()<<std::endl;
                         }
                     }
+                }else{
+                    ovDetector->completeRemoteFrame(id);
                 }
-                publishResult(std::move(results),job.stats,job.pixels,job.width,job.height,job.captured,Clock::now(),job.dispatchWait,job.gpuMutexWait,job.gpuSyncWait,callbackWake,job.callbackLockWait,job.submitCall,
-                    job.gpu?job.gpu->captureLockMs:-1,job.gpu?job.gpu->captureFlushMs:-1,job.gpuSubmit,job.gpuShader);
-            }catch(const std::exception& e){asyncFailure("completion",e);}catch(...){std::runtime_error e("Unknown callback exception");asyncFailure("completion",e);}
-            {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
-            wakeAsyncDispatch();
+                AsyncJob completedJob;
+                {
+                    std::lock_guard<std::mutex> lock(inferenceMtx);
+                    completedJob=std::move(asyncJobs[id]);
+                    asyncJobs[id]=AsyncJob{};
+                }
+                requestReleased=true;
+                wakeAsyncDispatch();
+                auto results=ovDetector->decodeOutput(std::move(remoteOutput),completedJob.stats);
+                publishResult(std::move(results),completedJob.stats,completedJob.pixels,
+                    completedJob.width,completedJob.height,completedJob.captured,Clock::now(),
+                    completedJob.dispatchWait,completedJob.gpuMutexWait,completedJob.gpuSyncWait,
+                    callbackWake,completedJob.callbackLockWait,completedJob.submitCall,
+                    completedJob.gpu?completedJob.gpu->captureLockMs:-1,
+                    completedJob.gpu?completedJob.gpu->captureFlushMs:-1,
+                    completedJob.gpuSubmit,completedJob.gpuShader);
+            }catch(const std::exception& e){
+                if(!requestReleased){
+                    try{ovDetector->completeRemoteFrame(id);}catch(...){}
+                    if(gpuSlot>=0){
+                        try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}
+                        std::lock_guard<std::mutex> lock(inferenceMtx);
+                        gpuSlotRetired[static_cast<size_t>(gpuSlot)]=true;
+                    }
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);
+                        auto& current=asyncJobs[id];
+                        if(current.creditReserved&&!current.creditReturned&&inFlightCount>0)--inFlightCount;
+                        asyncJobs[id]=AsyncJob{};}
+                    wakeAsyncDispatch();
+                }
+                asyncFailure("completion",e);
+            }catch(...){
+                std::runtime_error e("Unknown callback exception");
+                if(!requestReleased){
+                    try{ovDetector->completeRemoteFrame(id);}catch(...){}
+                    if(gpuSlot>=0){try{gpuPreprocessor->retireSlot(gpuSlot);}catch(...){}}
+                    {std::lock_guard<std::mutex> lock(inferenceMtx);asyncJobs[id]=AsyncJob{};}
+                    wakeAsyncDispatch();
+                }
+                asyncFailure("completion",e);
+            }
         }
     }
-
     bool needsGpuCpuSidecar() const noexcept {
         return previewEnabled||crosshairEnabled.load(std::memory_order_acquire);
     }
