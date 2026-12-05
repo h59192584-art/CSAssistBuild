@@ -178,9 +178,15 @@ private:
         const DWORD modeLength=GetEnvironmentVariableW(L"CSASSIST_GPU_BRIDGE_SYNC",mode,16);
         bridgeFinishMode_=modeLength>0&&modeLength<16&&_wcsicmp(mode,L"finish")==0;
         interopInitialized_=true;
-        char deviceName[256]{};
+        char deviceName[256]{},deviceVersion[256]{},driverVersion[256]{},vendorName[256]{};
         clGetDeviceInfo(sharedClDevice_,CL_DEVICE_NAME,sizeof(deviceName),deviceName,nullptr);
-        std::cout<<"[GPU-INPUT] Diagnostic-only OpenCL readback initialized | Device="<<deviceName<<std::endl;
+        clGetDeviceInfo(sharedClDevice_,CL_DEVICE_VERSION,sizeof(deviceVersion),deviceVersion,nullptr);
+        clGetDeviceInfo(sharedClDevice_,CL_DRIVER_VERSION,sizeof(driverVersion),driverVersion,nullptr);
+        clGetDeviceInfo(sharedClDevice_,CL_DEVICE_VENDOR,sizeof(vendorName),vendorName,nullptr);
+        std::cout<<"[GPU-INPUT] OpenCL device="<<deviceName
+                 <<" | Vendor="<<vendorName
+                 <<" | DeviceVersion="<<deviceVersion
+                 <<" | DriverVersion="<<driverVersion<<std::endl;
     }
     static bool sameD3D11Identity(ID3D11Resource* imported,ID3D11Buffer* expected) {
         if(!imported||!expected)return false;
@@ -436,6 +442,17 @@ public:
         error=clGetMemObjectInfo(memory,CL_MEM_D3D11_RESOURCE_KHR,sizeof(importedResource),&importedResource,nullptr);
         if(error!=CL_SUCCESS||!sameD3D11Identity(importedResource,buffer))
             throw std::runtime_error("D3D11 RemoteTensor resource identity mismatch");
+        D3D11_BUFFER_DESC bufferDesc{};buffer->GetDesc(&bufferDesc);
+        cl_mem_object_type memoryType=0;cl_mem_flags memoryFlags=0;
+        (void)clGetMemObjectInfo(memory,CL_MEM_TYPE,sizeof(memoryType),&memoryType,nullptr);
+        (void)clGetMemObjectInfo(memory,CL_MEM_FLAGS,sizeof(memoryFlags),&memoryFlags,nullptr);
+        std::cout<<"[GPU-INPUT] Slot="<<slotId
+                 <<" | D3D11Bytes="<<bufferDesc.ByteWidth
+                 <<" | Usage="<<static_cast<unsigned>(bufferDesc.Usage)
+                 <<" | BindFlags=0x"<<std::hex<<bufferDesc.BindFlags
+                 <<" | MiscFlags=0x"<<bufferDesc.MiscFlags
+                 <<" | CLType=0x"<<memoryType
+                 <<" | CLFlags=0x"<<memoryFlags<<std::dec<<std::endl;
         remoteInputs_[static_cast<size_t>(slotId)]=remote;
         remoteBuffers_[static_cast<size_t>(slotId)]=buffer;
         return validateRemoteInput(slotId,expectedInput,referenceOutput);
@@ -480,6 +497,13 @@ public:
                     <<" | row_order_independent_max="<<value.orderIndependentMaxAbsDiff
                     <<" | row_order_independent_mean="<<value.orderIndependentMeanAbsDiff
                     <<" | row_order_independent_match="<<(value.orderIndependentMatches?1:0)
+                    <<" | remote_detections="<<value.remoteDetections
+                    <<" | host_detections="<<value.hostDetections
+                    <<" | remote_top_score="<<value.remoteTopScore
+                    <<" | host_top_score="<<value.hostTopScore
+                    <<" | active_set_informative="<<(value.activeDetectionSetInformative?1:0)
+                    <<" | active_set_match="<<(value.activeDetectionSetMatches?1:0)
+                    <<" | active_set_max="<<value.activeDetectionSetMaxAbsDiff
                     <<" | remote_hash="<<std::hex<<value.remoteHash
                     <<" | host_hash="<<value.hostHash<<std::dec<<std::endl;
             };
