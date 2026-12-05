@@ -1736,10 +1736,10 @@ class Engine {
     }
 
     bool needsGpuCpuSidecar() const noexcept {
-        return previewEnabled||crosshairEnabled.load(std::memory_order_acquire);
+        return previewEnabled||(crosshairEnabled.load(std::memory_order_acquire)&&crosshairConfigured.load(std::memory_order_acquire));
     }
     bool shouldCopyGpuCpuSidecar() noexcept {
-        if(crosshairEnabled.load(std::memory_order_acquire))return true;
+        if(crosshairEnabled.load(std::memory_order_acquire)&&crosshairConfigured.load(std::memory_order_acquire))return true;
         if(!previewEnabled)return false;
         const int64_t nowNs=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
         int64_t last=lastGpuPreviewCopyNs.load(std::memory_order_relaxed);
@@ -2768,6 +2768,10 @@ public:
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
                 <<" | WGCBufferCount="<<(captureBackend=="WGC"?wgcBufferCount:0)
                 <<" | OVInputPrecision="<<(ovDetector?ovDetector->inputPrecisionName():"FP32")
+                <<" | OVExecutionPrecision="<<(ovDetector?ovDetector->executionPrecisionName():"NA")
+                <<" | OVPerformanceMode="<<(ovDetector?ovDetector->performanceModeName():"NA")
+                <<" | OVRequests="<<(ovDetector?ovDetector->requestCount():0)
+                <<" | OVAsync="<<(ovDetector&&ovDetector->asyncMode()?1:0)
                 <<" | WGCMinUpdateIntervalMs="<<(captureBackend=="WGC"?wgcMinUpdateMs:0)
                 <<" | GDIPollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)
                 <<" | MinUpdateIntervalSet="<<(minIntervalSet?1:0)
@@ -3677,12 +3681,12 @@ int wmain(int argc,wchar_t** argv) {
         int monitor=0,roi=416,ox=0,oy=0;
         for(int i=0;i<static_cast<int>(ms.size());++i)if(ms[i].primary)monitor=i;
         bool list=false,listWindows=false,cpu=false,highPriorityDmlQueue=false,
-             preferOpenVino=false,noPreview=false,captureWindow=false,dmlGpuInput=false;
+             preferOpenVino=true,noPreview=false,captureWindow=false,dmlGpuInput=false;
         std::wstring captureMode=L"monitor",windowProcess=L"hl.exe",windowTitle;
-        int previewHz=60,ovWorkers=1,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
+        int previewHz=60,ovWorkers=2,wgcBuffers=2,expectedModelSize=0,wgcMinIntervalMs=4;
         std::wstring desktopStopName;DWORD desktopParentPid=0;
-        std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
-        bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
+        std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"low";
+        bool ovAsync=true,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
         bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
         bool gpuRemoteDiagnostics=false;

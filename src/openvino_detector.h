@@ -320,7 +320,11 @@ public:
     const std::string& provider() const { return provider_; }
     const std::string& preprocessPath() const { return preprocessPath_; }
     int inputSize() const { return inputSize_; }
-    const char* inputPrecisionName() const { return inputType_==ov::element::f16?"FP16":"FP32"; }
+    const char* inputPrecisionName() const noexcept { return inputType_==ov::element::f16?"FP16":"FP32"; }
+    const std::string& executionPrecisionName() const noexcept { return precisionName_; }
+    const char* performanceModeName() const noexcept { return activeRequests_==2?"THROUGHPUT":"LATENCY"; }
+    int requestCount() const noexcept { return activeRequests_; }
+    bool asyncMode() const noexcept { return asyncMode_; }
 
     void prepareCpu(
         const std::vector<uint8_t>& bgra,int width,int height,YoloRunStats& stats,int workerId=0) {

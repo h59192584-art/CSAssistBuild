@@ -1,3 +1,32 @@
+# CSAssist V4.1.0 — B580 OpenVINO FP16 Throughput
+
+V4.1.0 is a real performance-path change, not a rollback to V3.1.12.
+
+## Default inference path
+
+- **Backend:** OpenVINO GPU (official 2026.4.1 runtime)
+- **Internal precision:** FP16 inference-precision hint; the external tensor remains FP32 to avoid an unnecessary host-side FP16 conversion.
+- **Request count:** 2 independent InferRequests; OpenVINO uses THROUGHPUT performance mode.
+- **Dispatch:** asynchronous callback pipeline; capture keeps producing latest frames while up to two inference requests are in flight.
+- **Input:** HOST BGRA -> AVX2 NCHW preprocessing -> OpenVINO GPU. The D3D11/OpenCL remote bridge is not enabled by default.
+- **DirectML:** retained as a selectable comparison backend. The DML1 GPU-input experiment remains opt-in because the supplied B580 320-input logs showed roughly 72 FPS, 11.5 ms mean inference and 17 ms mean result age, versus V3.1.12's roughly 122 FPS, 4 ms and 7.3 ms.
+
+## Why the defaults changed
+
+The supplied V4.0 logs were not using OpenVINO: they reported `Provider=DirectML DML1`, `PixelInput=GPU_REMOTE`, `GpuRemoteExecution=SYNC`, one inference worker and a per-frame `SynchronizeOutputs()`. The new profile activates the OpenVINO GPU FP16-hint and two-request throughput path already present in the source.
+
+An upgrade from an untouched V4.0.3 DirectML default config migrates once to OpenVINO / 2 requests / async / low-throttle hint. Explicitly enabled DML GPU-input experiments and customized inference profiles are preserved.
+
+## Additional optimization
+
+The GPU CPU-sidecar no longer performs a full-rate readback just because crosshair detection is enabled but not calibrated. It only reads back for preview or a configured crosshair.
+
+## Validation boundary
+
+Windows CI verifies compilation, settings migration, native regression tests and desktop self-tests. It cannot validate B580 XMX utilization or guarantee a particular FPS. The runtime provider string and PERF fields now expose `OVExecutionPrecision`, `OVPerformanceMode`, `OVRequests` and `OVAsync`; use a fresh B580 log to confirm the actual runtime path and compare against the V3.1.12 baseline.
+
+---
+
 # CSAssist V4.0.2 — DirectML Legacy Performance Restore
 
 The latest B580 performance log still showed the experimental path active: `Provider=DirectML DML1`, `PixelInput=GPU_REMOTE`, and `GpuRemoteExecution=SYNC`. This happened because V4.0.1 set the new-install default to off but did not migrate an existing saved opt-in.
