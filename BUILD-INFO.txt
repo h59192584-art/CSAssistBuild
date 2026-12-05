@@ -1,3 +1,3 @@
-version=3.1.12
+version=3.3.0-b580
 base_version=3.1.11
 hardware_validation=pending

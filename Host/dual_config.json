@@ -2,10 +2,10 @@
   "receiver_ip": "192.168.77.2",
   "port": 46792,
   "roi": 416,
-  "capture": "monitor",
+  "capture": "dxgi",
   "buffers": 2,
   "backend": "openvino",
-  "requests": 1,
+  "requests": 2,
   "preview": false,
   "model_size": 416,
   "idle_inference_fps": 180,
@@ -33,10 +33,12 @@
   "output_mode": "udp",
   "makcu_port": "COM5",
   "makcu_baud": "auto",
-  "ov_remote": false,
-  "ov_async": false,
+  "ov_remote": true,
+  "ov_async": true,
   "assist_enabled": false,
   "v3_downstream_latency_ms": "8",
   "puzzle_mode": "json",
-  "puzzle_stages": "0,1"
+  "puzzle_stages": "0,1",
+  "inflight": 1,
+  "remote_execution": "callback"
 }

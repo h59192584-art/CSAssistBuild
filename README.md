@@ -1,3 +1,9 @@
+# CSAssist V3.3.0-B580 — 三槽 DXGI / D3D11 RemoteTensor 异步采集推理
+
+V3.3.0-B580 replaces the V3.1.12 GPU bridge with a three-slot latest-frame pipeline. T1 copies the ROI and submits D3D11 preprocessing without waiting; T2 waits on the slot fence and binds that slot directly as an OpenVINO D3D11 RemoteTensor; OpenVINO's plugin owns the interop acquire/release; the completion callback immediately returns the in-flight credit; T3 copies the completed output into owned memory, releases the request and input slot, then performs NMS and coordinate restoration. DXGI adapter LUID / OpenCL D3D11 association checks and three-slot A/B startup validation fail closed to the OpenVINO GPU host-input path. This release has not yet passed a Windows build or Intel Arc B580 hardware run; see `V3.3.0-b580-Guide.md` for the design and validation checklist.
+
+---
+
 # CSAssist V3.1.12 — Extreme persistent binding experiment
 
 The existing application can opt into persistent input binding on its verified GPU bridge. Eight consecutive alternating startup patterns must match independent HOST outputs before the path is enabled. The original per-frame binding option remains the default. GPU bridge copies and D3D11/OpenCL completion guarantees remain in place; direct/shared queue modes from the standalone benchmark are not integrated. See V3.1.12-Guide.md. Windows build and hardware validation are separate.
