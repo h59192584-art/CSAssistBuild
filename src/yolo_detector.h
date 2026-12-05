@@ -18,21 +18,11 @@
 #include <vector>
 #include "preprocess.h"
 #include "gpu_remote_diagnostics.h"
+#include "dml_gpu_input.h"
 
 extern "C" {
 ORT_API_STATUS(OrtSessionOptionsAppendExecutionProvider_DML, _In_ OrtSessionOptions* options, int device_id);
 }
-
-// The first two entries of the DML provider API table in ONNX Runtime 1.22.
-// Access the table through GetExecutionProviderApi rather than importing
-// private provider symbols directly.
-struct OrtDmlApiV1 {
-    OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML)(
-        OrtSessionOptions* options, int device_id);
-    OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML1)(
-        OrtSessionOptions* options, IDMLDevice* dml_device,
-        ID3D12CommandQueue* command_queue);
-};
 
 struct YoloDetection {
     float x1=0, y1=0, x2=0, y2=0;
@@ -72,6 +62,12 @@ class YoloDetector {
     Microsoft::WRL::ComPtr<ID3D12Device> d3d12Device_;
     Microsoft::WRL::ComPtr<IDMLDevice> dmlDevice_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> dmlQueue_;
+    const OrtDmlApiV1* dmlApi_=nullptr;
+    std::unique_ptr<DmlGpuInput> gpuInput_;
+    std::unique_ptr<Ort::MemoryInfo> dmlMemory_;
+    std::unique_ptr<Ort::Value> dmlInputValue_;
+    std::unique_ptr<Ort::IoBinding> dmlBinding_;
+    bool dmlGpuInputReady_=false;
     std::string inputName_, outputName_;
     std::string provider_="not initialized";
     std::vector<int64_t> inputShape_{1,3,416,416};
@@ -103,9 +99,100 @@ class YoloDetector {
             inputBuffer_.data(),meanValue,maxValue);
     }
 
+private:
+    std::vector<YoloDetection> decodeOutput(const float* values,int count,YoloRunStats& stats) const {
+        if(!values||count<=0)throw std::runtime_error("YOLO output is empty");
+        float maxAbs=0.0f,outputAbsMax=0.0f;
+        for(int i=0;i<count*6;++i)if(std::isfinite(values[i]))outputAbsMax=std::max(outputAbsMax,std::abs(values[i]));
+        for(int i=0;i<count;++i)for(int j=0;j<4;++j){
+            const float v=values[static_cast<size_t>(i)*6+j];
+            if(std::isfinite(v))maxAbs=std::max(maxAbs,std::abs(v));
+        }
+        std::copy_n(values,6,stats.rawRow0.begin());
+        stats.outputAbsMax=outputAbsMax;
+        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
+        const float toCanonical=416.0f/static_cast<float>(inputSize_);
+        float topScore=0.0f;
+        std::vector<YoloDetection> detections;detections.reserve(32);
+        for(int i=0;i<count;++i){
+            const float* row=values+static_cast<size_t>(i)*6;
+            const float score=row[4];
+            if(!std::isfinite(score))continue;
+            topScore=std::max(topScore,score);
+            if(score<confidenceThreshold_)continue;
+            const int cls=static_cast<int>(std::lround(row[5]));
+            float x1=row[0]*coordinateScale*toCanonical;
+            float y1=row[1]*coordinateScale*toCanonical;
+            float x2=row[2]*coordinateScale*toCanonical;
+            float y2=row[3]*coordinateScale*toCanonical;
+            if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
+            x1=std::clamp(x1,0.0f,416.0f);y1=std::clamp(y1,0.0f,416.0f);
+            x2=std::clamp(x2,0.0f,416.0f);y2=std::clamp(y2,0.0f,416.0f);
+            if(x2<=x1||y2<=y1)continue;
+            detections.push_back({x1,y1,x2,y2,score,cls});
+        }
+        stats.topScore=topScore;
+        stats.detectionCount=static_cast<int>(detections.size());
+        stats.modelInputSize=inputSize_;
+        return detections;
+    }
+    void enableGpuInput() {
+        if(!session_||!dmlApi_||!d3d12Device_||!dmlQueue_)
+            throw std::runtime_error("DML1 device/queue unavailable for GPU input binding");
+        if(dmlGpuInputReady_)return;
+        gpuInput_=std::make_unique<DmlGpuInput>(d3d12Device_.Get(),dmlQueue_.Get(),dmlApi_,inputSize_);
+        dmlMemory_=std::make_unique<Ort::MemoryInfo>(
+            "DML",OrtDeviceAllocator,0,OrtMemTypeDefault);
+        auto value=Ort::Value::CreateTensor(*dmlMemory_,gpuInput_->allocation(),
+            inputBuffer_.size()*sizeof(float),inputShape_.data(),inputShape_.size(),
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+        dmlInputValue_=std::make_unique<Ort::Value>(std::move(value));
+        dmlBinding_=std::make_unique<Ort::IoBinding>(*session_);
+        dmlBinding_->BindInput(inputName_.c_str(),*dmlInputValue_);
+        dmlBinding_->BindOutput(outputName_.c_str(),*memory_);
+        dmlGpuInputReady_=true;
+    }
+    void disableGpuInput() noexcept {
+        dmlGpuInputReady_=false;
+        dmlBinding_.reset();
+        dmlInputValue_.reset();
+        dmlMemory_.reset();
+        gpuInput_.reset();
+    }
+    bool gpuInputReady() const noexcept{return dmlGpuInputReady_;}
+    std::vector<YoloDetection> inferGpu(ID3D11Texture2D* texture,UINT width,UINT height,
+        YoloRunStats& stats) {
+        if(!dmlGpuInputReady_||!gpuInput_||!dmlBinding_||!session_)
+            throw std::runtime_error("DML GPU input is not initialized");
+        using clock=std::chrono::steady_clock;
+        const auto t0=clock::now();
+        const double dispatchMs=gpuInput_->dispatch(texture,width,height);
+        const auto t1=clock::now();
+        session_->Run(Ort::RunOptions{nullptr},*dmlBinding_);
+        dmlBinding_->SynchronizeOutputs();
+        auto outputs=dmlBinding_->GetOutputValues();
+        const auto t2=clock::now();
+        if(outputs.empty()||!outputs[0].IsTensor())
+            throw std::runtime_error("DML GPU binding returned an invalid output tensor");
+        auto info=outputs[0].GetTensorTypeAndShapeInfo();
+        const auto shape=info.GetShape();
+        if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
+            throw std::runtime_error("DML GPU binding output shape changed; expected [1,N,6]");
+        const float* values=outputs[0].GetTensorData<float>();
+        auto detections=decodeOutput(values,static_cast<int>(shape[1]),stats);
+        const auto t3=clock::now();
+        stats.preprocessMs=dispatchMs;
+        stats.inferenceMs=std::chrono::duration<double,std::milli>(t2-t1).count();
+        stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-t2).count();
+        stats.inputMean=-1.0f;stats.inputMax=-1.0f;
+        stats.modelInputSize=inputSize_;
+        (void)t0;
+        return detections;
+    }
+
 public:
     void initialize(const std::filesystem::path& modelPath,int dmlDeviceId,
-        bool forceCpu=false,bool highPriorityDmlQueue=false) {
+        bool forceCpu=false,bool highPriorityDmlQueue=false,bool requestDml1=false) {
         if(!std::filesystem::exists(modelPath))
             throw std::runtime_error("Model file not found: "+modelPath.string()+
                 ". Put cs1.6-26s-416-fp16.onnx beside WGCMonitorROI.exe.");
@@ -118,7 +205,7 @@ public:
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
         if(!forceCpu) {
-            if(highPriorityDmlQueue) {
+            if(highPriorityDmlQueue||requestDml1) {
                 try {
                     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
                     HRESULT hr=CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
@@ -138,12 +225,12 @@ public:
 
                     D3D12_COMMAND_QUEUE_DESC queueDesc{};
                     queueDesc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
-                    queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+                    queueDesc.Priority=highPriorityDmlQueue?D3D12_COMMAND_QUEUE_PRIORITY_HIGH:D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
                     queueDesc.Flags=D3D12_COMMAND_QUEUE_FLAG_NONE;
                     queueDesc.NodeMask=0;
                     hr=d3d12Device_->CreateCommandQueue(
                         &queueDesc,IID_PPV_ARGS(dmlQueue_.GetAddressOf()));
-                    std::string queuePriority="HIGH";
+                    std::string queuePriority=highPriorityDmlQueue?"HIGH":"NORMAL";
                     if(FAILED(hr)) {
                         dmlQueue_.Reset();
                         queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
@@ -153,12 +240,12 @@ public:
                     }
                     if(FAILED(hr))throw std::runtime_error("Could not create a DML1 command queue.");
 
-                    const OrtDmlApiV1* dmlApi=nullptr;
+                    dmlApi_=nullptr;
                     Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
-                        "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi)));
-                    if(!dmlApi||!dmlApi->SessionOptionsAppendExecutionProvider_DML1)
+                        "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi_)));
+                    if(!dmlApi_||!dmlApi_->SessionOptionsAppendExecutionProvider_DML1)
                         throw std::runtime_error("ONNX Runtime DML1 API is unavailable.");
-                    Ort::ThrowOnError(dmlApi->SessionOptionsAppendExecutionProvider_DML1(
+                    Ort::ThrowOnError(dmlApi_->SessionOptionsAppendExecutionProvider_DML1(
                         options,dmlDevice_.Get(),dmlQueue_.Get()));
                     provider_="DirectML DML1 (DXGI adapter "+std::to_string(dmlDeviceId)+
                         ", compute queue "+queuePriority+")";
@@ -166,6 +253,7 @@ public:
                     dmlQueue_.Reset();
                     dmlDevice_.Reset();
                     d3d12Device_.Reset();
+                    dmlApi_=nullptr;
                     Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
                     provider_="DirectML legacy fallback (DML1 unavailable: "+
                         std::string(e.what())+")";
@@ -237,7 +325,6 @@ public:
         auto outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
         auto t2=clock::now();
 
-        std::vector<YoloDetection> detections;
         if(outputs.empty()||!outputs[0].IsTensor())
             throw std::runtime_error("YOLO returned an invalid output tensor.");
         auto info=outputs[0].GetTensorTypeAndShapeInfo();
@@ -246,52 +333,11 @@ public:
             throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
         const int count=static_cast<int>(shape[1]);
         const float* values=outputs[0].GetTensorData<float>();
-        float maxAbs=0.0f;
-        float outputAbsMax=0.0f;
-        for(int i=0;i<count*6;++i) {
-            const float v=values[i];
-            if(std::isfinite(v))outputAbsMax=std::max(outputAbsMax,std::abs(v));
-        }
-        for(int i=0;i<count;++i) {
-            for(int j=0;j<4;++j) {
-                const float v=values[static_cast<size_t>(i)*6+j];
-                if(std::isfinite(v))maxAbs=std::max(maxAbs,std::abs(v));
-            }
-        }
-        std::copy_n(values,6,stats.rawRow0.begin());
-        stats.outputAbsMax=outputAbsMax;
-        const float coordinateScale=(maxAbs<=1.5f)?static_cast<float>(inputSize_):1.0f;
-        const float toCanonical=416.0f/static_cast<float>(inputSize_);
-        float topScore=0.0f;
-        detections.reserve(32);
-        // YOLO26 end-to-end export: each row is [x1,y1,x2,y2,score,class].
-        // NMS is already handled by the end-to-end head; do not run a second NMS pass.
-        for(int i=0;i<count;++i) {
-            const float* row=values+static_cast<size_t>(i)*6;
-            const float score=row[4];
-            if(!std::isfinite(score))continue;
-            topScore=std::max(topScore,score);
-            if(score<confidenceThreshold_)continue;
-            int cls=static_cast<int>(std::lround(row[5]));
-            float x1=row[0]*coordinateScale*toCanonical;
-            float y1=row[1]*coordinateScale*toCanonical;
-            float x2=row[2]*coordinateScale*toCanonical;
-            float y2=row[3]*coordinateScale*toCanonical;
-            if(!std::isfinite(x1)||!std::isfinite(y1)||!std::isfinite(x2)||!std::isfinite(y2))continue;
-            x1=std::clamp(x1,0.0f,416.0f);
-            y1=std::clamp(y1,0.0f,416.0f);
-            x2=std::clamp(x2,0.0f,416.0f);
-            y2=std::clamp(y2,0.0f,416.0f);
-            if(x2<=x1||y2<=y1)continue;
-            detections.push_back({x1,y1,x2,y2,score,cls});
-        }
+        auto detections=decodeOutput(values,count,stats);
         auto t3=clock::now();
         stats.preprocessMs=std::chrono::duration<double,std::milli>(t1-t0).count();
         stats.inferenceMs=std::chrono::duration<double,std::milli>(t2-t1).count();
         stats.postprocessMs=std::chrono::duration<double,std::milli>(t3-t2).count();
-        stats.topScore=topScore;
-        stats.detectionCount=static_cast<int>(detections.size());
-        stats.modelInputSize=inputSize_;
         return detections;
     }
 };
