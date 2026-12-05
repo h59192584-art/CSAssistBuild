@@ -3,6 +3,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <avrt.h>
+#pragma comment(lib,"avrt.lib")
 #include "pid_udp.h"
 #include "observation_gap.h"
 #include "trajectory_puzzle.h"
@@ -303,6 +305,9 @@ class Engine {
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
     bool remoteCallback=false,persistentGpuBinding=false;
+    // PERF(#2): bind the preprocess UAV buffer directly as the OpenVINO input;
+    // skips the per-frame D3D11->OpenCL bridge copy and its blocking event wait.
+    bool gpuDirectRemote=false;
     std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
@@ -793,6 +798,12 @@ class Engine {
         HRESULT hr=create(levels,3);
         if(hr==E_INVALIDARG)hr=create(levels+1,2);
         check_hresult(hr);
+        // PERF(WGC #1): cap the DXGI present queue at one frame. A deeper queue
+        // delays the frame WGC hands us without raising deliverable throughput.
+        if(auto device1=dev.try_as<IDXGIDevice1>()) {
+            const HRESULT latencyHr=device1->SetMaximumFrameLatency(1);
+            std::cout<<"[WGC] SetMaximumFrameLatency(1)="<<(SUCCEEDED(latencyHr)?"ok":"unavailable")<<std::endl;
+        }
         auto dxgi=dev.as<IDXGIDevice>();
         if(captureBackend=="WGC")check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),
             reinterpret_cast<::IInspectable**>(put_abi(rtdev))));
@@ -1604,7 +1615,10 @@ class Engine {
                     }
                     const auto bridgeStart=Clock::now();
                     OpenVinoDetector::BridgeTimings bridgeTiming;
-                    try {ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming); }
+                    try {
+                        if(gpuDirectRemote)ovDetector->prepareRemoteDirect(id,now,job.stats);
+                        else ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming);
+                    }
                     catch(...){++gpuBridgeFailures;throw;}
                     gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bridgeStart).count(),std::memory_order_relaxed);
                     gpuBridgeAcquireEnqueueMs.store(bridgeTiming.acquireEnqueueMs,std::memory_order_relaxed);
@@ -1969,6 +1983,17 @@ class Engine {
     void frame(Direct3D11CaptureFramePool const& sender,
         winrt::Windows::Foundation::IInspectable const&) {
         if(stopping.load())return;
+        // PERF(WGC #2): this callback runs on a WGC-owned thread that starts at
+        // normal priority. Register it with MMCSS "Games" once per thread so the
+        // whole capture path (frame fetch + ROI submit) is scheduled ahead of
+        // background work instead of competing with it.
+        static thread_local bool mmcssReady=false;
+        if(!mmcssReady) {
+            mmcssReady=true;
+            DWORD mmcssTask=0;
+            HANDLE mmcss=AvSetMmThreadCharacteristicsW(L"Games",&mmcssTask);
+            if(mmcss)AvSetMmThreadPriority(mmcss,AVRT_PRIORITY_HIGH);
+        }
         const auto callbackNow=std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -2048,6 +2073,7 @@ public:
     void setGpuDiagnostics(bool reuse,bool timestamp,bool profile){reuseGpuState=reuse;gpuTimestampProfile=timestamp;ovOpProfile=profile;}
     void setRemoteExecution(bool callback){remoteCallback=callback;}
     void setPersistentGpuBinding(bool enabled){persistentGpuBinding=enabled;}
+    void setDirectGpuRemote(bool enabled){gpuDirectRemote=enabled;}
     void setGpuRemoteDiagnostics(bool enabled,int every){gpuRemoteDiagnostics=enabled;gpuDiagEvery=std::clamp(every,1,100000);}
     void activateRuntimeConfigWatcher(const std::filesystem::path& path) {
         startRuntimeConfigWatcher(path);
@@ -2115,6 +2141,21 @@ public:
                             const auto secondHash=ovDetector->validateRemoteInput(id,alternate,persistentGpuBinding?&secondOutput:nullptr);
                             if(firstHash==secondHash)throw std::runtime_error("GPU bridge startup output unchanged across independent patterns");
                             std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
+                            if(gpuDirectRemote) {
+                                // Fail-closed: the direct binding must reproduce the host
+                                // reference output. On mismatch, fall back to the bridge
+                                // copy path only -- never to a slower host-input session.
+                                ovDetector->enableDirectRemote();
+                                try {
+                                    ovDetector->validateDirectRemote(id,alternate);
+                                } catch(const std::exception& directError) {
+                                    gpuDirectRemote=false;
+                                    ovDetector->disableDirectRemote();
+                                    std::cerr<<"[GPU-INPUT] Direct RemoteTensor rejected; "
+                                             <<"continuing with the bridge copy path. Reason: "
+                                             <<directError.what()<<std::endl;
+                                }
+                            }
                             if(persistentGpuBinding){
                                 const auto distinct=compareGpuRemoteAndHostOutputs(firstOutput,secondOutput);
                                 if(!distinct.valid||distinct.matches)throw std::runtime_error("Persistent binding test requires distinguishable reference outputs");
@@ -2126,7 +2167,7 @@ public:
                                 std::cout<<"[GPU-INPUT] Persistent binding consecutive A/B test passed for slot "<<id<<std::endl;
                             }
                         }
-                        preprocessPathName="D3D11_OPENCL_GPU_BRIDGE_FP32";
+                        preprocessPathName=gpuDirectRemote?"D3D11_DIRECT_REMOTETENSOR_FP32":"D3D11_OPENCL_GPU_BRIDGE_FP32";
                         std::cout<<"[GPU-INPUT] Bridge binding="<<ovDetector->bridgeBindingMode()<<std::endl;
                         std::cout<<"[GPU-INPUT] Bridge sync="<<ovDetector->bridgeSyncMode()<<" | separate in-order OpenCL queue per request"<<std::endl;
                         std::cout<<"[GPU-INPUT] Sync="<<gpuPreprocessor->syncMode()<<" | RemoteExecution="<<(remoteCallback?"CALLBACK":"SYNC")<<" | persistent per-texture SRV"<<std::endl;
@@ -2726,6 +2767,7 @@ public:
                 <<" | GpuPoolDrops="<<gpuPoolDrops.load()
                 <<" | GpuSrvCreates="<<gpuSrvCreates.load()
                 <<" | GpuSyncMode="<<(gpuPathEnabled.load()&&gpuPreprocessor?gpuPreprocessor->syncMode():"OFF")
+                <<" | GpuInputPath="<<(gpuPathEnabled.load()?(gpuDirectRemote?"DIRECT_D3D11":"BRIDGE_COPY"):"OFF")
                 <<" | GpuSyncWaitLastMs="<<gpuSyncWaitLastMs.load(std::memory_order_relaxed)
                 <<" | GpuBridgeCopies="<<gpuBridgeCopies.load(std::memory_order_relaxed)
                 <<" | GpuBridgeFailures="<<gpuBridgeFailures.load(std::memory_order_relaxed)
@@ -3614,7 +3656,7 @@ int wmain(int argc,wchar_t** argv) {
         std::wstring ovQueuePriority=L"medium",ovQueueThrottle=L"medium";
         bool ovAsync=false,ovRemote=false,ovInt8=false,fixedReadOnly=false,readbackWake=false,ovNativeInput=false;
         std::wstring ovInputPrecision=L"fp32",gpuSyncPreference=L"auto",dxgiApiPreference=L"auto",asyncWakePreference=L"split",asyncPriorityPreference=L"normal";
-        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false;
+        bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false,remoteCallback=false,persistentGpuBinding=false,gpuDirectRemote=false;
         bool gpuRemoteDiagnostics=false;
         int gpuDiagEvery=120;
         bool eventDispatch=true,assistArm=false,crosshairEnable=false,makcuTest=false;
@@ -3746,6 +3788,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--ov-async")ovAsync=true;
             else if(a==L"--ov-remote")ovRemote=true;
             else if(a==L"--gpu-persistent-binding")persistentGpuBinding=true;
+            else if(a==L"--gpu-direct-remote")gpuDirectRemote=true;
             else if(a==L"--remote-execution"&&i+1<argc){auto mode=lowerWide(argv[++i]);if(mode!=L"sync"&&mode!=L"callback")throw std::runtime_error("--remote-execution must be sync or callback");remoteCallback=mode==L"callback";}
             else if(a==L"--gpu-sync"&&i+1<argc){gpuSyncPreference=lowerWide(argv[++i]);if(gpuSyncPreference!=L"auto"&&gpuSyncPreference!=L"query"&&gpuSyncPreference!=L"fence")throw std::runtime_error("--gpu-sync must be auto, query, or fence");}
             else if(a==L"--dxgi-api"&&i+1<argc){dxgiApiPreference=lowerWide(argv[++i]);if(dxgiApiPreference!=L"auto"&&dxgiApiPreference!=L"legacy")throw std::runtime_error("--dxgi-api must be auto or legacy");}
@@ -3916,6 +3959,7 @@ int wmain(int argc,wchar_t** argv) {
         e.setGpuDiagnostics(reuseGpuState,gpuTimestampProfile,ovOpProfile);
         e.setRemoteExecution(remoteCallback);
         e.setPersistentGpuBinding(persistentGpuBinding);
+        e.setDirectGpuRemote(gpuDirectRemote);
         e.setGpuRemoteDiagnostics(gpuRemoteDiagnostics,gpuDiagEvery);
         const auto crosshairConfigPath=std::filesystem::absolute(argv[0]).parent_path()/L"crosshair_hsv.dat";
         e.configureRuntimeDefaults(startupSettings);
