@@ -70,7 +70,7 @@ struct Slot {
     bool busy=false;
     int pattern=0;
     Time started;
-    explicit Slot(const ov::CompiledModel& compiled):
+    explicit Slot(ov::CompiledModel& compiled):
         request(compiled.create_infer_request()),
         input(compiled.input().get_element_type(),compiled.input().get_shape()) {
         request.set_input_tensor(input); // bound once, independent storage per slot
@@ -96,7 +96,7 @@ class Pool {
     ov::Tensor patterns_[2];
     std::vector<float> references_[2];
 public:
-    Pool(const ov::CompiledModel& compiled, size_t count):
+    Pool(ov::CompiledModel& compiled, size_t count):
         notices_(count), patterns_{
             ov::Tensor(compiled.input().get_element_type(),compiled.input().get_shape()),
             ov::Tensor(compiled.input().get_element_type(),compiled.input().get_shape())} {
