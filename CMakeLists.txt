@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WGCMonitorROI VERSION 5.0.1 LANGUAGES CXX)
+project(WGCMonitorROI VERSION 5.0.2 LANGUAGES CXX)
 # Unmodified user-provided V3 headers are packaged in an ASCII-path archive.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
 file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/src/v3/upstream.zip" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/v3_upstream")
@@ -152,3 +152,11 @@ target_compile_features(async_wake_channels_tests PRIVATE cxx_std_20)
 target_link_libraries(async_wake_channels_tests PRIVATE Threads::Threads)
 add_test(NAME async_wake_lifecycle COMMAND async_wake_channels_tests)
 set_tests_properties(async_wake_lifecycle PROPERTIES TIMEOUT 20)
+
+# Offline asynchronous model diagnostics, bundled with the desktop application.
+add_executable(OpenVinoAsyncLab Tools/AsyncLab/main.cpp)
+target_compile_features(OpenVinoAsyncLab PRIVATE cxx_std_20)
+target_compile_options(OpenVinoAsyncLab PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(OpenVinoAsyncLab PRIVATE openvino::runtime)
+add_test(NAME offline_async_pool_fp32_fp16 COMMAND OpenVinoAsyncLab --self-test)
+set_tests_properties(offline_async_pool_fp32_fp16 PROPERTIES TIMEOUT 120)
