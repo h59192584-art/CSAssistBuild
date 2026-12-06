@@ -259,9 +259,12 @@ public:
             properties.insert(ov::hint::performance_mode(mode));
             if(profileOps_)properties.insert(ov::enable_profiling(true));
             if(forceFp16&&!requireInt8)properties.insert(ov::hint::inference_precision(ov::element::f16));
-            // PERF(OV #2): always tell the plugin how many requests we hold; the
-            // LATENCY path previously omitted it and let the plugin guess.
-            properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
+            // NOTE(实测): OpenVINO GPU 插件在部分版本会拒绝显式 num_requests
+            // （"Invalid value for property PERFORMANCE_HINT_NUM_REQUESTS"），
+            // 一旦拒绝会让下面整条回退链全部失败、GPU 后端直接初始化失败。
+            // 因此恢复 3.1.12 的行为：只有 2 请求时下发，1 请求交给插件自己决定
+            //（实测 OPTIMAL_NUMBER_OF_INFER_REQUESTS = 1）。
+            if(activeRequests_==2)properties.insert(ov::hint::num_requests(static_cast<uint32_t>(activeRequests_)));
             // PERF(OV #3): optional execution hint, opt-in only so the default
             // behaviour is unchanged. CSASSIST_OV_EXECUTION_MODE=performance|accuracy
             {
