@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -86,6 +87,12 @@ class YoloDetector {
     // PERF(DML #2): the input Ort::Value wraps the persistent inputBuffer_, so it
     // only has to be built once instead of on every inference frame.
     Ort::Value inputTensor_;
+    // PERF(DML #2): bind the persistent input and the output allocator once, then
+    // use RunWithBinding. This removes the per-frame Value vector allocation and
+    // lets ORT write the output straight into a reusable CPU buffer.
+    std::unique_ptr<Ort::IoBinding> binding_;
+    std::unique_ptr<Ort::RunOptions> graphOptions_;
+    bool graphCapture_=false;
 
     void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
         float& meanValue,float& maxValue) {
@@ -117,14 +124,13 @@ public:
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        // PERF(DML #1): ORT memory-pattern reuse stays ON. Disabling it (the
-        // previous behaviour) makes every Run re-plan and re-allocate its
-        // intermediate buffers. Restore the old behaviour with
-        // CSASSIST_DML_MEM_PATTERN=0 for a controlled A/B.
+        // PERF(DML #1): restore the 3.1.12 behaviour -- memory-pattern reuse is
+        // OFF by default because enabling it measured slower on the DirectML EP.
+        // Opt in with CSASSIST_DML_MEM_PATTERN=1 for an A/B test.
         {
             char patternFlag[8]{};
             const DWORD patternLength=GetEnvironmentVariableA("CSASSIST_DML_MEM_PATTERN",patternFlag,8);
-            memPatternEnabled_=!(patternLength==1&&patternFlag[0]=='0');
+            memPatternEnabled_=(patternLength==1&&patternFlag[0]=='1');
             if(!memPatternEnabled_)options.DisableMemPattern();
         }
         options.SetIntraOpNumThreads(1);
@@ -231,6 +237,20 @@ public:
             auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
             if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
         }
+        // Persistent binding: one input binding, one output allocation slot.
+        binding_=std::make_unique<Ort::IoBinding>(*session_);
+        binding_->BindInput(inputName_.c_str(),inputTensor_);
+        binding_->BindOutput(outputName_.c_str(),*memory_);
+        {
+            char graphFlag[8]{};
+            const DWORD graphLength=GetEnvironmentVariableA("CSASSIST_DML_GRAPH",graphFlag,8);
+            if(graphLength==1&&graphFlag[0]=='1') {
+                graphOptions_=std::make_unique<Ort::RunOptions>();
+                graphOptions_->AddConfigEntry("gpu_graph_id","1");
+                graphCapture_=true;
+                std::cout<<"[DML] graph capture requested (gpu_graph_id=1); falls back automatically if rejected"<<std::endl;
+            }
+        }
     }
 
     const std::string& provider() const { return provider_; }
@@ -246,7 +266,24 @@ public:
         auto t1=clock::now();
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
-        auto outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
+        std::vector<Ort::Value> outputs;
+        if(binding_) {
+            if(graphCapture_&&graphOptions_) {
+                try {
+                    session_->RunWithBinding(*graphOptions_,*binding_);
+                } catch(const std::exception& graphError) {
+                    graphCapture_=false;
+                    std::cerr<<"[DML] graph capture rejected: "<<graphError.what()
+                             <<" | continuing with bound IoBinding runs"<<std::endl;
+                    session_->RunWithBinding(Ort::RunOptions{nullptr},*binding_);
+                }
+            } else {
+                session_->RunWithBinding(Ort::RunOptions{nullptr},*binding_);
+            }
+            outputs=binding_->GetOutputValues();
+        } else {
+            outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
+        }
         auto t2=clock::now();
 
         std::vector<YoloDetection> detections;
