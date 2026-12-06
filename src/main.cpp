@@ -2749,6 +2749,7 @@ public:
                 <<" | Preprocess="<<prep<<"ms"
                 <<" | PreprocessP50/P95/Max="<<prepP50<<"/"<<prepP95<<"/"<<prepMax<<"ms"
                 <<" | Inference="<<infer<<"ms"
+                <<" | InferenceP95="<<runP95<<"ms"
                 <<" | InferenceP50/P95/P99/Max="<<runP50<<"/"<<runP95<<"/"<<runP99<<"/"<<runMax<<"ms"
                 <<" | Postprocess="<<post<<"ms"
                 <<" | PostprocessP95/Max="<<postP95<<"/"<<postMax<<"ms"
