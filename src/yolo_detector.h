@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -113,7 +114,16 @@ public:
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        options.DisableMemPattern();
+        // TAIL(3): keep the 3.1.12 default (memory pattern off). Set
+        // CSASSIST_DML_MEM_PATTERN=1 to let ORT reuse its allocation plan and
+        // compare the p95 tail: a constant ~5% of slow Runs points at the
+        // per-Run allocation, not at GPU contention.
+        {
+            char patternFlag[8]{};
+            const DWORD patternLength=GetEnvironmentVariableA("CSASSIST_DML_MEM_PATTERN",patternFlag,8);
+            if(!(patternLength==1&&patternFlag[0]=='1'))options.DisableMemPattern();
+            else std::cerr<<"[DML] memory pattern reuse enabled (experimental)"<<std::endl;
+        }
         options.SetIntraOpNumThreads(1);
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
