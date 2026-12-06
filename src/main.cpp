@@ -2143,17 +2143,30 @@ public:
                             std::cout<<"[GPU-INPUT] Two-pattern freshness test passed for slot "<<id<<std::endl;
                             if(gpuDirectRemote) {
                                 // Fail-closed: the direct binding must reproduce the host
-                                // reference output. On mismatch, fall back to the bridge
-                                // copy path only -- never to a slower host-input session.
+                                // reference output. The acquire/release ownership differs
+                                // between GPU plugin builds, so try EXPLICIT then PLUGIN,
+                                // and fall back to the bridge copy path if both fail.
                                 ovDetector->enableDirectRemote();
-                                try {
-                                    ovDetector->validateDirectRemote(id,alternate);
-                                } catch(const std::exception& directError) {
+                                bool directReady=false;
+                                for(int acquireMode=0;acquireMode<2&&!directReady;++acquireMode) {
+                                    ovDetector->setDirectAcquireMode(acquireMode==0);
+                                    try {
+                                        ovDetector->validateDirectRemote(id,alternate);
+                                        directReady=true;
+                                    } catch(const std::exception& directError) {
+                                        std::cerr<<"[GPU-INPUT] Direct RemoteTensor acquire="
+                                                 <<(acquireMode==0?"EXPLICIT":"PLUGIN")
+                                                 <<" failed: "<<directError.what()<<std::endl;
+                                    }
+                                }
+                                if(!directReady) {
                                     gpuDirectRemote=false;
                                     ovDetector->disableDirectRemote();
                                     std::cerr<<"[GPU-INPUT] Direct RemoteTensor rejected; "
-                                             <<"continuing with the bridge copy path. Reason: "
-                                             <<directError.what()<<std::endl;
+                                             <<"continuing with the bridge copy path."<<std::endl;
+                                } else {
+                                    std::cout<<"[GPU-INPUT] Direct RemoteTensor acquire="
+                                             <<ovDetector->directAcquireMode()<<std::endl;
                                 }
                             }
                             if(persistentGpuBinding){
