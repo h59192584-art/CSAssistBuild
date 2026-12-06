@@ -3,6 +3,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <avrt.h>
+#pragma comment(lib,"avrt.lib")
 #include "pid_udp.h"
 #include "observation_gap.h"
 #include "trajectory_puzzle.h"
@@ -215,6 +217,20 @@ std::chrono::steady_clock::time_point qpc100nsToSteady(int64_t ticks) {
         std::chrono::duration<long double>(std::max(0.0L,deltaSeconds)));
     return steadyNow-age;
 }
+// TAIL(1): put the inference-path threads on the MMCSS "Games" schedule so OS
+// preemption does not add multi-millisecond gaps to individual frames. This does
+// not change throughput, only how evenly the work is scheduled.
+static void enterGamesSchedule(const char* tag) {
+    DWORD taskIndex=0;
+    HANDLE handle=AvSetMmThreadCharacteristicsW(L"Games",&taskIndex);
+    if(!handle) {
+        std::cerr<<"[SCHED] MMCSS registration failed for "<<tag<<std::endl;
+        return;
+    }
+    if(!AvSetMmThreadPriority(handle,AVRT_PRIORITY_HIGH))
+        std::cerr<<"[SCHED] MMCSS priority request failed for "<<tag<<std::endl;
+}
+
 
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
@@ -939,13 +955,26 @@ class Engine {
         {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
         readbackWakeCv.notify_all();
     }
-    void publishCpuFrame(std::vector<uint8_t> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
+    // TAIL(2): reuse frame buffers instead of allocating 692 KB per captured
+    // frame. Freed pages and heap contention on the capture thread are a common
+    // source of p95/p99 spikes, not of average throughput.
+    std::mutex framePoolMtx;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> framePool;
+    std::shared_ptr<std::vector<uint8_t>> acquireFrameBuffer() {
+        std::lock_guard<std::mutex> lock(framePoolMtx);
+        for(auto& buffer:framePool) if(buffer.use_count()==1) return buffer;
+        if(framePool.size()>=4) return nullptr;
+        auto fresh=std::make_shared<std::vector<uint8_t>>();
+        framePool.push_back(fresh);
+        return fresh;
+    }
+    void publishCpuFrame(std::shared_ptr<std::vector<uint8_t>> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
         using clock=Clock;
         if(stopping.load())return;
         const auto completedAt=clock::now();
         const double age=std::chrono::duration<double,std::milli>(
             completedAt-capturedAt).count();
-        auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
+        std::shared_ptr<const std::vector<uint8_t>> frameData=out;
         bool published=false;
         // A sidecar must never replace the GPU inference mailbox or schedule host inference.
         if(gpuPathEnabled.load(std::memory_order_acquire)) {
@@ -1009,7 +1038,7 @@ class Engine {
                 wakeGeneration=readbackWakeGeneration;
             }
             bool hasPendingCopy=false;
-            std::vector<uint8_t> out;
+            std::shared_ptr<std::vector<uint8_t>> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
@@ -1041,8 +1070,11 @@ class Engine {
                         for(size_t i=0;i<SlotCount;++i)
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
-                        // Allocate before Map so an allocation exception cannot leave a mapped resource.
-                        out.resize(static_cast<size_t>(tw)*th*4);
+                        // Take a pooled buffer before Map so an allocation failure
+                        // cannot leave the staging texture mapped.
+                        if(!out)out=acquireFrameBuffer();
+                        if(!out)out=std::make_shared<std::vector<uint8_t>>();
+                        out->resize(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
@@ -1051,7 +1083,7 @@ class Engine {
                             check_hresult(mapHr);
                         }
                         for(UINT row=0;row<th;++row)
-                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
+                            std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
@@ -1066,7 +1098,8 @@ class Engine {
                 }
 
                 if(gotFrame) {
-                    publishCpuFrame(std::move(out),completedWidth,completedHeight,capturedAt);
+                    publishCpuFrame(out,completedWidth,completedHeight,capturedAt);
+                    out.reset();
                 }
             } catch(winrt::hresult_error const& e) {
                 {
@@ -1461,6 +1494,7 @@ class Engine {
         // objects, each owned exclusively by one worker thread.
         // The shared latest-frame mailbox has capacity one.
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        enterGamesSchedule("inference");
         using clock=std::chrono::steady_clock;
         while(!stopping.load()) {
             std::shared_ptr<const std::vector<uint8_t>> framePixels;
@@ -1562,6 +1596,7 @@ class Engine {
     // record; they do not run PID, decode, GUI, or capture operations.
     void asyncDispatchLoop() {
         if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Dispatcher priority request failed"<<std::endl;
+        enterGamesSchedule("dispatcher");
         asyncDispatchPriority.store(GetThreadPriority(GetCurrentThread()));
         while(!stopping.load()) {
             int id=-1;
@@ -1676,6 +1711,7 @@ class Engine {
     }
     void asyncCompletionLoop() {
         if(asyncAboveNormal&&!SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL))std::cerr<<"[SCHED] Completion priority request failed"<<std::endl;
+        enterGamesSchedule("completion");
         asyncCompletionPriority.store(GetThreadPriority(GetCurrentThread()));
         for(;;){
             int id=-1;
@@ -1947,9 +1983,11 @@ class Engine {
                 if(!diagnosticOnly.load()) {
                     const auto bytes=static_cast<size_t>(g.w)*g.h*4;
                     const auto* data=static_cast<const uint8_t*>(g.bits);
-                    std::vector<uint8_t> out(data,data+bytes);
+                    auto out=acquireFrameBuffer();
+                    if(!out)out=std::make_shared<std::vector<uint8_t>>();
+                    out->assign(data,data+bytes);
                     // BI_RGB leaves the alpha byte undefined. Normalize it for consumers.
-                    for(size_t i=3;i<bytes;i+=4)out[i]=255;
+                    for(size_t i=3;i<bytes;i+=4)(*out)[i]=255;
                     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
                     {std::lock_guard<std::mutex> lock(mtx);fw=sw;fh=sh;ms=ms==0?elapsed:0.15*elapsed+0.85*ms;callbackWorkMs=ms;}
                     publishCpuFrame(std::move(out),static_cast<UINT>(g.w),static_cast<UINT>(g.h),began);
