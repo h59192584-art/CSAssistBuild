@@ -35,7 +35,7 @@ namespace CSAssist.Desktop {
  }
  internal sealed class MainWindow:Window {
   readonly string root,host,profiles,config,ini;readonly Dictionary<string,Control> edits=new Dictionary<string,Control>();
-  TextBlock pipelineSummary;bool suppressDependency;
+  TextBlock pipelineSummary;bool suppressDependency;StackPanel modelPage;
   Dictionary<string,string> lastSaved,previousSaved,startedSettings; readonly ConcurrentQueue<Tuple<int,string>> messages=new ConcurrentQueue<Tuple<int,string>>();readonly List<Telemetry> history=new List<Telemetry>();readonly Queue<string> logLines=new Queue<string>();
   int queuedMessages, droppedMessages, sessionGeneration, inspectionGeneration;
   Process child; EventWaitHandle stopEvent; int revision=Environment.TickCount&0x3fffffff,pendingRevision; DateTime pendingAt,stopAt;bool stopping,closing,dark,gpuBusy,starting; DateTime gpuAt; DateTime? sampleUntil; readonly List<Telemetry> sample=new List<Telemetry>();
@@ -86,7 +86,7 @@ namespace CSAssist.Desktop {
    var dot=new Ellipse{Width=7,Height=7,Fill=Brushes.DarkBlue};Canvas.SetLeft(dot,line.Points[0].X-3.5);Canvas.SetTop(dot,line.Points[0].Y-3.5);puzzleCanvas.Children.Add(dot);
   }
   void BuildSettings(){
-   var m=Page("采集 / 模型","采集与模型","选择模型、采集源和 ROI。模型文件与输入尺寸必须匹配。");
+   var m=Page("采集 / 模型","采集与模型","选择模型、采集源和 ROI。模型文件与输入尺寸必须匹配。");modelPage=m;
    var r=Page("资源 / 显示","性能与显示","正常会话使用轻量 PERF 日志，深度诊断请单独运行 Host 诊断批处理。");
    var x=Page("准星设置","准星设置","可选功能。未检测到准星时自动使用 ROI 中心，不会阻止目标选择。");
    var c=Page("控制 / 类别","控制与类别","每个数值旁的 − / + 按钮按最小实用单位调整；修改后点击保存 / 应用。");
@@ -192,15 +192,53 @@ namespace CSAssist.Desktop {
     default:return 0.01;
    }
   }
+  void ApplyRecommended(bool openvino){
+   Action<string,string> apply=(key,val)=>{
+    if(!edits.TryGetValue(key,out var c))return;
+    if(c is ComboBox cb)cb.SelectedItem=val;
+    else if(c is CheckBox ck)ck.IsChecked=val=="true";
+    else ((TextBox)c).Text=val;
+   };
+   // 两条后端共用的采集侧最优项：WGC 屏幕、ROI 416、2 缓冲、4ms 间隔、关预览
+   apply("capture","monitor");apply("roi","416");apply("model_size","416");
+   apply("buffers","2");apply("wgc_min_interval","4");
+   apply("preview","false");apply("preview_fps","30");
+   apply("idle_inference_fps","180");apply("active_inference_fps","180");
+   apply("adaptive_gpu","false");
+   if(openvino){
+    apply("backend","openvino");apply("requests","2");
+    apply("ov_input","fp32");apply("ov_remote","true");
+    apply("remote_execution","sync");apply("gpu_sync","auto");
+    apply("gpu_state_reuse","true");apply("gpu_persistent_binding","false");
+    apply("gpu_direct_remote","true");
+    apply("gpu_timestamp_profile","false");apply("ov_op_profile","false");apply("ov_async","false");
+    apply("ov_queue_priority","high");apply("ov_queue_throttle","medium");
+   }else{
+    apply("backend","directml");apply("requests","1");
+    apply("ov_remote","false");apply("gpu_direct_remote","false");apply("ov_input","fp32");
+   }
+   UpdateDependencies();
+   applyStatus.Text="已填入"+(openvino?"OpenVINO GPU":"DirectML")+"推荐配置，点「保存 / 应用」生效。";
+  }
   void HookDependencies(){
    foreach(var kv in edits){
     if(kv.Value is ComboBox cb)cb.SelectionChanged+=DependencyChanged;
     else if(kv.Value is CheckBox ck){ck.Checked+=DependencyChanged;ck.Unchecked+=DependencyChanged;}
    }
-   var tab=tabs.Items.OfType<TabItem>().FirstOrDefault(t=>(t.Header as TextBlock)?.Text=="采集 / 模型");
-   if(tab!=null&&tab.Content is StackPanel page){
-    pipelineSummary=new TextBlock{FontSize=13,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,10),Opacity=0.9};
-    page.Children.Insert(Math.Min(2,page.Children.Count),pipelineSummary);
+   if(modelPage==null){
+    var tab=tabs.Items.OfType<TabItem>().FirstOrDefault(t=>(t.Header as TextBlock)?.Text=="采集 / 模型");
+    if(tab!=null&&tab.Content is StackPanel found)modelPage=found;
+   }
+   if(modelPage!=null){
+    var recRow=new WrapPanel{Margin=new Thickness(0,2,0,6)};
+    var recOv=new Button{Content="推荐配置：OpenVINO GPU",Margin=new Thickness(0,0,8,0),Padding=new Thickness(10,6,10,6)};
+    recOv.Click+=(s,e)=>ApplyRecommended(true);
+    var recDml=new Button{Content="推荐配置：DirectML",Padding=new Thickness(10,6,10,6)};
+    recDml.Click+=(s,e)=>ApplyRecommended(false);
+    recRow.Children.Add(recOv);recRow.Children.Add(recDml);
+    modelPage.Children.Insert(Math.Min(2,modelPage.Children.Count),recRow);
+    pipelineSummary=new TextBlock{FontSize=14,FontWeight=FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,2,0,10)};
+    modelPage.Children.Insert(Math.Min(3,modelPage.Children.Count),pipelineSummary);
    }
    UpdateDependencies();
   }
