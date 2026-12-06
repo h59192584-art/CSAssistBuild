@@ -812,11 +812,19 @@ class Engine {
         HRESULT hr=create(levels,3);
         if(hr==E_INVALIDARG)hr=create(levels+1,2);
         check_hresult(hr);
-        // PERF(WGC #1): cap the DXGI present queue at one frame. A deeper queue
-        // delays the frame WGC hands us without raising deliverable throughput.
-        if(auto device1=dev.try_as<IDXGIDevice1>()) {
-            const HRESULT latencyHr=device1->SetMaximumFrameLatency(1);
-            std::cout<<"[WGC] SetMaximumFrameLatency(1)="<<(SUCCEEDED(latencyHr)?"ok":"unavailable")<<std::endl;
+        // PERF(WGC #1): OPT-IN. Capping the DXGI present queue at one frame trips
+        // driver bugs in some Intel UMD builds (observed 0xC0000005 inside
+        // igd10umt64xe.dll), so the stock 3.1.12 behaviour is kept by default.
+        // Enable with CSASSIST_WGC_MAX_LATENCY=1 for a controlled A/B.
+        {
+            char latencyFlag[8]{};
+            const DWORD latencyLength=GetEnvironmentVariableA("CSASSIST_WGC_MAX_LATENCY",latencyFlag,8);
+            if(latencyLength==1&&latencyFlag[0]=='1') {
+                if(auto device1=dev.try_as<IDXGIDevice1>()) {
+                    const HRESULT latencyHr=device1->SetMaximumFrameLatency(1);
+                    std::cout<<"[WGC] SetMaximumFrameLatency(1)="<<(SUCCEEDED(latencyHr)?"ok":"unavailable")<<std::endl;
+                }
+            }
         }
         auto dxgi=dev.as<IDXGIDevice>();
         if(captureBackend=="WGC")check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(),
