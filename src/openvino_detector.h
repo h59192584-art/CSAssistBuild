@@ -513,11 +513,12 @@ public:
     void directAcquire(int id) {
         if(!directExplicitAcquire_)return;
         auto& w=workers_.at(id);
-        if(!acquireD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)
+        cl_command_queue queue=w.bridgeQueue();
+        if(!acquireD3D11Objects_||!w.sharedMemory||!queue)
             throw std::runtime_error("direct interop is unavailable");
         if(w.directAcquired){directRelease(id);}
         cl_event acquired=nullptr;
-        const cl_int status=acquireD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&acquired);
+        const cl_int status=acquireD3D11Objects_(queue,1,&w.sharedMemory,0,nullptr,&acquired);
         if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor acquire failed: "+openClErrorText(status));
         const cl_int waited=clWaitForEvents(1,&acquired);
         if(acquired)clReleaseEvent(acquired);
@@ -527,10 +528,11 @@ public:
     void directRelease(int id) {
         if(!directExplicitAcquire_)return;
         auto& w=workers_.at(id);
-        if(!releaseD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)return;
+        cl_command_queue queue=w.bridgeQueue();
+        if(!releaseD3D11Objects_||!w.sharedMemory||!queue)return;
         if(!w.directAcquired)return;
         cl_event released=nullptr;
-        const cl_int status=releaseD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&released);
+        const cl_int status=releaseD3D11Objects_(queue,1,&w.sharedMemory,0,nullptr,&released);
         if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor release failed: "+openClErrorText(status));
         const cl_int waited=clWaitForEvents(1,&released);
         if(released)clReleaseEvent(released);
