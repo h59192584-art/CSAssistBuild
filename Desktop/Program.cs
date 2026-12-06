@@ -206,11 +206,11 @@ namespace CSAssist.Desktop {
    apply("idle_inference_fps","180");apply("active_inference_fps","180");
    apply("adaptive_gpu","false");
    if(openvino){
-    apply("backend","openvino");apply("requests","2");
-    apply("ov_input","fp32");apply("ov_remote","true");
+    apply("backend","openvino");apply("requests","1");
+    apply("ov_input","fp32");apply("ov_remote","false");
     apply("remote_execution","sync");apply("gpu_sync","auto");
     apply("gpu_state_reuse","true");apply("gpu_persistent_binding","false");
-    apply("gpu_direct_remote","true");
+    apply("gpu_direct_remote","false");
     apply("gpu_timestamp_profile","false");apply("ov_op_profile","false");apply("ov_async","false");
     apply("ov_queue_priority","high");apply("ov_queue_throttle","medium");
    }else{
