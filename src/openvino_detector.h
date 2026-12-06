@@ -49,6 +49,8 @@ private:
         cl::CommandQueue bridgeQueue;
         bool bridgePoisoned=false;
         bool remoteBound=false;
+        // PERF(#2): guards against a second acquire before the matching release.
+        bool directAcquired=false;
         std::chrono::steady_clock::time_point prepStart{},inferStart{};
         int mapWidth=0,mapHeight=0;
     };
@@ -513,23 +515,27 @@ public:
         auto& w=workers_.at(id);
         if(!acquireD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)
             throw std::runtime_error("direct interop is unavailable");
+        if(w.directAcquired){directRelease(id);}
         cl_event acquired=nullptr;
         const cl_int status=acquireD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&acquired);
         if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor acquire failed: "+openClErrorText(status));
         const cl_int waited=clWaitForEvents(1,&acquired);
         if(acquired)clReleaseEvent(acquired);
         if(waited!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor acquire wait failed: "+openClErrorText(waited));
+        w.directAcquired=true;
     }
     void directRelease(int id) {
         if(!directExplicitAcquire_)return;
         auto& w=workers_.at(id);
         if(!releaseD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)return;
+        if(!w.directAcquired)return;
         cl_event released=nullptr;
         const cl_int status=releaseD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&released);
         if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor release failed: "+openClErrorText(status));
         const cl_int waited=clWaitForEvents(1,&released);
         if(released)clReleaseEvent(released);
         if(waited!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor release wait failed: "+openClErrorText(waited));
+        w.directAcquired=false;
     }
     // Startup-only proof: inferring straight from the D3D11 shader buffer must
     // produce the same output tensor as feeding those exact values as a host
