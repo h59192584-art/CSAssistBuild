@@ -87,12 +87,15 @@ class YoloDetector {
     // PERF(DML #2): the input Ort::Value wraps the persistent inputBuffer_, so it
     // only has to be built once instead of on every inference frame.
     Ort::Value inputTensor_;
-    // PERF(DML #2): bind the persistent input and the output allocator once, then
-    // use RunWithBinding. This removes the per-frame Value vector allocation and
-    // lets ORT write the output straight into a reusable CPU buffer.
+    // PERF(DML #2): bind a persistent input tensor and a preallocated output
+    // tensor once. ORT then writes the result straight into outputBuffer_, so a
+    // frame costs no Value-vector allocation and no output copy.
     std::unique_ptr<Ort::IoBinding> binding_;
     std::unique_ptr<Ort::RunOptions> graphOptions_;
     bool graphCapture_=false;
+    std::vector<float> outputBuffer_;
+    Ort::Value outputTensor_;
+    std::vector<int64_t> outputShape_;
 
     void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
         float& meanValue,float& maxValue) {
@@ -237,10 +240,14 @@ public:
             auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
             if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
         }
-        // Persistent binding: one input binding, one output allocation slot.
+        // Persistent binding: one input binding, one preallocated output buffer.
+        outputShape_={1,static_cast<int64_t>(outputRows_),6};
+        outputBuffer_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
+        outputTensor_=Ort::Value::CreateTensor<float>(*memory_,outputBuffer_.data(),
+            outputBuffer_.size(),outputShape_.data(),outputShape_.size());
         binding_=std::make_unique<Ort::IoBinding>(*session_);
         binding_->BindInput(inputName_.c_str(),inputTensor_);
-        binding_->BindOutput(outputName_.c_str(),memory_.get());
+        binding_->BindOutput(outputName_.c_str(),outputTensor_);
         {
             char graphFlag[8]{};
             const DWORD graphLength=GetEnvironmentVariableA("CSASSIST_DML_GRAPH",graphFlag,8);
@@ -267,6 +274,9 @@ public:
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         std::vector<Ort::Value> outputs;
+        std::vector<YoloDetection> detections;
+        const float* values=nullptr;
+        int count=0;
         if(binding_) {
             if(graphCapture_&&graphOptions_) {
                 try {
@@ -280,21 +290,20 @@ public:
             } else {
                 session_->Run(Ort::RunOptions{nullptr},*binding_);
             }
-            outputs=binding_->GetOutputValues();
+            count=outputRows_;
+            values=outputBuffer_.data();
         } else {
             outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
+            if(outputs.empty()||!outputs[0].IsTensor())
+                throw std::runtime_error("YOLO returned an invalid output tensor.");
+            auto info=outputs[0].GetTensorTypeAndShapeInfo();
+            const auto shape=info.GetShape();
+            if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
+                throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
+            count=static_cast<int>(shape[1]);
+            values=outputs[0].GetTensorData<float>();
         }
         auto t2=clock::now();
-
-        std::vector<YoloDetection> detections;
-        if(outputs.empty()||!outputs[0].IsTensor())
-            throw std::runtime_error("YOLO returned an invalid output tensor.");
-        auto info=outputs[0].GetTensorTypeAndShapeInfo();
-        const auto shape=info.GetShape();
-        if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
-            throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
-        const int count=static_cast<int>(shape[1]);
-        const float* values=outputs[0].GetTensorData<float>();
         float maxAbs=0.0f;
         float outputAbsMax=0.0f;
         for(int i=0;i<count*6;++i) {
