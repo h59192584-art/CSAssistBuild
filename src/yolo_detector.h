@@ -240,14 +240,24 @@ public:
             auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
             if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
         }
-        // Persistent binding: one input binding, one preallocated output buffer.
-        outputShape_={1,static_cast<int64_t>(outputRows_),6};
-        outputBuffer_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
-        outputTensor_=Ort::Value::CreateTensor<float>(*memory_,outputBuffer_.data(),
-            outputBuffer_.size(),outputShape_.data(),outputShape_.size());
-        binding_=std::make_unique<Ort::IoBinding>(*session_);
-        binding_->BindInput(inputName_.c_str(),inputTensor_);
-        binding_->BindOutput(outputName_.c_str(),outputTensor_);
+        // NOTE: IoBinding/预绑定输出在部分 DirectML 驱动组合上会写不满输出缓冲，
+        // 表现为"推理不报错但没有任何目标"。为了不再影响可用性，默认走 3.1.12 的
+        // 普通 Session::Run；需要试验绑定路径时设 CSASSIST_DML_IOBINDING=1。
+        {
+            char bindFlag[8]{};
+            const DWORD bindLength=GetEnvironmentVariableA("CSASSIST_DML_IOBINDING",bindFlag,8);
+            const bool useBinding=bindLength==1&&bindFlag[0]=='1';
+            if(useBinding) {
+                outputShape_={1,static_cast<int64_t>(outputRows_),6};
+                outputBuffer_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
+                outputTensor_=Ort::Value::CreateTensor<float>(*memory_,outputBuffer_.data(),
+                    outputBuffer_.size(),outputShape_.data(),outputShape_.size());
+                binding_=std::make_unique<Ort::IoBinding>(*session_);
+                binding_->BindInput(inputName_.c_str(),inputTensor_);
+                binding_->BindOutput(outputName_.c_str(),outputTensor_);
+                std::cout<<"[DML] IoBinding output reuse enabled (experimental)"<<std::endl;
+            }
+        }
         {
             char graphFlag[8]{};
             const DWORD graphLength=GetEnvironmentVariableA("CSASSIST_DML_GRAPH",graphFlag,8);
