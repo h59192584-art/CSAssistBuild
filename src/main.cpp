@@ -138,6 +138,20 @@ std::string wideToUtf8(const std::wstring& value) {
         result.data(),count,nullptr,nullptr);
     return result;
 }
+// Fatal reasons are written next to the perf logs so a stopped session can be
+// diagnosed without reproducing it: Host\logs\core_error_*.txt
+void writeCoreErrorLog(const std::string& text) {
+    try {
+        std::filesystem::create_directories("logs");
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t name[96]{};
+        swprintf_s(name,L"logs\\core_error_%04d%02d%02d_%02d%02d%02d.txt",
+            st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
+        std::ofstream file(std::filesystem::path(name),std::ios::app);
+        if(file)file<<text<<std::endl;
+    } catch(...) {}
+}
 
 DWORD processIntegrityRid(HANDLE process) {
     HANDLE token=nullptr;
@@ -1565,6 +1579,7 @@ class Engine {
         return best;
     }
     void asyncFailure(const char* stage,const std::exception& e) {
+        writeCoreErrorLog(std::string("async ")+stage+": "+e.what());
         {std::lock_guard<std::mutex> lock(mtx);inferenceFailed=true;inferenceError=e.what();}
         std::cerr<<"[ERROR] Async "<<stage<<": "<<e.what()<<std::endl;
         fatalWorkerFailure.store(true,std::memory_order_release);requestWorkerStop();
@@ -1616,8 +1631,24 @@ class Engine {
                     const auto bridgeStart=Clock::now();
                     OpenVinoDetector::BridgeTimings bridgeTiming;
                     try {
-                        if(gpuDirectRemote)ovDetector->prepareRemoteDirect(id,now,job.stats);
-                        else ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming);
+                        if(gpuDirectRemote) {
+                            try {
+                                ovDetector->prepareRemoteDirect(id,now,job.stats);
+                            } catch(const std::exception& directError) {
+                                // Self-healing: never stop a session because the direct
+                                // binding is unsupported by this driver. Demote to the
+                                // bridge copy path and continue with the same frame.
+                                gpuDirectRemote=false;
+                                ovDetector->disableDirectRemote();
+                                writeCoreErrorLog(std::string("direct remote demoted to bridge: ")+directError.what());
+                                std::cerr<<"[GPU-INPUT] Direct RemoteTensor failed at runtime; "
+                                         <<"switching to the bridge copy path. Reason: "
+                                         <<directError.what()<<std::endl;
+                                ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming);
+                            }
+                        } else {
+                            ovDetector->prepareRemote(id,now,job.stats,&bridgeTiming);
+                        }
                     }
                     catch(...){++gpuBridgeFailures;throw;}
                     gpuBridgeCopyBindLastMs.store(std::chrono::duration<double,std::milli>(Clock::now()-bridgeStart).count(),std::memory_order_relaxed);
@@ -4024,10 +4055,12 @@ int wmain(int argc,wchar_t** argv) {
         if(gDesktopParent){CloseHandle(gDesktopParent);gDesktopParent=nullptr;}
         return failed?3:0;
     }catch(winrt::hresult_error const& e){
+        writeCoreErrorLog(std::string("fatal winrt: ")+wideToUtf8(e.message().c_str()));
         if(gDesktopManaged)std::cerr<<"[ERROR] "<<wideToUtf8(e.message().c_str())<<std::endl;
         else MessageBoxW(nullptr,e.message().c_str(),L"CSAssist capture error",MB_OK|MB_ICONERROR);
         return 2;
     }catch(std::exception const& e){
+        writeCoreErrorLog(std::string("fatal: ")+e.what());
         if(gDesktopManaged)std::cerr<<"[ERROR] "<<e.what()<<std::endl;
         else MessageBoxA(nullptr,e.what(),"CSAssist capture error",MB_OK|MB_ICONERROR);
         return 1;
