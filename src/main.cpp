@@ -152,6 +152,26 @@ void writeCoreErrorLog(const std::string& text) {
         if(file)file<<text<<std::endl;
     } catch(...) {}
 }
+// Native crashes (0xC0000005 / 0xC0000409) cannot be caught by try/catch. This
+// filter records the faulting module so the next crash names the culprit
+// instead of leaving only an exit code behind.
+LONG WINAPI CrashLogger(EXCEPTION_POINTERS* info) {
+    try {
+        char line[512]{};
+        const DWORD code=info&&info->ExceptionRecord?info->ExceptionRecord->ExceptionCode:0;
+        const void* address=info&&info->ExceptionRecord?info->ExceptionRecord->ExceptionAddress:nullptr;
+        char modulePath[MAX_PATH]{};
+        HMODULE module=nullptr;
+        if(address&&GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(address),&module)&&module)
+            GetModuleFileNameA(module,modulePath,MAX_PATH);
+        sprintf_s(line,"CRASH code=0x%08lX address=%p module=%s",
+            static_cast<unsigned long>(code),address,modulePath[0]?modulePath:"unknown");
+        writeCoreErrorLog(line);
+    } catch(...) {}
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 DWORD processIntegrityRid(HANDLE process) {
     HANDLE token=nullptr;
@@ -3695,6 +3715,7 @@ LRESULT CALLBACK WindowProc(HWND w,UINT m,WPARAM p,LPARAM l) {
 }
 int wmain(int argc,wchar_t** argv) {
     try {
+        SetUnhandledExceptionFilter(CrashLogger);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         auto ms=monitors();if(ms.empty())throw std::runtime_error("No monitors detected");
