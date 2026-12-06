@@ -240,7 +240,7 @@ public:
         // Persistent binding: one input binding, one output allocation slot.
         binding_=std::make_unique<Ort::IoBinding>(*session_);
         binding_->BindInput(inputName_.c_str(),inputTensor_);
-        binding_->BindOutput(outputName_.c_str(),*memory_);
+        binding_->BindOutput(outputName_.c_str(),memory_.get());
         {
             char graphFlag[8]{};
             const DWORD graphLength=GetEnvironmentVariableA("CSASSIST_DML_GRAPH",graphFlag,8);
@@ -270,15 +270,15 @@ public:
         if(binding_) {
             if(graphCapture_&&graphOptions_) {
                 try {
-                    session_->RunWithBinding(*graphOptions_,*binding_);
+                    session_->Run(*graphOptions_,*binding_);
                 } catch(const std::exception& graphError) {
                     graphCapture_=false;
                     std::cerr<<"[DML] graph capture rejected: "<<graphError.what()
                              <<" | continuing with bound IoBinding runs"<<std::endl;
-                    session_->RunWithBinding(Ort::RunOptions{nullptr},*binding_);
+                    session_->Run(Ort::RunOptions{nullptr},*binding_);
                 }
             } else {
-                session_->RunWithBinding(Ort::RunOptions{nullptr},*binding_);
+                session_->Run(Ort::RunOptions{nullptr},*binding_);
             }
             outputs=binding_->GetOutputValues();
         } else {
