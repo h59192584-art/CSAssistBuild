@@ -70,6 +70,9 @@ private:
     // bound directly as an OpenVINO RemoteTensor. The per-frame D3D11->OpenCL
     // bridge buffer, its 2 MB copy and the blocking clWaitForEvents disappear.
     bool directRemote_=false;
+    // PERF(#2): true = the application acquires/releases the D3D11 buffer around
+    // each inference; false = the GPU plugin owns the acquire/release pair.
+    bool directExplicitAcquire_=true;
     int outputRows_=300;
     std::string precisionName_="AUTO";
     std::string queuePriorityName_="MEDIUM";
@@ -491,11 +494,43 @@ public:
         if(!comparison.valid||!comparison.matches)
             throw std::runtime_error("Persistent bridge output mismatch: "+comparison.error+" max="+std::to_string(comparison.maxAbsDiff));
     }
-    void completeRemoteFrame(int id){if(directRemote_)return;if(!persistentBridgeBinding_)releaseRemoteBinding(id);}
+    void completeRemoteFrame(int id){
+        if(directRemote_){if(directExplicitAcquire_){try{directRelease(id);}catch(const std::exception& e){std::cerr<<"[GPU-INPUT] "<<e.what()<<std::endl;}}return;}
+        if(!persistentBridgeBinding_)releaseRemoteBinding(id);
+    }
     // PERF(#2) entry points -------------------------------------------------
     void enableDirectRemote() {if(!workers_.empty()&&workers_.front().remoteInput)directRemote_=true;}
     void disableDirectRemote() noexcept {directRemote_=false;}
     bool directRemoteEnabled() const noexcept {return directRemote_;}
+    // OpenCL/D3D11 sharing contract. Two variants exist in the wild: some GPU
+    // plugin builds acquire the imported D3D11 buffer themselves, others expect
+    // the application to acquire it. Startup tries EXPLICIT first, then PLUGIN,
+    // and falls back to the bridge copy path if both fail.
+    void setDirectAcquireMode(bool explicitAcquire) noexcept {directExplicitAcquire_=explicitAcquire;}
+    const char* directAcquireMode() const noexcept {return directExplicitAcquire_?"EXPLICIT":"PLUGIN";}
+    void directAcquire(int id) {
+        if(!directExplicitAcquire_)return;
+        auto& w=workers_.at(id);
+        if(!acquireD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)
+            throw std::runtime_error("direct interop is unavailable");
+        cl_event acquired=nullptr;
+        const cl_int status=acquireD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&acquired);
+        if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor acquire failed: "+openClErrorText(status));
+        const cl_int waited=clWaitForEvents(1,&acquired);
+        if(acquired)clReleaseEvent(acquired);
+        if(waited!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor acquire wait failed: "+openClErrorText(waited));
+    }
+    void directRelease(int id) {
+        if(!directExplicitAcquire_)return;
+        auto& w=workers_.at(id);
+        if(!releaseD3D11Objects_||!w.sharedMemory||!w.bridgeQueue)return;
+        cl_event released=nullptr;
+        const cl_int status=releaseD3D11Objects_(w.bridgeQueue(),1,&w.sharedMemory,0,nullptr,&released);
+        if(status!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor release failed: "+openClErrorText(status));
+        const cl_int waited=clWaitForEvents(1,&released);
+        if(released)clReleaseEvent(released);
+        if(waited!=CL_SUCCESS)throw std::runtime_error("Direct RemoteTensor release wait failed: "+openClErrorText(waited));
+    }
     // Startup-only proof: inferring straight from the D3D11 shader buffer must
     // produce the same output tensor as feeding those exact values as a host
     // tensor. Any mismatch throws and the caller falls back to the bridge path.
@@ -505,10 +540,12 @@ public:
         if(expectedInput.size()!=w.hostInput.get_size())
             throw std::runtime_error("Direct RemoteTensor reference size mismatch");
         try {
+            directAcquire(id);
             request.set_input_tensor(w.remoteInput);
             w.remoteBound=true;
             request.infer();
             const auto remoteOutput=copyOutput(id);
+            try{directRelease(id);}catch(const std::exception& releaseError){std::cerr<<"[GPU-INPUT] "<<releaseError.what()<<std::endl;}
             request.set_input_tensor(w.hostInput);
             w.remoteBound=false;
             std::copy(expectedInput.begin(),expectedInput.end(),w.hostInput.data<float>());
@@ -519,18 +556,23 @@ public:
                 throw std::runtime_error("Direct RemoteTensor output mismatch: "+comparison.error+
                     " max="+std::to_string(comparison.maxAbsDiff));
             std::cout<<"[GPU-INPUT] Direct D3D11 RemoteTensor passed same-input inference validation | slot="
-                     <<id<<" | output_hash="<<std::hex<<comparison.remoteHash<<std::dec<<std::endl;
+                     <<id<<" | acquire="<<directAcquireMode()
+                     <<" | output_hash="<<std::hex<<comparison.remoteHash<<std::dec<<std::endl;
         } catch(...) {
+            try{directRelease(id);}catch(...){}
             request.set_input_tensor(w.hostInput);
             w.remoteBound=false;
             throw;
         }
     }
-    // Per-frame direct submission: no bridge buffer, no copy, no CL event wait.
+    // Per-frame direct submission: no bridge buffer and no pixel copy. When the
+    // plugin does not acquire the D3D11 buffer itself, an explicit acquire /
+    // release pair (metadata only) keeps the sharing contract valid.
     void prepareRemoteDirect(int id,std::chrono::steady_clock::time_point start,YoloRunStats& stats) {
         auto& w=workers_.at(id);
         if(!w.remoteInput)throw std::runtime_error("Direct RemoteTensor is not available");
         w.prepStart=start;
+        directAcquire(id);
         if(!w.remoteBound){requests_.at(id).set_input_tensor(w.remoteInput);w.remoteBound=true;}
         w.inferStart=std::chrono::steady_clock::now();
         stats.inputMean=stats.inputMax=-1.0f;
