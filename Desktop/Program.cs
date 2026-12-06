@@ -35,6 +35,7 @@ namespace CSAssist.Desktop {
  }
  internal sealed class MainWindow:Window {
   readonly string root,host,profiles,config,ini;readonly Dictionary<string,Control> edits=new Dictionary<string,Control>();
+  TextBlock pipelineSummary;bool suppressDependency;
   Dictionary<string,string> lastSaved,previousSaved,startedSettings; readonly ConcurrentQueue<Tuple<int,string>> messages=new ConcurrentQueue<Tuple<int,string>>();readonly List<Telemetry> history=new List<Telemetry>();readonly Queue<string> logLines=new Queue<string>();
   int queuedMessages, droppedMessages, sessionGeneration, inspectionGeneration;
   Process child; EventWaitHandle stopEvent; int revision=Environment.TickCount&0x3fffffff,pendingRevision; DateTime pendingAt,stopAt;bool stopping,closing,dark,gpuBusy,starting; DateTime gpuAt; DateTime? sampleUntil; readonly List<Telemetry> sample=new List<Telemetry>();
@@ -51,7 +52,7 @@ namespace CSAssist.Desktop {
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
    status=new TextBlock{Text="就绪",TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0),MaxWidth=260};header.Children.Add(status);
    var footer=new TextBlock{Text="F5 启动 / F6 停止 / Ctrl+S 保存  ·  类别快捷键可即时切换目标类别；标有 实时 的参数可热更新",Margin=new Thickness(16,8,16,8),TextWrapping=TextWrapping.Wrap};DockPanel.SetDock(footer,Dock.Bottom);shell.Children.Add(footer);shell.Children.Add(tabs);
-   BuildOverview();BuildSettings();BuildProfiles();BuildCalibration();BuildPerformance();BuildAccessibilityPractice();BuildHelp();LoadEdits(lastSaved);RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();if(testRoot==null)timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
+   BuildOverview();BuildSettings();BuildProfiles();BuildCalibration();BuildPerformance();BuildAccessibilityPractice();BuildHelp();LoadEdits(lastSaved);HookDependencies();RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();if(testRoot==null)timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
   }
   void Theme(){var bg=dark?Color.FromRgb(22,27,36):Color.FromRgb(242,245,249);var fg=dark?Colors.WhiteSmoke:Color.FromRgb(24,36,53);Background=new SolidColorBrush(bg);Foreground=new SolidColorBrush(fg); // Native input controls keep system colors for contrast.
    tabs.Background=new SolidColorBrush(dark?Color.FromRgb(35,42,55):Colors.White);foreach(TabItem item in tabs.Items){if(item.Content is ScrollViewer sc&&sc.Content is Panel p){p.Background=Background;p.SetValue(TextElement.ForegroundProperty,Foreground);}}}
@@ -190,6 +191,70 @@ namespace CSAssist.Desktop {
     case "smooth":case "confidence":case "velocity_alpha":return 0.01;
     default:return 0.01;
    }
+  }
+  void HookDependencies(){
+   foreach(var kv in edits){
+    if(kv.Value is ComboBox cb)cb.SelectionChanged+=DependencyChanged;
+    else if(kv.Value is CheckBox ck){ck.Checked+=DependencyChanged;ck.Unchecked+=DependencyChanged;}
+   }
+   var tab=tabs.Items.OfType<TabItem>().FirstOrDefault(t=>(t.Header as TextBlock)?.Text=="采集 / 模型");
+   if(tab!=null&&tab.Content is StackPanel page){
+    pipelineSummary=new TextBlock{FontSize=13,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,10),Opacity=0.9};
+    page.Children.Insert(Math.Min(2,page.Children.Count),pipelineSummary);
+   }
+   UpdateDependencies();
+  }
+  void DependencyChanged(object sender,RoutedEventArgs e){UpdateDependencies();}
+  void UpdateDependencies(){
+   if(suppressDependency||edits.Count==0)return;
+   suppressDependency=true;
+   try{
+    var d=ReadEdits();
+    bool ov=d["backend"]=="openvino";
+    bool wgc=d["capture"]=="monitor"||d["capture"]=="window";
+    bool gdi=d["capture"]=="gdi";
+    bool dxgi=d["capture"]=="dxgi";
+    bool remote=ov&&d["ov_remote"]=="true"&&!gdi;
+    if(remote&&d["ov_input"]!="fp32"){
+     if(edits["ov_input"] is ComboBox precision)precision.SelectedItem="fp32";
+     d["ov_input"]="fp32";
+    }
+    Action<string,bool,string> set=(key,on,reason)=>{
+     if(!edits.TryGetValue(key,out var c))return;
+     c.IsEnabled=on;c.Opacity=on?1.0:0.55;c.ToolTip=on?null:reason;
+    };
+    set("preview_fps",d["preview"]=="true","显示预览关闭时无效");
+    set("window_process",d["capture"]=="window","仅窗口采集模式使用");
+    set("window_title",d["capture"]=="window","仅窗口采集模式使用");
+    set("buffers",wgc,"仅 WGC 采集（屏幕 / 窗口）使用");
+    set("wgc_min_interval",wgc||gdi,"DXGI 按桌面呈现事件更新，不使用此间隔");
+    foreach(var key in new[]{"requests","ov_async","ov_input","ov_remote","ov_int8","ov_queue_priority","ov_queue_throttle","gpu_state_reuse","ov_op_profile"})set(key,ov,"仅 OpenVINO 后端生效");
+    foreach(var key in new[]{"remote_execution","gpu_sync","gpu_persistent_binding","gpu_direct_remote","gpu_timestamp_profile"})set(key,remote,gdi?"GDI 采集不支持 GPU 直通":"需先开启「GPU 直通输入」");
+    foreach(var key in new[]{"adaptive_min_fps","gpu_high","gpu_low"})set(key,d["adaptive_gpu"]=="true","需开启「GPU 自动限频」");
+    bool cross=d["crosshair_enabled"]=="true";
+    foreach(var spec in Settings.Specs)if(spec.Key.StartsWith("crosshair_",StringComparison.Ordinal)&&spec.Key!="crosshair_enabled")set(spec.Key,cross,"需先启用「启用准星检测」");
+    bool puzzle=d["puzzle_enabled"]=="true";
+    set("puzzle_stages",puzzle&&d["puzzle_mode"]=="stages","仅多阶段模式使用");
+    set("puzzle_json",puzzle&&d["puzzle_mode"]=="json","仅 JSON 模式使用");
+    foreach(var key in new[]{"puzzle_process","puzzle_rate","puzzle_scale_x","puzzle_scale_y"})set(key,puzzle,"需先启用「启用轨迹解谜」");
+    bool assist=d["assist_enabled"]=="true";
+    foreach(var key in new[]{"hotkey","hotkey_mode","output_mode"})set(key,assist,"需先启用「启用设备输出」");
+    bool udp=assist&&d["output_mode"]=="udp";
+    bool makcu=assist&&d["output_mode"]=="makcu";
+    set("receiver_ip",udp,"仅 UDP 输出方式使用");
+    set("port",udp,"仅 UDP 输出方式使用");
+    foreach(var key in new[]{"makcu_port","makcu_baud","makcu_pid_rate_hz","physical_motion_mask"})set(key,makcu,"仅 MAKCU 直连输出方式使用");
+    bool manualDelay=d["v3_latency_mode"]=="manual";
+    set("v3_latency_ms",manualDelay,"自动模式下使用实测帧龄 + 手动下游延迟");
+    set("v3_downstream_latency_ms",manualDelay,"仅手动模式使用");
+    if(pipelineSummary!=null){
+     var backend=ov?(remote?(d["gpu_direct_remote"]=="true"?"OpenVINO GPU 直通 · 直连 RemoteTensor":"OpenVINO GPU 直通 · 桥接复制"):"OpenVINO GPU HOST 输入"):"DirectML";
+     var capture=d["capture"]=="monitor"?"WGC 屏幕":d["capture"]=="window"?"WGC 窗口":dxgi?"DXGI 桌面复制":"GDI BitBlt";
+     var extra=ov?(" · "+d["requests"]+" 请求"):"";
+     var buffers=wgc?(" · WGC 缓冲 "+d["buffers"]):"";
+     pipelineSummary.Text="当前管线："+capture+" · ROI "+d["roi"]+" · "+backend+extra+buffers+(assist?" · 设备输出已启用":" · 只读");
+    }
+   }finally{suppressDependency=false;}
   }
   void StepNumeric(TextBox box,Spec s,int direction){
    double value;
