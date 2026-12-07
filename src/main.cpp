@@ -3840,7 +3840,13 @@ int wmain(int argc,wchar_t** argv) {
         if(ovRemote&&(!preferOpenVino||cpu||!eventDispatch||captureMode==L"gdi"||ovInputPrecision!=L"fp32"||ovNativeInput||readbackWake))
             throw std::runtime_error("GPU remote input requires OpenVINO GPU, event dispatch, FP32 input and WGC/DXGI; incompatible with native host input or experimental host readback wake");
         if(ovNativeInput&&(!fixedReadOnly||!preferOpenVino||cpu))throw std::runtime_error("Native host tensor experiment requires fixed read-only OpenVINO GPU");
-        if(readbackWake&&!fixedReadOnly)throw std::runtime_error("Experimental readback wake mode requires --fixed-read-only");
+        // TAIL(4): allow event-driven readback in normal sessions. The original
+        // 3.1.12 gate restricted it to --fixed-read-only, which forbids device
+        // output, so the mode could never be used while actually playing.
+        if(readbackWake) {
+            std::cout<<"[SCHED] Readback wake mode: event-driven readback instead of the 1 ms poll"
+                     <<(fixedReadOnly?" (read-only session)":"")<<std::endl;
+        }
         if(fixedReadOnly) {
             if(assistArm||makcuTest)throw std::runtime_error("Fixed read-only test forbids device output");
             crosshairEnable=false;
