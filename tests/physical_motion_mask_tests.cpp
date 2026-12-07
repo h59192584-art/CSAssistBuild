@@ -14,11 +14,15 @@ int main(){
     assert(!g.desired(t,false,true,false,false));
     assert(!g.desired(t,true,false,false,false));
     assert(g.desired(t,true,true,false,false));
-    // v6: dropout grace is one frame-group (45 ms) instead of 100 ms, so a lost
-    // target releases the physical mask promptly.
-    assert(g.desired(t+44ms,true,true,false,false));
+    // v8: hysteresis. Engage needs a 45 ms-fresh observation, but an engaged mask
+    // is held for up to 300 ms without a new one, so detection gaps no longer
+    // flap the mask on and off.
     assert(g.desired(t+45ms,true,true,false,false));
-    assert(!g.desired(t+46ms,true,true,false,false));
+    assert(g.desired(t+200ms,true,true,false,false));
+    assert(g.desired(t+300ms,true,true,false,false));
+    assert(!g.desired(t+301ms,true,true,false,false));
+    // A stale observation must not re-engage by itself.
+    assert(!g.desired(t+310ms,true,true,false,false));
     assert(!g.desired(t-1ms,true,true,false,false));
     assert(!g.desired(t,true,true,true,false));
     assert(!g.desired(t,true,true,false,false));
