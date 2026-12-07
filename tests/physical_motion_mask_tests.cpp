@@ -14,8 +14,11 @@ int main(){
     assert(!g.desired(t,false,true,false,false));
     assert(!g.desired(t,true,false,false,false));
     assert(g.desired(t,true,true,false,false));
-    assert(g.desired(t+100ms,true,true,false,false));
-    assert(!g.desired(t+101ms,true,true,false,false));
+    // v6: dropout grace is one frame-group (45 ms) instead of 100 ms, so a lost
+    // target releases the physical mask promptly.
+    assert(g.desired(t+44ms,true,true,false,false));
+    assert(g.desired(t+45ms,true,true,false,false));
+    assert(!g.desired(t+46ms,true,true,false,false));
     assert(!g.desired(t-1ms,true,true,false,false));
     assert(!g.desired(t,true,true,true,false));
     assert(!g.desired(t,true,true,false,false));
