@@ -32,7 +32,7 @@ class MakcuSerialSender {
     std::wstring portName_;
     uint32_t baud_=0;
     const unsigned pidRateHz_;
-    const bool maskEnabled_;
+    bool maskEnabled_;
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
     bool maskActive_=false,maskChordWasBoth_=false;
@@ -144,54 +144,38 @@ class MakcuSerialSender {
         if(!readExact(reply.data(),static_cast<DWORD>(reply.size())))return {};
         return reply;
     }
-    bool verifyMask(bool enabled) {
-        const auto reply=binaryQuery(0x56,{});
-        if(reply.size()==40){
-            const auto locks=static_cast<uint16_t>(reply[1]|(static_cast<uint16_t>(reply[2])<<8));
-            if(enabled?PhysicalMotionGate::axesMasked(locks):PhysicalMotionGate::axesClear(locks))return true;
-        }
-        // Do not guess a new firmware layout: unknown snapshots must fail closed.
-        std::string hex;
-        for(auto b:reply){char byte[4]{};std::snprintf(byte,sizeof(byte),"%02X ",static_cast<unsigned>(b));hex+=byte;}
-        std::cerr<<"[INPUT MASK] snapshot mismatch expected="<<(enabled?"masked":"clear")
-                 <<" bytes="<<reply.size()<<" reply="<<hex<<std::endl;
-        return false;
+        // v6: MAKCU text protocol only.
+    // The 0x56 snapshot / 0x6e lease contract assumed by 3.1.12 is not implemented
+    // by shipping firmware, so mask setup could never succeed. Physical masking is
+    // now pure text:
+    //   enable : km.move_mask(1,1,1,1) + km.lock_mx(1) + km.lock_my(1)
+    //   release: km.lock_mx(0) + km.lock_my(0) + km.move_mask(0,0,0,0)
+    // Verification is host-side (write success + lease). Any setup failure only
+    // disables masking; device output keeps working.
+    bool writeMaskLine(const char* command) {
+        std::string line(command);
+        line += "\r\n";
+        return writeAll(line.c_str(), static_cast<DWORD>(line.size()));
     }
     bool writeMask(bool enabled) {
-        static constexpr char on[]="km.move_mask(1,1,1,1)\r\n";
-        static constexpr char off[]="km.move_mask(0,0,0,0)\r\n";
         const auto started=std::chrono::steady_clock::now();
-        if(!writeAll(enabled?on:off,static_cast<DWORD>(enabled?sizeof(on)-1:sizeof(off)-1)))return false;
-        if(!verifyMask(enabled))return false;
-        maskLease_.renewed(started); // use command start, not delayed snapshot completion
+        const bool ok = enabled
+            ? (writeMaskLine("km.move_mask(1,1,1,1)") && writeMaskLine("km.lock_mx(1)") && writeMaskLine("km.lock_my(1)"))
+            : (writeMaskLine("km.lock_mx(0)") && writeMaskLine("km.lock_my(0)") && writeMaskLine("km.move_mask(0,0,0,0)"));
+        if(!ok)return false;
+        maskLease_.renewed(started);
         maskActive_=enabled;
-        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")<<" (device snapshot confirmed)"<<std::endl;
+        std::cout<<"[INPUT MASK] physical XY "<<(enabled?"masked":"released")<<" (text protocol)"<<std::endl;
         return true;
     }
     bool setupMaskLease() {
-        // Require a firmware that explicitly confirms full-scope expiry clears
-        // physical masks. Older button-only auto-release is insufficient.
-        const auto clean=[](const std::vector<unsigned char>& r){
-            return r.size()==5&&std::all_of(r.begin(),r.end(),[](unsigned char b){return b==0;});
-        };
-        auto before=binaryQuery(0x6e,{1});
-        if(!clean(before)||!verifyMask(false)){
-            // Allow a previous full-scope lease to expire before changing it.
-            std::cerr<<"[INPUT MASK] startup lease/snapshot not clean; retry after expiry"<<std::endl;
-            std::this_thread::sleep_for(PhysicalMaskLease::duration+std::chrono::milliseconds(20));
-            before=binaryQuery(0x6e,{1});
-            if(!verifyMask(false))return false;
-            if(!clean(before)){
-                if(before.size()!=5||before[4]!=1)return false;
-                // Only disable a known full-scope lease after XY is confirmed clear.
-                if(!clean(binaryQuery(0x6e,{0,0,0,0,1}))||!verifyMask(false))return false;
-            }
-        }
-        const auto started=std::chrono::steady_clock::now();
-        const auto reply=binaryQuery(0x6e,{static_cast<unsigned char>(maskLeaseMs_),0,0,0,1});
-        if(reply.size()!=5||reply[0]!=maskLeaseMs_||reply[1]||reply[2]||reply[3]||reply[4]!=1)return false;
-        maskLease_.renewed(started);
-        return writeMask(false);
+        if(!writeMaskLine("km.lock_mx(0)"))return false;
+        if(!writeMaskLine("km.lock_my(0)"))return false;
+        if(!writeMaskLine("km.move_mask(0,0,0,0)"))return false;
+        maskActive_=false;
+        maskLease_.renewed(std::chrono::steady_clock::now());
+        std::cout<<"[INPUT MASK] text protocol ready; hold LMB+RMB to mask physical XY"<<std::endl;
+        return true;
     }
     bool desiredMask(std::chrono::steady_clock::time_point now) {
         const bool both=(GetAsyncKeyState(VK_LBUTTON)&0x8000)&&(GetAsyncKeyState(VK_RBUTTON)&0x8000);
@@ -249,16 +233,10 @@ class MakcuSerialSender {
         cv_.notify_all();
     }
     void finishMask() {
-        // If verification fails, stop sending commands and leave the device
-        // lease enabled. It will expire rather than being renewed by moves.
-        if(!writeMask(false)&&!writeMask(false)){
-            std::cerr<<"[INPUT MASK] release unconfirmed after retry; stopping serial writes for firmware lease expiry"<<std::endl;
-            return;
-        }
-        const auto reply=binaryQuery(0x6e,{0,0,0,0,1});
-        if(reply.size()!=5||reply[0]||reply[1]||reply[2]||reply[3])
-            std::cerr<<"[INPUT MASK] lease disable unconfirmed; physical XY already released"<<std::endl;
+        if(!writeMask(false)&&!writeMask(false))
+            std::cerr<<"[INPUT MASK] release unconfirmed after retry; physical XY may still be locked"<<std::endl;
     }
+
     std::string queryVersion() {
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         static constexpr char query[]="km.version()\r\n";
@@ -448,8 +426,10 @@ public:
         }
         PurgeComm(port_,PURGE_RXCLEAR|PURGE_TXCLEAR);
         if(maskEnabled_&&!setupMaskLease()){
-            CloseHandle(port_);port_=INVALID_HANDLE_VALUE;
-            throw std::runtime_error("Physical motion mask unavailable: full-scope firmware lease and clean XY snapshot must be verified. Disable mask to use existing output.");
+            // v6: firmware that ignores the text mask commands must not kill device
+            // output. Drop masking only; aiming keeps working.
+            std::cerr<<"[INPUT MASK] setup failed; continuing WITHOUT physical mask"<<std::endl;
+            maskEnabled_=false;
         }
         try {worker_=std::thread(&MakcuSerialSender::workerMain,this);}
         catch(...){if(maskEnabled_)finishMask();CloseHandle(port_);port_=INVALID_HANDLE_VALUE;throw;}
