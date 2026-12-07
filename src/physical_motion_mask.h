@@ -8,7 +8,7 @@
 class PhysicalMotionGate {
 public:
     using Clock=std::chrono::steady_clock;
-    static constexpr auto maxAge=std::chrono::milliseconds(100);
+    static constexpr auto maxAge=std::chrono::milliseconds(45); // v6: one-frame dropout grace
     void publish(bool found,Clock::time_point captured) noexcept {
         observation_.store(found?captured.time_since_epoch().count():0,std::memory_order_release);
     }
