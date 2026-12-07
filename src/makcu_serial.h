@@ -211,10 +211,12 @@ class MakcuSerialSender {
         }
         return true;
     }
+    // v7: software output must never depend on the mask being active. Physical
+    // masking only gates the *device* mouse; km.move() commands keep flowing.
+    // Only a stale lease (worker stalled) blocks writes.
     bool maskReadyToWrite(){
         if(!maskEnabled_)return true;
-        const auto now=std::chrono::steady_clock::now();
-        return maskLease_.mayWrite(now,true,maskActive_,desiredMask(now));
+        return !maskLease_.expired(std::chrono::steady_clock::now());
     }
     // Worker owns all mask transitions. Drop both lanes across mask transitions
     // so an older batch cannot survive a release and replay on the next chord.
@@ -302,13 +304,14 @@ class MakcuSerialSender {
             }
             // Service even when no movement is pending: a lost target, released
             // button, focus change or stopped inference must release the mouse.
-            const bool wasMasked=maskActive_;
             if(maskEnabled_&&!serviceMask()){
                 discardMaskedMoves(havePid,havePuzzle);
                 failed_.store(true,std::memory_order_release);writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 cv_.notify_all();break;
             }
-            if(maskEnabled_&&(wasMasked!=maskActive_||!maskReadyToWrite())){
+            // v7: mask transitions must not drop a pending move. Only an invalid
+            // lease (stalled worker) stops output.
+            if(maskEnabled_&&!maskReadyToWrite()){
                 discardMaskedMoves(havePid,havePuzzle);
                 continue;
             }
