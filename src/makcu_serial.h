@@ -157,11 +157,24 @@ class MakcuSerialSender {
         line += "\r\n";
         return writeAll(line.c_str(), static_cast<DWORD>(line.size()));
     }
+    // Some MAKCU firmwares treat km.lock_mx/km.lock_my as a full axis lock that
+    // also swallows injected km.move() deltas. CSASSIST_MASK_LOCKS=0 keeps only
+    // km.move_mask, for a quick A/B when the cursor still feels sticky.
+    static bool maskAxisLocks() {
+        char flag[8]{};
+        const DWORD n=GetEnvironmentVariableA("CSASSIST_MASK_LOCKS",flag,8);
+        return !(n==1&&flag[0]=='0');
+    }
     bool writeMask(bool enabled) {
         const auto started=std::chrono::steady_clock::now();
-        const bool ok = enabled
-            ? (writeMaskLine("km.move_mask(1,1,1,1)") && writeMaskLine("km.lock_mx(1)") && writeMaskLine("km.lock_my(1)"))
-            : (writeMaskLine("km.lock_mx(0)") && writeMaskLine("km.lock_my(0)") && writeMaskLine("km.move_mask(0,0,0,0)"));
+        const bool locks=maskAxisLocks();
+        bool ok;
+        if(enabled)
+            ok=writeMaskLine("km.move_mask(1,1,1,1)")
+              && (!locks||(writeMaskLine("km.lock_mx(1)")&&writeMaskLine("km.lock_my(1)")));
+        else
+            ok=(!locks||(writeMaskLine("km.lock_mx(0)")&&writeMaskLine("km.lock_my(0)")))
+              && writeMaskLine("km.move_mask(0,0,0,0)");
         if(!ok)return false;
         maskLease_.renewed(started);
         maskActive_=enabled;
