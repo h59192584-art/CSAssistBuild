@@ -309,7 +309,54 @@ public:
         } else {
             provider_="CPU (diagnostic)";
         }
-        session_=std::make_unique<Ort::Session>(*env_,modelPath.c_str(),options);
+        try {
+            session_=std::make_unique<Ort::Session>(*env_,modelPath.c_str(),options);
+        } catch(const std::exception& e) {
+            // GRAPH(3): the DML EP validates capture support while the session is
+            // created, before any frame runs, so a model with even one CPU-fallback
+            // node aborts the whole core. Rebuild the options without capture and
+            // keep the normal inference path alive.
+            if(!graphCaptureReady_)throw;
+            graphCaptureReady_=false;
+            graphCaptureActive_=false;
+            ioBinding_.reset();
+            boundInput_.reset();
+            boundOutput_.reset();
+            std::cerr<<"[DML] graph capture rejected: "<<e.what()
+                     <<" (the DML EP requires every node to be assigned to it; a model with"
+                      " CPU-fallback nodes cannot be captured); retrying without capture"
+                     <<std::endl;
+            Ort::SessionOptions fallback;
+            fallback.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            fallback.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+            if(!envFlag("CSASSIST_DML_MEM_PATTERN"))fallback.DisableMemPattern();
+            fallback.SetIntraOpNumThreads(1);
+            fallback.SetInterOpNumThreads(1);
+            fallback.SetLogSeverityLevel(3);
+            bool reusedDml1=false;
+            if(highPriorityDmlQueue&&dmlDevice_&&dmlQueue_) {
+                try {
+                    const OrtDmlApiV1* dmlApi=nullptr;
+                    Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
+                        "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi)));
+                    if(!dmlApi||!dmlApi->SessionOptionsAppendExecutionProvider_DML1)
+                        throw std::runtime_error("ONNX Runtime DML1 API is unavailable.");
+                    Ort::ThrowOnError(dmlApi->SessionOptionsAppendExecutionProvider_DML1(
+                        fallback,dmlDevice_.Get(),dmlQueue_.Get()));
+                    provider_="DirectML DML1 without graph capture (DXGI adapter "+
+                        std::to_string(dmlDeviceId)+")";
+                    reusedDml1=true;
+                } catch(const std::exception&) {
+                    reusedDml1=false;
+                }
+            }
+            if(!reusedDml1) {
+                Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(fallback,dmlDeviceId));
+                provider_="DirectML legacy without graph capture (DXGI adapter "+
+                    std::to_string(dmlDeviceId)+")";
+            }
+            session_=std::make_unique<Ort::Session>(*env_,modelPath.c_str(),fallback);
+        }
 
         Ort::AllocatorWithDefaultOptions allocator;
         auto inName=session_->GetInputNameAllocated(0,allocator);
