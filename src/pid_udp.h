@@ -638,6 +638,9 @@ public:
     void setOutputArmed(bool enabled){if(makcu_)makcu_->setArmed(enabled);}
     void shutdownPhysicalMask() noexcept {if(makcu_)makcu_->shutdownPhysicalMask();}
     void publishPhysicalObservation(bool found,std::chrono::steady_clock::time_point captured) noexcept {if(makcu_)makcu_->publishPhysicalObservation(found,captured);}
+    void configureTrigger(bool enabled,double zone,int delayMs,int holdMs,int cooldownMs) {if(makcu_)makcu_->configureTrigger(enabled,zone,delayMs,holdMs,cooldownMs);}
+    void requestTrigger(std::chrono::steady_clock::time_point now) noexcept {if(makcu_)makcu_->requestTrigger(now);}
+    void cancelTrigger() noexcept {if(makcu_)makcu_->cancelTrigger();}
     uint64_t outputCancelled()const{return makcu_?makcu_->cancelled():0;}
     void setPuzzleArmed(bool enabled){if(makcu_)makcu_->setPuzzleArmed(enabled);}
     bool sendPuzzleMove(int dx,int dy){return makcu_&&makcu_->sendPuzzleMove(dx,dy);}
