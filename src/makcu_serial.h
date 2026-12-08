@@ -38,10 +38,10 @@ class MakcuSerialSender {
     bool maskActive_=false,maskChordWasBoth_=false;
     // v9 auto-trigger state (serial worker only)
     bool fireEnabled_=false,fireActive_=false,fireRequested_=false;
-    std::chrono::steady_clock::time_point fireReleaseAt_{},fireNextAllowed_{},maskAssertAt_{};
+    std::chrono::steady_clock::time_point fireReleaseAt_{},fireNextAllowed_{},maskAssertAt_{},firePressAt_{};
     int fireDelayMs_=30,fireHoldMs_=40,fireCooldownMs_=120;
     double fireZone_=0.35;
-    std::string fireOnCmd_{km.left(1)},fireOffCmd_{km.left(0)};
+    std::string fireOnCmd_{"km.left(1)"},fireOffCmd_{"km.left(0)"};
     HWND maskChordWindow_=nullptr;
     PhysicalMaskLease maskLease_;
     static constexpr uint32_t maskLeaseMs_=static_cast<uint32_t>(PhysicalMaskLease::duration.count());
@@ -252,8 +252,15 @@ class MakcuSerialSender {
             return;
         }
         if(!fireRequested_||fireActive_)return;
+        if(now<fireNextAllowed_){fireRequested_=false;firePressAt_={};return;}
+        if(firePressAt_.time_since_epoch().count()==0){
+            // Arm the delay window; the press happens fireDelayMs_ later.
+            firePressAt_=now+std::chrono::milliseconds(fireDelayMs_);
+            if(fireDelayMs_>0)return;
+        }
+        if(now<firePressAt_)return;
         fireRequested_=false;
-        if(now<fireNextAllowed_)return;
+        firePressAt_={};
         if(!writeMaskLine(fireOnCmd_.c_str())) {
             std::cerr<<"[TRIGGER] press write failed"<<std::endl;
             return;
@@ -516,7 +523,7 @@ public:
         fireRequested_=true;
         cv_.notify_all();
     }
-    void cancelTrigger() noexcept {fireRequested_=false;}
+    void cancelTrigger() noexcept {fireRequested_=false;firePressAt_={};}
     void setArmed(bool enabled) {
         outputGate_.setArmed(enabled);
         if(maskEnabled_&&!enabled)maskGate_.publish(false,{});
