@@ -36,6 +36,12 @@ class MakcuSerialSender {
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
     bool maskActive_=false,maskChordWasBoth_=false;
+    // v9 auto-trigger state (serial worker only)
+    bool fireEnabled_=false,fireActive_=false,fireRequested_=false;
+    std::chrono::steady_clock::time_point fireReleaseAt_{},fireNextAllowed_{},maskAssertAt_{};
+    int fireDelayMs_=30,fireHoldMs_=40,fireCooldownMs_=120;
+    double fireZone_=0.35;
+    std::string fireOnCmd_{km.left(1)},fireOffCmd_{km.left(0)};
     HWND maskChordWindow_=nullptr;
     PhysicalMaskLease maskLease_;
     static constexpr uint32_t maskLeaseMs_=static_cast<uint32_t>(PhysicalMaskLease::duration.count());
@@ -227,6 +233,34 @@ class MakcuSerialSender {
     // v7: software output must never depend on the mask being active. Physical
     // masking only gates the *device* mouse; km.move() commands keep flowing.
     // Only a stale lease (worker stalled) blocks writes.
+    // Re-assert the device mask every 100 ms. Some firmwares clear move_mask on
+    // their own timeout, which showed up as the cursor stuttering while dragging.
+    void serviceMaskAssert() {
+        const auto now=std::chrono::steady_clock::now();
+        if(!maskActive_||now<maskAssertAt_)return;
+        maskAssertAt_=now+std::chrono::milliseconds(100);
+        writeMaskLine("km.move_mask(1,1,1,1)");
+    }
+    // Auto-trigger: press -> hold -> release -> cooldown, serialized with km.move.
+    void serviceTrigger(std::chrono::steady_clock::time_point now) {
+        if(!fireEnabled_)return;
+        if(fireActive_&&now>=fireReleaseAt_) {
+            if(!writeMaskLine(fireOffCmd_.c_str()))
+                std::cerr<<"[TRIGGER] release write failed"<<std::endl;
+            fireActive_=false;
+            fireNextAllowed_=now+std::chrono::milliseconds(fireCooldownMs_);
+            return;
+        }
+        if(!fireRequested_||fireActive_)return;
+        fireRequested_=false;
+        if(now<fireNextAllowed_)return;
+        if(!writeMaskLine(fireOnCmd_.c_str())) {
+            std::cerr<<"[TRIGGER] press write failed"<<std::endl;
+            return;
+        }
+        fireActive_=true;
+        fireReleaseAt_=now+std::chrono::milliseconds(fireHoldMs_);
+    }
     bool maskReadyToWrite(){
         if(!maskEnabled_)return true;
         return !maskLease_.expired(std::chrono::steady_clock::now());
@@ -286,8 +320,8 @@ class MakcuSerialSender {
             {
                 std::unique_lock<std::mutex> lock(mtx_);
                 // Sleep until a pending source is eligible. No spin and no catch-up burst.
-                if(maskEnabled_){
-                    cv_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stopping_||!puzzleQueue_.empty()||(pending_&&pidRate.ready(std::chrono::steady_clock::now()));});
+                if(maskEnabled_||fireActive_||fireRequested_){
+                    cv_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stopping_||!puzzleQueue_.empty()||fireActive_||fireRequested_||(pending_&&pidRate.ready(std::chrono::steady_clock::now()));});
                 }else for(;;) {
                     cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
                     if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
@@ -324,6 +358,8 @@ class MakcuSerialSender {
             }
             // v7: mask transitions must not drop a pending move. Only an invalid
             // lease (stalled worker) stops output.
+            if(maskEnabled_)serviceMaskAssert();
+            serviceTrigger(std::chrono::steady_clock::now());
             if(maskEnabled_&&!maskReadyToWrite()){
                 discardMaskedMoves(havePid,havePuzzle);
                 continue;
@@ -463,6 +499,24 @@ public:
     MakcuSerialSender(const MakcuSerialSender&)=delete;
     MakcuSerialSender& operator=(const MakcuSerialSender&)=delete;
 
+    void configureTrigger(bool enabled,double zone,int delayMs,int holdMs,int cooldownMs) {
+        fireEnabled_=enabled;
+        if(zone>0.05&&zone<=1.0)fireZone_=zone;
+        fireDelayMs_=std::clamp(delayMs,0,500);
+        fireHoldMs_=std::clamp(holdMs,10,500);
+        fireCooldownMs_=std::clamp(cooldownMs,0,2000);
+        if(enabled)std::cout<<"[TRIGGER] auto-fire on | zone="<<fireZone_
+            <<" delay="<<fireDelayMs_<<"ms hold="<<fireHoldMs_
+            <<"ms cooldown="<<fireCooldownMs_<<"ms"<<std::endl;
+    }
+    void requestTrigger(std::chrono::steady_clock::time_point now) noexcept {
+        if(!fireEnabled_)return;
+        if(fireActive_||fireRequested_)return;
+        if(now<fireNextAllowed_)return;
+        fireRequested_=true;
+        cv_.notify_all();
+    }
+    void cancelTrigger() noexcept {fireRequested_=false;}
     void setArmed(bool enabled) {
         outputGate_.setArmed(enabled);
         if(maskEnabled_&&!enabled)maskGate_.publish(false,{});
