@@ -324,7 +324,9 @@ public:
             boundOutput_.reset();
             std::cerr<<"[DML] graph capture rejected: "<<e.what()
                      <<" (the DML EP requires every node to be assigned to it; a model with"
-                      " CPU-fallback nodes cannot be captured); retrying without capture"
+                      " CPU-fallback nodes cannot be captured. The e2e head usually keeps one"
+                      " int64 Mod node on the CPU: run Tools\\Patch-ModForDML.bat on the model"
+                      " to rewrite it and make the graph capturable); retrying without capture"
                      <<std::endl;
             Ort::SessionOptions fallback;
             fallback.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
