@@ -140,7 +140,7 @@ class YoloDetector {
     std::vector<Ort::Value> runGraphCapture() {
         Ort::RunOptions runOptions{nullptr};
         const std::string id=std::to_string(graphId_);
-        runOptions.AddRunConfigEntry("gpu_graph_id",id.c_str());
+        runOptions.AddConfigEntry("gpu_graph_id",id.c_str());
         session_->Run(runOptions,*ioBinding_);
         return ioBinding_->GetOutputValues();
     }
