@@ -35,7 +35,6 @@ namespace CSAssist.Desktop {
  }
  internal sealed class MainWindow:Window {
   readonly string root,host,profiles,config,ini;readonly Dictionary<string,Control> edits=new Dictionary<string,Control>();
-  TextBlock pipelineSummary;bool suppressDependency;StackPanel modelPage;
   Dictionary<string,string> lastSaved,previousSaved,startedSettings; readonly ConcurrentQueue<Tuple<int,string>> messages=new ConcurrentQueue<Tuple<int,string>>();readonly List<Telemetry> history=new List<Telemetry>();readonly Queue<string> logLines=new Queue<string>();
   int queuedMessages, droppedMessages, sessionGeneration, inspectionGeneration;
   Process child; EventWaitHandle stopEvent; int revision=Environment.TickCount&0x3fffffff,pendingRevision; DateTime pendingAt,stopAt;bool stopping,closing,dark,gpuBusy,starting; DateTime gpuAt; DateTime? sampleUntil; readonly List<Telemetry> sample=new List<Telemetry>();
@@ -45,14 +44,14 @@ namespace CSAssist.Desktop {
   static readonly CultureInfo C=CultureInfo.InvariantCulture;
   public MainWindow(string testRoot=null){root=(testRoot??AppDomain.CurrentDomain.BaseDirectory).TrimEnd(System.IO.Path.DirectorySeparatorChar);host=Directory.Exists(IOPath.Combine(root,"Host"))?IOPath.Combine(root,"Host"):root;profiles=IOPath.Combine(root,"Profiles");config=IOPath.Combine(host,"dual_config.json");ini=IOPath.Combine(host,"runtime_params.ini");Directory.CreateDirectory(profiles);
    try{lastSaved=Settings.Read(config,host);var err=Settings.Validate(lastSaved);if(err!=null)throw new InvalidDataException(err);}catch(Exception e){lastSaved=Settings.Defaults(host);configRecoveryRequired=true;Program.LogException(host,e,"ReadConfig");MessageBox.Show("原配置无法加载，已保留原文件。请检查参数并明确点击保存 / 应用后才能启动。\n"+e.Message,"配置恢复");}
-   previousSaved=new Dictionary<string,string>(lastSaved);lastSaved["assist_enabled"]="false";
+   previousSaved=new Dictionary<string,string>(lastSaved);
    Title="CSAssist 3.1.12-fix | 控制台";Width=1120;Height=820;MinWidth=840;MinHeight=580;WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Microsoft YaHei UI, Segoe UI");FontSize=14;
    var shell=new DockPanel{LastChildFill=true};Content=shell;var header=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(16,10,16,10)};DockPanel.SetDock(header,Dock.Top);shell.Children.Add(header);
    header.Children.Add(new TextBlock{Text="CSAssist  3.1.12-fix",FontSize=24,FontWeight=FontWeights.SemiBold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,20,0)});
    startButton=Btn("启动推理",(Func<Task>)Start);stopButton=Btn("停止",()=>Stop());header.Children.Add(startButton);header.Children.Add(stopButton);header.Children.Add(Btn("保存 / 应用",()=>Apply()));header.Children.Add(Btn("主题",()=>{dark=!dark;Theme();}));
    status=new TextBlock{Text="就绪",TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0),MaxWidth=260};header.Children.Add(status);
    var footer=new TextBlock{Text="F5 启动 / F6 停止 / Ctrl+S 保存  ·  类别快捷键可即时切换目标类别；标有 实时 的参数可热更新",Margin=new Thickness(16,8,16,8),TextWrapping=TextWrapping.Wrap};DockPanel.SetDock(footer,Dock.Bottom);shell.Children.Add(footer);shell.Children.Add(tabs);
-   BuildOverview();BuildSettings();BuildProfiles();BuildCalibration();BuildPerformance();BuildAccessibilityPractice();BuildHelp();LoadEdits(lastSaved);HookDependencies();RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();if(testRoot==null)timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
+   BuildOverview();BuildSettings();BuildProfiles();BuildCalibration();BuildPerformance();BuildAccessibilityPractice();BuildHelp();LoadEdits(lastSaved);RefreshProfiles();Theme();UpdateButtons();timer.Tick+=(s,e)=>Tick();if(testRoot==null)timer.Start();PreviewKeyDown+=KeyHandler;Closing+=OnClosing;
   }
   void Theme(){var bg=dark?Color.FromRgb(22,27,36):Color.FromRgb(242,245,249);var fg=dark?Colors.WhiteSmoke:Color.FromRgb(24,36,53);Background=new SolidColorBrush(bg);Foreground=new SolidColorBrush(fg); // Native input controls keep system colors for contrast.
    tabs.Background=new SolidColorBrush(dark?Color.FromRgb(35,42,55):Colors.White);foreach(TabItem item in tabs.Items){if(item.Content is ScrollViewer sc&&sc.Content is Panel p){p.Background=Background;p.SetValue(TextElement.ForegroundProperty,Foreground);}}}
@@ -61,7 +60,7 @@ namespace CSAssist.Desktop {
   TextBlock Txt(string t,int size=14){return new TextBlock{Text=t,FontSize=size,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,3,0,8)};}
   StackPanel Page(string name,string title,string sub){var p=new StackPanel{Margin=new Thickness(22,15,22,20)};p.Children.Add(new TextBlock{Text=title,FontSize=24,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,6)});p.Children.Add(Txt(sub));tabs.Items.Add(new TabItem{Header=new TextBlock{Text=name,Margin=new Thickness(10,12,10,12)},Content=new ScrollViewer{Content=p,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled}});return p;}
   static string PermissionLabel(){using(var id=System.Security.Principal.WindowsIdentity.GetCurrent()){return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator)?"管理员令牌":"普通用户令牌";}}
-  void BuildOverview(){var p=Page("运行总览","运行总览","常用操作与实时运行状态。性能数字来自核心程序，而不是预估值。");var grid=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};foreach(var pair in new[]{new[]{"WGCFrame/s","采集 FPS"},new[]{"Inference/s","推理 FPS"},new[]{"Inference","推理耗时"},new[]{"InferEndAge","完成时画面年龄"},new[]{"V3EffectiveLatencyMs","当前选定内置延迟 (ms)"},new[]{"V3LatencySamples","自动延迟样本数"},new[]{"V3LatencyState","延迟统计状态"},new[]{"V3AutoLatencyMs","最新自动总延迟 (ms)"},new[]{"V3SoftwareFrameAgeMs","最新有效软件帧龄 (ms)"},new[]{"V3SoftwareMedianMs","软件帧龄中位数（参考）"},new[]{"V3DownstreamLatencyMs","手动下游延迟 (ms)"},new[]{"V3ManualLatencyMs","手动 / 备用设置 (ms)"},new[]{"V3LastAppliedLatencyMs","上次实际使用延迟 (ms)"},new[]{"V3MaxStepLimit","自动单步限幅"},new[]{"MakcuPidRateLimitHz","直连 V3 输出上限 (Hz)"},new[]{"MakcuPidWriteHz","直连 V3 实际软件写入 (Hz)"}}){var b=new Border{BorderBrush=Brushes.LightSteelBlue,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(6),Padding=new Thickness(16),Margin=new Thickness(0,0,10,10)};var st=new StackPanel();st.Children.Add(Txt(pair[1]));var v=Txt("—",30);metrics[pair[0]]=v;st.Children.Add(v);b.Child=st;grid.Children.Add(b);}p.Children.Add(grid);gpuStatus=Txt("GPU 监测：等待采样");p.Children.Add(gpuStatus);applyStatus=Txt("配置：未应用");p.Children.Add(applyStatus);modelStatus=Txt("模型：尚未检查");p.Children.Add(modelStatus);permissionStatus=Txt("当前权限："+PermissionLabel()+"；全局输入不保证跨安全桌面。");p.Children.Add(permissionStatus);var row=new WrapPanel();row.Children.Add(Btn("打开模型目录",()=>OpenFolder(IOPath.Combine(root,"Models"))));row.Children.Add(Btn("打开日志目录",()=>OpenFolder(IOPath.Combine(host,"logs"))));p.Children.Add(row);p.Children.Add(Txt("提示：设备输出默认关闭，模型与参数预检可在不连接设备时进行。"));}
+  void BuildOverview(){var p=Page("运行总览","运行总览","常用操作与实时运行状态。性能数字来自核心程序，而不是预估值。");var grid=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};foreach(var pair in new[]{new[]{"WGCFrame/s","采集 FPS"},new[]{"Inference/s","推理 FPS"},new[]{"InferenceP95","推理 P95 (ms)"},new[]{"Inference","推理耗时"},new[]{"InferEndAge","完成时画面年龄"},new[]{"V3EffectiveLatencyMs","当前选定内置延迟 (ms)"},new[]{"V3LatencySamples","自动延迟样本数"},new[]{"V3LatencyState","延迟统计状态"},new[]{"V3AutoLatencyMs","最新自动总延迟 (ms)"},new[]{"V3SoftwareFrameAgeMs","最新有效软件帧龄 (ms)"},new[]{"V3SoftwareMedianMs","软件帧龄中位数（参考）"},new[]{"V3DownstreamLatencyMs","手动下游延迟 (ms)"},new[]{"V3ManualLatencyMs","手动 / 备用设置 (ms)"},new[]{"V3LastAppliedLatencyMs","上次实际使用延迟 (ms)"},new[]{"V3MaxStepLimit","自动单步限幅"},new[]{"MakcuPidRateLimitHz","直连 V3 输出上限 (Hz)"},new[]{"MakcuPidWriteHz","直连 V3 实际软件写入 (Hz)"}}){var b=new Border{BorderBrush=Brushes.LightSteelBlue,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(6),Padding=new Thickness(16),Margin=new Thickness(0,0,10,10)};var st=new StackPanel();st.Children.Add(Txt(pair[1]));var v=Txt("—",30);metrics[pair[0]]=v;st.Children.Add(v);b.Child=st;grid.Children.Add(b);}p.Children.Add(grid);gpuStatus=Txt("GPU 监测：等待采样");p.Children.Add(gpuStatus);applyStatus=Txt("配置：未应用");p.Children.Add(applyStatus);modelStatus=Txt("模型：尚未检查");p.Children.Add(modelStatus);permissionStatus=Txt("当前权限："+PermissionLabel()+"；全局输入不保证跨安全桌面。");p.Children.Add(permissionStatus);var row=new WrapPanel();row.Children.Add(Btn("打开模型目录",()=>OpenFolder(IOPath.Combine(root,"Models"))));row.Children.Add(Btn("打开日志目录",()=>OpenFolder(IOPath.Combine(host,"logs"))));p.Children.Add(row);p.Children.Add(Txt("提示：设备输出默认关闭，模型与参数预检可在不连接设备时进行。"));}
   TextBlock puzzleInfo,puzzleStatus,classHotkeyStatus;
   Canvas puzzleCanvas;PuzzleJson previewPuzzle;
   string PuzzleSnapshotPath{get{return IOPath.Combine(host,"trajectory_snapshot.txt");}}
@@ -86,7 +85,7 @@ namespace CSAssist.Desktop {
    var dot=new Ellipse{Width=7,Height=7,Fill=Brushes.DarkBlue};Canvas.SetLeft(dot,line.Points[0].X-3.5);Canvas.SetTop(dot,line.Points[0].Y-3.5);puzzleCanvas.Children.Add(dot);
   }
   void BuildSettings(){
-   var m=Page("采集 / 模型","采集与模型","选择模型、采集源和 ROI。模型文件与输入尺寸必须匹配。");modelPage=m;
+   var m=Page("采集 / 模型","采集与模型","选择模型、采集源和 ROI。模型文件与输入尺寸必须匹配。");
    var r=Page("资源 / 显示","性能与显示","正常会话使用轻量 PERF 日志，深度诊断请单独运行 Host 诊断批处理。");
    var x=Page("准星设置","准星设置","可选功能。未检测到准星时自动使用 ROI 中心，不会阻止目标选择。");
    var c=Page("控制 / 类别","控制与类别","每个数值旁的 − / + 按钮按最小实用单位调整；修改后点击保存 / 应用。");
@@ -192,108 +191,6 @@ namespace CSAssist.Desktop {
     default:return 0.01;
    }
   }
-  void ApplyRecommended(bool openvino){
-   Action<string,string> apply=(key,val)=>{
-    if(!edits.TryGetValue(key,out var c))return;
-    if(c is ComboBox cb)cb.SelectedItem=val;
-    else if(c is CheckBox ck)ck.IsChecked=val=="true";
-    else ((TextBox)c).Text=val;
-   };
-   // 两条后端共用的采集侧最优项：WGC 屏幕、ROI 416、2 缓冲、4ms 间隔、关预览
-   apply("capture","monitor");apply("roi","416");apply("model_size","416");
-   apply("buffers","2");apply("wgc_min_interval","4");
-   apply("preview","false");apply("preview_fps","30");
-   apply("idle_inference_fps","180");apply("active_inference_fps","180");
-   apply("adaptive_gpu","false");
-   if(openvino){
-    apply("backend","openvino");apply("requests","1");
-    apply("ov_input","fp32");apply("ov_remote","false");
-    apply("remote_execution","sync");apply("gpu_sync","auto");
-    apply("gpu_state_reuse","true");apply("gpu_persistent_binding","false");
-    apply("gpu_direct_remote","false");
-    apply("gpu_timestamp_profile","false");apply("ov_op_profile","false");apply("ov_async","false");
-    apply("ov_queue_priority","high");apply("ov_queue_throttle","medium");
-   }else{
-    apply("backend","directml");apply("requests","1");
-    apply("ov_remote","false");apply("gpu_direct_remote","false");apply("ov_input","fp32");
-   }
-   UpdateDependencies();
-   applyStatus.Text="已填入"+(openvino?"OpenVINO GPU":"DirectML")+"推荐配置，点「保存 / 应用」生效。";
-  }
-  void HookDependencies(){
-   foreach(var kv in edits){
-    if(kv.Value is ComboBox cb)cb.SelectionChanged+=DependencyChanged;
-    else if(kv.Value is CheckBox ck){ck.Checked+=DependencyChanged;ck.Unchecked+=DependencyChanged;}
-   }
-   if(modelPage==null){
-    var tab=tabs.Items.OfType<TabItem>().FirstOrDefault(t=>(t.Header as TextBlock)?.Text=="采集 / 模型");
-    if(tab!=null&&tab.Content is StackPanel found)modelPage=found;
-   }
-   if(modelPage!=null){
-    var recRow=new WrapPanel{Margin=new Thickness(0,2,0,6)};
-    var recOv=new Button{Content="推荐配置：OpenVINO GPU",Margin=new Thickness(0,0,8,0),Padding=new Thickness(10,6,10,6)};
-    recOv.Click+=(s,e)=>ApplyRecommended(true);
-    var recDml=new Button{Content="推荐配置：DirectML",Padding=new Thickness(10,6,10,6)};
-    recDml.Click+=(s,e)=>ApplyRecommended(false);
-    recRow.Children.Add(recOv);recRow.Children.Add(recDml);
-    modelPage.Children.Insert(Math.Min(2,modelPage.Children.Count),recRow);
-    pipelineSummary=new TextBlock{FontSize=14,FontWeight=FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,2,0,10)};
-    modelPage.Children.Insert(Math.Min(3,modelPage.Children.Count),pipelineSummary);
-   }
-   UpdateDependencies();
-  }
-  void DependencyChanged(object sender,RoutedEventArgs e){UpdateDependencies();}
-  void UpdateDependencies(){
-   if(suppressDependency||edits.Count==0)return;
-   suppressDependency=true;
-   try{
-    var d=ReadEdits();
-    bool ov=d["backend"]=="openvino";
-    bool wgc=d["capture"]=="monitor"||d["capture"]=="window";
-    bool gdi=d["capture"]=="gdi";
-    bool dxgi=d["capture"]=="dxgi";
-    bool remote=ov&&d["ov_remote"]=="true"&&!gdi;
-    if(remote&&d["ov_input"]!="fp32"){
-     if(edits["ov_input"] is ComboBox precision)precision.SelectedItem="fp32";
-     d["ov_input"]="fp32";
-    }
-    Action<string,bool,string> set=(key,on,reason)=>{
-     if(!edits.TryGetValue(key,out var c))return;
-     c.IsEnabled=on;c.Opacity=on?1.0:0.55;c.ToolTip=on?null:reason;
-    };
-    set("preview_fps",d["preview"]=="true","显示预览关闭时无效");
-    set("window_process",d["capture"]=="window","仅窗口采集模式使用");
-    set("window_title",d["capture"]=="window","仅窗口采集模式使用");
-    set("buffers",wgc,"仅 WGC 采集（屏幕 / 窗口）使用");
-    set("wgc_min_interval",wgc||gdi,"DXGI 按桌面呈现事件更新，不使用此间隔");
-    foreach(var key in new[]{"requests","ov_async","ov_input","ov_remote","ov_int8","ov_queue_priority","ov_queue_throttle","gpu_state_reuse","ov_op_profile"})set(key,ov,"仅 OpenVINO 后端生效");
-    foreach(var key in new[]{"remote_execution","gpu_sync","gpu_persistent_binding","gpu_direct_remote","gpu_timestamp_profile"})set(key,remote,gdi?"GDI 采集不支持 GPU 直通":"需先开启「GPU 直通输入」");
-    foreach(var key in new[]{"adaptive_min_fps","gpu_high","gpu_low"})set(key,d["adaptive_gpu"]=="true","需开启「GPU 自动限频」");
-    bool cross=d["crosshair_enabled"]=="true";
-    foreach(var spec in Settings.Specs)if(spec.Key.StartsWith("crosshair_",StringComparison.Ordinal)&&spec.Key!="crosshair_enabled")set(spec.Key,cross,"需先启用「启用准星检测」");
-    bool puzzle=d["puzzle_enabled"]=="true";
-    set("puzzle_stages",puzzle&&d["puzzle_mode"]=="stages","仅多阶段模式使用");
-    set("puzzle_json",puzzle&&d["puzzle_mode"]=="json","仅 JSON 模式使用");
-    foreach(var key in new[]{"puzzle_process","puzzle_rate","puzzle_scale_x","puzzle_scale_y"})set(key,puzzle,"需先启用「启用轨迹解谜」");
-    bool assist=d["assist_enabled"]=="true";
-    foreach(var key in new[]{"hotkey","hotkey_mode","output_mode"})set(key,assist,"需先启用「启用设备输出」");
-    bool udp=assist&&d["output_mode"]=="udp";
-    bool makcu=assist&&d["output_mode"]=="makcu";
-    set("receiver_ip",udp,"仅 UDP 输出方式使用");
-    set("port",udp,"仅 UDP 输出方式使用");
-    foreach(var key in new[]{"makcu_port","makcu_baud","makcu_pid_rate_hz","physical_motion_mask"})set(key,makcu,"仅 MAKCU 直连输出方式使用");
-    bool manualDelay=d["v3_latency_mode"]=="manual";
-    set("v3_latency_ms",manualDelay,"自动模式下使用实测帧龄 + 手动下游延迟");
-    set("v3_downstream_latency_ms",manualDelay,"仅手动模式使用");
-    if(pipelineSummary!=null){
-     var backend=ov?(remote?(d["gpu_direct_remote"]=="true"?"OpenVINO GPU 直通 · 直连 RemoteTensor":"OpenVINO GPU 直通 · 桥接复制"):"OpenVINO GPU HOST 输入"):"DirectML";
-     var capture=d["capture"]=="monitor"?"WGC 屏幕":d["capture"]=="window"?"WGC 窗口":dxgi?"DXGI 桌面复制":"GDI BitBlt";
-     var extra=ov?(" · "+d["requests"]+" 请求"):"";
-     var buffers=wgc?(" · WGC 缓冲 "+d["buffers"]):"";
-     pipelineSummary.Text="当前管线："+capture+" · ROI "+d["roi"]+" · "+backend+extra+buffers+(assist?" · 设备输出已启用":" · 只读");
-    }
-   }finally{suppressDependency=false;}
-  }
   void StepNumeric(TextBox box,Spec s,int direction){
    double value;
    if(!double.TryParse(box.Text,NumberStyles.Float,C,out value)||double.IsNaN(value)||double.IsInfinity(value))value=double.Parse(s.Default,C);
@@ -345,7 +242,7 @@ namespace CSAssist.Desktop {
   void BuildPerformance(){var p=Page("性能 / 日志","性能监控","最新 60 个采样点；核心逐秒输出统计。GPU 性能计数器不可用时显示未知。");graph=new Canvas{Height=190,Background=new SolidColorBrush(Color.FromRgb(24,33,47)),ClipToBounds=true,Margin=new Thickness(0,5,0,10)};graph.SizeChanged+=(s,e)=>DrawGraph();p.Children.Add(graph);p.Children.Add(Txt("蓝：采集 FPS   绿：推理 FPS   纵轴自动缩放"));perfDetails=Txt("等待推理启动");p.Children.Add(perfDetails);var row=new WrapPanel();row.Children.Add(Btn("采样 30 秒",()=>{if(!Running())throw new Exception("请先启动推理");sample.Clear();sampleUntil=DateTime.Now.AddSeconds(30);sampleStatus.Text="采样中";}));row.Children.Add(Btn("导出 CSV",()=>Export()));row.Children.Add(Btn("复制诊断日志",()=>Clipboard.SetText(string.Join(Environment.NewLine,logLines))));p.Children.Add(row);sampleStatus=Txt("未采样");p.Children.Add(sampleStatus);logBox=new TextBox{IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.NoWrap,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Height=230,FontFamily=new FontFamily("Consolas"),FontSize=12};p.Children.Add(logBox);}
   void BuildAccessibilityPractice(){var p=Page("无障碍练习","离线辅助点击练习","区域随练习图形尺寸自动变化；保留单击、长按、触发等待、冷却、右键强制授权。");p.Children.Add(Txt("练习目标由本程序绘制，事件只改变练习窗口内的状态和计数；不连接推理结果、不向其他窗口或设备发送鼠标事件。"));p.Children.Add(Btn("打开练习窗口",()=>{if(Running()||starting||stopping)throw new InvalidOperationException("请先停止主程序推理，再进行独立练习");var w=new AccessibilityPracticeWindow{Owner=this};w.ShowDialog();}));}
   void BuildHelp(){var p=Page("帮助","使用说明","产品化版本：日常设置已简化，数值可用 − / + 微调；准星未识别时自动回退 ROI 中心。");p.Children.Add(Txt("1. 在采集 / 模型页选择自己的 ONNX 或量化后的 IR XML。\n2. 检查模型形状与输入尺寸，选择推理后端。\n3. 点击启动推理。\n4. 实时参数修改后点击保存 / 应用，确认核心 ACK。\n5. 性能页采样并导出 CSV。\n6. 停止推理会先请求正常退出，超过等待期限才强制终止。\n\n默认 180 FPS 选项表示旧版不限速提交，自动 GPU 限频默认关闭；OpenVINO 默认使用同步推理和 MEDIUM / MEDIUM 队列提示。准星识别关闭时不执行扫描。"));p.Children.Add(Btn("打开本地帮助",()=>{var path=IOPath.Combine(root,"V3.1.12-Guide.md");if(File.Exists(path))Process.Start(new ProcessStartInfo{FileName=path,UseShellExecute=true});else throw new Exception("帮助文件未找到");}));}
-  void LoadEdits(Dictionary<string,string>d){foreach(var s in Settings.Specs){string v=d[s.Key];if(edits[s.Key] is CheckBox ck)ck.IsChecked=v=="true";else if(edits[s.Key] is ComboBox cb)cb.SelectedItem=v;else ((TextBox)edits[s.Key]).Text=v;}((CheckBox)edits["assist_enabled"]).IsChecked=false;((CheckBox)edits["puzzle_enabled"]).IsChecked=false;}
+  void LoadEdits(Dictionary<string,string>d){foreach(var s in Settings.Specs){string v=d[s.Key];if(edits[s.Key] is CheckBox ck)ck.IsChecked=v=="true";else if(edits[s.Key] is ComboBox cb)cb.SelectedItem=v;else ((TextBox)edits[s.Key]).Text=v;}((CheckBox)edits["puzzle_enabled"]).IsChecked=false;}
   Dictionary<string,string> ReadEdits(){var d=new Dictionary<string,string>();foreach(var s in Settings.Specs){Control e=edits[s.Key];d[s.Key]=e is CheckBox ck?(ck.IsChecked==true?"true":"false"):e is ComboBox cb?(cb.SelectedItem as string??""):((TextBox)e).Text.Trim();}return d;}
   Dictionary<string,string> Validated(){var d=ReadEdits();string err=Settings.Validate(d);if(err!=null)throw new InvalidDataException(err);return d;}
   void RefreshProfiles(){profileList.ItemsSource=Directory.GetFiles(profiles,"*.json").OrderBy(x=>x).ToArray();if(profileList.Items.Count>0)profileList.SelectedIndex=0;}
@@ -396,9 +293,9 @@ namespace CSAssist.Desktop {
    }
   }
   Task Start(){return StartCore(0);}
-  async Task StartCore(int benchmark){if(Running()||stopping||starting||closing)return;if(child!=null)Finish();starting=true;startButton.IsEnabled=false;tabs.IsEnabled=false;++inspectionGeneration;try{if(configRecoveryRequired)throw new InvalidOperationException("原配置无效，请先检查参数并点击保存 / 应用");var d=Validated();if(benchmark>0&&d["assist_enabled"]!="false")throw new InvalidOperationException("Benchmark 前必须关闭设备输出");if(d["puzzle_enabled"]=="true"&&(benchmark>0||d["assist_enabled"]!="true"||d["output_mode"]!="makcu"||string.IsNullOrWhiteSpace(d["puzzle_process"])))throw new InvalidOperationException("轨迹解谜需要启用直连 MAKCU，并指定前台进程；Benchmark 不支持。");if(d["physical_motion_mask"]=="true"&&(benchmark>0||d["assist_enabled"]!="true"||d["output_mode"]!="makcu"))throw new InvalidOperationException("实体位移屏蔽需要正常会话、设备输出及直连 MAKCU");sessionBenchmark=benchmark;string exe=IOPath.Combine(host,"WGCMonitorROI.exe");if(!File.Exists(exe))throw new FileNotFoundException("缺少 Host/WGCMonitorROI.exe");status.Text="正在检查模型…";var mi=await Task.Run(()=>ModelInfo.Read(d["model"]));if(d["ov_int8"]=="true"&&IOPath.GetExtension(d["model"]).Equals(".xml",StringComparison.OrdinalIgnoreCase)&&!mi.Quantized)throw new InvalidDataException("IR 中未检测到 8-bit FakeQuantize；请先完成 INT8 校准");if(mi.Size.ToString(C)!=d["model_size"])throw new InvalidDataException("模型尺寸不匹配，请点击检查模型");if(d["assist_enabled"]=="true"&&MessageBox.Show("确认只在自行控制的离线环境使用设备输出？","确认输出",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;ApplySnapshot(d);startedSettings=new Dictionary<string,string>(d);ResetSessionUi();int generation=Interlocked.Increment(ref sessionGeneration);ClearMessages();string evt="Local\\CSAssist.Stop."+Guid.NewGuid().ToString("N");stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,evt);var a=new List<string>();Action<string,string> add=(k,v)=>{a.Add(k);a.Add(v);};foreach(var kv in new[]{new[]{"--capture","capture"},new[]{"--roi","roi"},new[]{"--model","model"},new[]{"--model-size","model_size"},new[]{"--backend","backend"},new[]{"--ov-requests","requests"},new[]{"--ov-queue-priority","ov_queue_priority"},new[]{"--ov-queue-throttle","ov_queue_throttle"},new[]{"--wgc-buffers","buffers"},new[]{"--wgc-min-interval-ms","wgc_min_interval"},new[]{"--ov-input","ov_input"}})add(kv[0],d[kv[1]]);if(d["backend"]=="openvino"&&(d["ov_async"]=="true"||d["ov_remote"]=="true")){a.Add("--ov-async");add("--async-wake",d["async_wake"]);add("--async-priority",d["async_priority"]);}if(d["ov_remote"]=="true"){a.Add("--ov-remote");add("--gpu-sync",d["gpu_sync"]);add("--remote-execution",d["remote_execution"]);if(d["gpu_persistent_binding"]=="true")a.Add("--gpu-persistent-binding");}if(d["gpu_direct_remote"]=="true"&&d["ov_remote"]=="true")a.Add("--gpu-direct-remote");if(d["capture"]=="dxgi")add("--dxgi-api",d["dxgi_api"]);if(d["gpu_state_reuse"]!="true")a.Add("--legacy-gpu-state");if(d["gpu_timestamp_profile"]=="true")a.Add("--gpu-timestamp-profile");if(d["ov_op_profile"]=="true")a.Add("--ov-op-profile");if(d["ov_int8"]=="true")a.Add("--ov-int8");add("--dispatch","event");if(benchmark>0)add("--benchmark-fps",benchmark.ToString(C));add("--stop-event",evt);add("--parent-pid",Process.GetCurrentProcess().Id.ToString(C));if(d["capture"]=="window"){add("--window-process",d["window_process"]);if(d["window_title"]!="")add("--window-title",d["window_title"]);}add("--preview-fps",d["preview_fps"]);if(d["preview"]!="true")a.Add("--no-preview");if(d["crosshair_enabled"]=="true")a.Add("--crosshair-enable");if(d["assist_enabled"]=="true"){a.Add("--assist-arm");add("--assist-hotkey",d["hotkey"]);add("--assist-hotkey-mode",d["hotkey_mode"]);add("--output-mode",d["output_mode"]);if(d["output_mode"]=="udp"){System.Net.IPAddress ip;if(!System.Net.IPAddress.TryParse(d["receiver_ip"],out ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork)throw new Exception("IPv4 无效");add("--udp-ip",d["receiver_ip"]);add("--udp-port",d["port"]);}else{if(!System.Text.RegularExpressions.Regex.IsMatch(d["makcu_port"],@"^COM[1-9][0-9]*$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))throw new Exception("COM 端口无效");add("--makcu-port",d["makcu_port"]);add("--makcu-baud",d["makcu_baud"]);add("--makcu-pid-rate-hz",d["makcu_pid_rate_hz"]);if(d["physical_motion_mask"]=="true")a.Add("--physical-motion-mask");}}
+  async Task StartCore(int benchmark){if(Running()||stopping||starting||closing)return;if(child!=null)Finish();starting=true;startButton.IsEnabled=false;tabs.IsEnabled=false;++inspectionGeneration;try{if(configRecoveryRequired)throw new InvalidOperationException("原配置无效，请先检查参数并点击保存 / 应用");var d=Validated();if(benchmark>0&&d["assist_enabled"]!="false")throw new InvalidOperationException("Benchmark 前必须关闭设备输出");if(d["puzzle_enabled"]=="true"&&(benchmark>0||d["assist_enabled"]!="true"||d["output_mode"]!="makcu"||string.IsNullOrWhiteSpace(d["puzzle_process"])))throw new InvalidOperationException("轨迹解谜需要启用直连 MAKCU，并指定前台进程；Benchmark 不支持。");if(d["physical_motion_mask"]=="true"&&(benchmark>0||d["assist_enabled"]!="true"||d["output_mode"]!="makcu"))throw new InvalidOperationException("实体位移屏蔽需要正常会话、设备输出及直连 MAKCU");sessionBenchmark=benchmark;string exe=IOPath.Combine(host,"WGCMonitorROI.exe");if(!File.Exists(exe))throw new FileNotFoundException("缺少 Host/WGCMonitorROI.exe");status.Text="正在检查模型…";var mi=await Task.Run(()=>ModelInfo.Read(d["model"]));if(d["ov_int8"]=="true"&&IOPath.GetExtension(d["model"]).Equals(".xml",StringComparison.OrdinalIgnoreCase)&&!mi.Quantized)throw new InvalidDataException("IR 中未检测到 8-bit FakeQuantize；请先完成 INT8 校准");if(mi.Size.ToString(C)!=d["model_size"])throw new InvalidDataException("模型尺寸不匹配，请点击检查模型");if(d["assist_enabled"]=="true"&&MessageBox.Show("确认只在自行控制的离线环境使用设备输出？","确认输出",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;ApplySnapshot(d);startedSettings=new Dictionary<string,string>(d);ResetSessionUi();int generation=Interlocked.Increment(ref sessionGeneration);ClearMessages();string evt="Local\\CSAssist.Stop."+Guid.NewGuid().ToString("N");stopEvent=new EventWaitHandle(false,EventResetMode.ManualReset,evt);var a=new List<string>();Action<string,string> add=(k,v)=>{a.Add(k);a.Add(v);};foreach(var kv in new[]{new[]{"--capture","capture"},new[]{"--roi","roi"},new[]{"--model","model"},new[]{"--model-size","model_size"},new[]{"--backend","backend"},new[]{"--ov-requests","requests"},new[]{"--ov-queue-priority","ov_queue_priority"},new[]{"--ov-queue-throttle","ov_queue_throttle"},new[]{"--wgc-buffers","buffers"},new[]{"--wgc-min-interval-ms","wgc_min_interval"},new[]{"--ov-input","ov_input"}})add(kv[0],d[kv[1]]);if(d["backend"]=="openvino"&&(d["ov_async"]=="true"||d["ov_remote"]=="true")){a.Add("--ov-async");add("--async-wake",d["async_wake"]);add("--async-priority",d["async_priority"]);}if(d["ov_remote"]=="true"){a.Add("--ov-remote");add("--gpu-sync",d["gpu_sync"]);add("--remote-execution",d["remote_execution"]);if(d["gpu_persistent_binding"]=="true")a.Add("--gpu-persistent-binding");}if(d["capture"]=="dxgi")add("--dxgi-api",d["dxgi_api"]);if(d["gpu_state_reuse"]!="true")a.Add("--legacy-gpu-state");if(d["gpu_timestamp_profile"]=="true")a.Add("--gpu-timestamp-profile");if(d["ov_op_profile"]=="true")a.Add("--ov-op-profile");if(d["ov_int8"]=="true")a.Add("--ov-int8");if(d["readback_wake"]=="true")a.Add("--readback-wake");add("--dispatch","event");if(benchmark>0)add("--benchmark-fps",benchmark.ToString(C));add("--stop-event",evt);add("--parent-pid",Process.GetCurrentProcess().Id.ToString(C));if(d["capture"]=="window"){add("--window-process",d["window_process"]);if(d["window_title"]!="")add("--window-title",d["window_title"]);}add("--preview-fps",d["preview_fps"]);if(d["preview"]!="true")a.Add("--no-preview");if(d["crosshair_enabled"]=="true")a.Add("--crosshair-enable");if(d["assist_enabled"]=="true"){a.Add("--assist-arm");add("--assist-hotkey",d["hotkey"]);add("--assist-hotkey-mode",d["hotkey_mode"]);add("--output-mode",d["output_mode"]);if(d["output_mode"]=="udp"){System.Net.IPAddress ip;if(!System.Net.IPAddress.TryParse(d["receiver_ip"],out ip)||ip.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork)throw new Exception("IPv4 无效");add("--udp-ip",d["receiver_ip"]);add("--udp-port",d["port"]);}else{if(!System.Text.RegularExpressions.Regex.IsMatch(d["makcu_port"],@"^COM[1-9][0-9]*$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))throw new Exception("COM 端口无效");add("--makcu-port",d["makcu_port"]);add("--makcu-baud",d["makcu_baud"]);add("--makcu-pid-rate-hz",d["makcu_pid_rate_hz"]);if(d["physical_motion_mask"]=="true")a.Add("--physical-motion-mask");}}
    if(d["puzzle_enabled"]=="true"){add("--trajectory-snapshot",PuzzleSnapshotPath);add("--trajectory-process",d["puzzle_process"].Trim());}
-   child=new Process{StartInfo=new ProcessStartInfo{FileName=exe,Arguments=string.Join(" ",a.Select(Quote)),WorkingDirectory=host,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8}};child.OutputDataReceived+=(s,e)=>{if(e.Data!=null&&e.Data.StartsWith("[ERROR]",StringComparison.Ordinal))Program.LogCoreLine(host,"[stdout] "+e.Data);Enqueue(e.Data,generation);};child.ErrorDataReceived+=(s,e)=>{if(e.Data!=null)Program.LogCoreLine(host,"[stderr] "+e.Data);Enqueue(e.Data,generation);};child.Start();child.BeginOutputReadLine();child.BeginErrorReadLine();status.Text="核心启动中：加载 / 编译 / 预热";pendingRevision=revision;pendingAt=DateTime.Now;applyStatus.Text="等待核心确认 #"+revision;}
+   child=new Process{StartInfo=new ProcessStartInfo{FileName=exe,Arguments=string.Join(" ",a.Select(Quote)),WorkingDirectory=host,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8}};if(d["dml_mem_pattern"]=="true")child.StartInfo.EnvironmentVariables["CSASSIST_DML_MEM_PATTERN"]="1";if(d["dml_graph_capture"]=="true"){var env=child.StartInfo.EnvironmentVariables;env["CSASSIST_DML_GRAPH"]="1";env["CSASSIST_DML_IOBINDING"]="1";}if(d["trigger_enabled"]=="true"){var env=child.StartInfo.EnvironmentVariables;env["CSASSIST_TRIGGER"]="1";env["CSASSIST_TRIGGER_ZONE_PERCENT"]=d["trigger_zone"];env["CSASSIST_TRIGGER_DELAY"]=d["trigger_delay"];env["CSASSIST_TRIGGER_HOLD"]=d["trigger_hold"];env["CSASSIST_TRIGGER_COOLDOWN"]=d["trigger_cooldown"];}child.OutputDataReceived+=(s,e)=>{if(e.Data!=null&&e.Data.StartsWith("[ERROR]",StringComparison.Ordinal))Program.LogCoreLine(host,"[stdout] "+e.Data);Enqueue(e.Data,generation);};child.ErrorDataReceived+=(s,e)=>{if(e.Data!=null)Program.LogCoreLine(host,"[stderr] "+e.Data);Enqueue(e.Data,generation);};child.Start();child.BeginOutputReadLine();child.BeginErrorReadLine();status.Text="核心启动中：加载 / 编译 / 预热";pendingRevision=revision;pendingAt=DateTime.Now;applyStatus.Text="等待核心确认 #"+revision;}
    catch(Exception e){if(child!=null&&!Running()){child.Dispose();child=null;}if(!Running()&&stopEvent!=null){stopEvent.Dispose();stopEvent=null;}Error(e);}finally{starting=false;tabs.IsEnabled=true;UpdateButtons();}}
   static string Quote(string s){if(s.IndexOf('\"')>=0)throw new ArgumentException("参数包含双引号");return "\""+s+(s.EndsWith("\\")?"\\":"")+"\"";}
   void Enqueue(string s,int generation){if(s==null||generation!=Volatile.Read(ref sessionGeneration))return;if(Interlocked.Increment(ref queuedMessages)>2048){Interlocked.Decrement(ref queuedMessages);Interlocked.Increment(ref droppedMessages);return;}messages.Enqueue(Tuple.Create(generation,s));}
