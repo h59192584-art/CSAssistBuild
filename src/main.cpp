@@ -319,6 +319,7 @@ class Engine {
     bool splitAsyncWake=true,asyncAboveNormal=false;
     bool reuseGpuState=true,gpuTimestampProfile=false,ovOpProfile=false;
     bool remoteCallback=false,persistentGpuBinding=false;
+    double triggerZone=0.35;
     std::atomic<uint64_t> gpuPrepStarted{0},gpuPrepFinished{0},gpuInferStarted{0},gpuInferReturned{0};
     std::atomic<int> asyncDispatchPriority{THREAD_PRIORITY_ERROR_RETURN},asyncCompletionPriority{THREAD_PRIORITY_ERROR_RETURN};
     std::condition_variable& completionWaitCv() noexcept {return asyncWake.completionWait(splitAsyncWake);}
@@ -1251,6 +1252,8 @@ class Engine {
                 double aimErrorX=0.0,aimErrorY=0.0;
                 float aimConfidence=-1.0f;
                 int bestPriority=std::numeric_limits<int>::max();
+                bool aimBoxValid=false;
+                double aimBoxX1=0,aimBoxY1=0,aimBoxX2=0,aimBoxY2=0;
                 double bestMetric=std::numeric_limits<double>::infinity();
                 const uint32_t activeClassMask=runtimeClassEnabledMask.load(std::memory_order_acquire);
                 if(controlSender) {
@@ -1295,6 +1298,8 @@ class Engine {
                             aimErrorY=dy;
                             previewAim=std::make_pair(centerX,targetY);
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
+                            aimBoxX1=det.x1;aimBoxY1=det.y1;aimBoxX2=det.x2;aimBoxY2=det.y2;
+                            aimBoxValid=true;
                         }
                     }
                 }
@@ -1439,6 +1444,17 @@ class Engine {
                             const double scaleY=static_cast<double>(frameH)/416.0;
                             const auto controlStarted=Clock::now();
                             controlSender->setModelInputSize(modelInputSize.load(std::memory_order_relaxed));
+                            if(aimBoxValid) {
+                                // Trigger zone: crosshair inside the inner fraction of the
+                                // selected box, measured in frame coordinates.
+                                const double bx1=aimBoxX1/416.0*frameW,bx2=aimBoxX2/416.0*frameW;
+                                const double by1=aimBoxY1/416.0*frameH,by2=aimBoxY2/416.0*frameH;
+                                const double cx=(bx1+bx2)*0.5,cy=(by1+by2)*0.5;
+                                const double halfW=(bx2-bx1)*0.5*triggerZone;
+                                const double halfH=(by2-by1)*0.5*triggerZone;
+                                if(std::abs(originFrameX-cx)<=halfW&&std::abs(originFrameY-cy)<=halfH)
+                                    controlSender->requestTrigger(Clock::now());
+                            }
                             const auto result=controlSender->send(targetX,targetY,originFrameX,originFrameY,capturedAt);
                             const auto& vx=controlSender->v3DiagX();const auto& vy=controlSender->v3DiagY();
                             assistPredictedLeadX.store(vx.predict_px/scaleX);assistPredictedLeadY.store(vy.predict_px/scaleY);
@@ -2335,6 +2351,23 @@ public:
             runtimePidSettings=settings;
         }
         controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled);
+        {
+            auto envInt=[](const char* name,int fallback){
+                char value[16]{};
+                const DWORD length=GetEnvironmentVariableA(name,value,16);
+                if(length==0||length>=16)return fallback;
+                try{return std::stoi(std::string(value));}catch(...){return fallback;}
+            };
+            char flag[8]{};
+            const DWORD flagLength=GetEnvironmentVariableA("CSASSIST_TRIGGER",flag,8);
+            const bool triggerOn=flagLength==1&&flag[0]=='1';
+            const double zone=std::clamp(envInt("CSASSIST_TRIGGER_ZONE_PERCENT",35),5,100)/100.0;
+            triggerZone=zone;
+            controlSender->configureTrigger(triggerOn,zone,
+                envInt("CSASSIST_TRIGGER_DELAY",30),
+                envInt("CSASSIST_TRIGGER_HOLD",40),
+                envInt("CSASSIST_TRIGGER_COOLDOWN",120));
+        }
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
