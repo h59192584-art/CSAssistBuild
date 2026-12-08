@@ -83,19 +83,115 @@ class YoloDetector {
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;
     std::string preprocessPath_="not initialized";
-    bool memPatternEnabled_=true;
-    // PERF(DML #2): the input Ort::Value wraps the persistent inputBuffer_, so it
-    // only has to be built once instead of on every inference frame.
-    Ort::Value inputTensor_;
-    // PERF(DML #2): bind a persistent input tensor and a preallocated output
-    // tensor once. ORT then writes the result straight into outputBuffer_, so a
-    // frame costs no Value-vector allocation and no output copy.
-    std::unique_ptr<Ort::IoBinding> binding_;
-    std::unique_ptr<Ort::RunOptions> graphOptions_;
-    bool graphCapture_=false;
-    std::vector<float> outputBuffer_;
-    Ort::Value outputTensor_;
-    std::vector<int64_t> outputShape_;
+    // GRAPH(1): DirectML graph capture. CSASSIST_DML_GRAPH=1 with
+    // CSASSIST_DML_IOBINDING=1 (set by the desktop switch "DirectML 图捕获")
+    // asks the DML EP to record the whole graph once and replay it, which removes
+    // the per-node dispatch cost. Capture needs fixed tensor addresses, so the
+    // session is driven through IoBinding with pre-allocated input/output tensors.
+    // Any rejection (driver, EP or output mismatch) falls back to a plain Run.
+    bool graphCaptureReady_=false;
+    bool graphCaptureActive_=false;
+    bool graphCaptureChecked_=false;
+    int graphId_=1;
+    std::unique_ptr<Ort::IoBinding> ioBinding_;
+    std::unique_ptr<Ort::Value> boundInput_;
+    std::unique_ptr<Ort::Value> boundOutput_;
+    std::vector<float> boundOutputValues_;
+    float graphCaptureLastMean_=-1.0f;
+    double graphCaptureLastSignature_=-1.0;
+    int graphCaptureRepeats_=0;
+
+    static bool envFlag(const char* name) {
+        char value[8]{};
+        const DWORD length=GetEnvironmentVariableA(name,value,8);
+        return length==1&&value[0]=='1';
+    }
+
+    void rejectGraphCapture(const std::string& reason) {
+        graphCaptureReady_=false;
+        graphCaptureActive_=false;
+        ioBinding_.reset();
+        boundInput_.reset();
+        boundOutput_.reset();
+        std::cerr<<"[DML] graph capture rejected: "<<reason<<std::endl;
+    }
+
+    bool setupGraphCaptureBinding() {
+        try {
+            ioBinding_=std::make_unique<Ort::IoBinding>(*session_);
+            boundInput_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *memory_,inputBuffer_.data(),inputBuffer_.size(),
+                inputShape_.data(),inputShape_.size()));
+            boundOutputValues_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
+            const std::array<int64_t,3> outputShape{
+                1,static_cast<int64_t>(outputRows_),6};
+            boundOutput_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *memory_,boundOutputValues_.data(),boundOutputValues_.size(),
+                outputShape.data(),outputShape.size()));
+            ioBinding_->BindInput(inputName_.c_str(),*boundInput_);
+            ioBinding_->BindOutput(outputName_.c_str(),*boundOutput_);
+            return true;
+        } catch(const std::exception& e) {
+            rejectGraphCapture(std::string("io binding setup failed: ")+e.what());
+            return false;
+        }
+    }
+
+    std::vector<Ort::Value> runGraphCapture() {
+        Ort::RunOptions runOptions{nullptr};
+        const std::string id=std::to_string(graphId_);
+        runOptions.AddRunConfigEntry("gpu_graph_id",id.c_str());
+        session_->Run(runOptions,*ioBinding_);
+        return ioBinding_->GetOutputValues();
+    }
+
+    // Capture is only trusted after the captured graph reproduces the plain Run
+    // output on the same frame. A stale address or a silently dropped copy shows
+    // up here as a large delta and downgrades the session to the normal path.
+    void verifyGraphCapture(const std::vector<Ort::Value>& reference) {
+        graphCaptureChecked_=true;
+        if(reference.empty()||!reference[0].IsTensor()) {
+            rejectGraphCapture("plain reference is not a tensor");
+            return;
+        }
+        if(!setupGraphCaptureBinding())return;
+        try {
+            auto captured=runGraphCapture();
+            if(captured.empty()||!captured[0].IsTensor()) {
+                rejectGraphCapture("captured run returned no tensor");
+                return;
+            }
+            const auto shape=captured[0].GetTensorTypeAndShapeInfo().GetShape();
+            if(shape.size()!=3||shape[0]!=1||shape[1]!=static_cast<int64_t>(outputRows_)||
+               shape[2]!=6) {
+                rejectGraphCapture("captured output shape changed");
+                return;
+            }
+            const float* plain=reference[0].GetTensorData<float>();
+            const float* replay=captured[0].GetTensorData<float>();
+            const size_t count=static_cast<size_t>(outputRows_)*6;
+            float maxAbs=0.0f,maxDiff=0.0f;
+            for(size_t i=0;i<count;++i) {
+                if(!std::isfinite(replay[i])) {
+                    rejectGraphCapture("captured output is not finite");
+                    return;
+                }
+                maxAbs=std::max(maxAbs,std::abs(plain[i]));
+                maxDiff=std::max(maxDiff,std::abs(plain[i]-replay[i]));
+            }
+            const float tolerance=std::max(1.0e-3f,maxAbs*1.0e-3f);
+            if(maxDiff>tolerance) {
+                rejectGraphCapture("output mismatch vs plain run (max "+
+                    std::to_string(maxDiff)+" > "+std::to_string(tolerance)+")");
+                return;
+            }
+            graphCaptureActive_=true;
+            std::cerr<<"[DML] graph capture replay verified (gpu_graph_id="<<graphId_<<
+                ", IoBinding in/out, max delta "<<maxDiff<<")"<<std::endl;
+        } catch(const std::exception& e) {
+            rejectGraphCapture(e.what());
+        }
+    }
 
     void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
         float& meanValue,float& maxValue) {
@@ -127,18 +223,32 @@ public:
         Ort::SessionOptions options;
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        // PERF(DML #1): restore the 3.1.12 behaviour -- memory-pattern reuse is
-        // OFF by default because enabling it measured slower on the DirectML EP.
-        // Opt in with CSASSIST_DML_MEM_PATTERN=1 for an A/B test.
+        // TAIL(3): keep the 3.1.12 default (memory pattern off). Set
+        // CSASSIST_DML_MEM_PATTERN=1 to let ORT reuse its allocation plan and
+        // compare the p95 tail: a constant ~5% of slow Runs points at the
+        // per-Run allocation, not at GPU contention.
         {
             char patternFlag[8]{};
             const DWORD patternLength=GetEnvironmentVariableA("CSASSIST_DML_MEM_PATTERN",patternFlag,8);
-            memPatternEnabled_=(patternLength==1&&patternFlag[0]=='1');
-            if(!memPatternEnabled_)options.DisableMemPattern();
+            if(!(patternLength==1&&patternFlag[0]=='1'))options.DisableMemPattern();
+            else std::cerr<<"[DML] memory pattern reuse enabled (experimental)"<<std::endl;
         }
         options.SetIntraOpNumThreads(1);
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
+        // GRAPH(2): opt-in capture. Both flags are required: capture replays a
+        // graph whose input and output addresses never move, so the plain
+        // per-Run tensor plumbing cannot be mixed with it.
+        if(!forceCpu&&envFlag("CSASSIST_DML_GRAPH")&&envFlag("CSASSIST_DML_IOBINDING")) {
+            try {
+                options.AddConfigEntry("ep.dml.enable_graph_capture","1");
+                options.AddConfigEntry("session.enable_graph_capture","1");
+                graphCaptureReady_=true;
+                std::cerr<<"[DML] graph capture requested (IoBinding in/out)"<<std::endl;
+            } catch(const std::exception& e) {
+                rejectGraphCapture(std::string("session option rejected: ")+e.what());
+            }
+        }
         if(!forceCpu) {
             if(highPriorityDmlQueue) {
                 try {
@@ -228,45 +338,16 @@ public:
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault));
         inputBuffer_.assign(static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
         preprocessPath_=preprocessBackendName();
-        provider_+=" [mem-pattern="+std::string(memPatternEnabled_?"ON":"OFF")+"]";
-        inputTensor_=Ort::Value::CreateTensor<float>(
-            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
 
         // Multiple warm-up runs absorb DirectML graph compilation and first-use
         // allocations before live frames enter the inference worker.
+        auto tensor=Ort::Value::CreateTensor<float>(
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         for(int warmup=0;warmup<5;++warmup) {
-            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
+            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
             if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
-        }
-        // NOTE: IoBinding/预绑定输出在部分 DirectML 驱动组合上会写不满输出缓冲，
-        // 表现为"推理不报错但没有任何目标"。为了不再影响可用性，默认走 3.1.12 的
-        // 普通 Session::Run；需要试验绑定路径时设 CSASSIST_DML_IOBINDING=1。
-        {
-            char bindFlag[8]{};
-            const DWORD bindLength=GetEnvironmentVariableA("CSASSIST_DML_IOBINDING",bindFlag,8);
-            const bool useBinding=bindLength==1&&bindFlag[0]=='1';
-            if(useBinding) {
-                outputShape_={1,static_cast<int64_t>(outputRows_),6};
-                outputBuffer_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
-                outputTensor_=Ort::Value::CreateTensor<float>(*memory_,outputBuffer_.data(),
-                    outputBuffer_.size(),outputShape_.data(),outputShape_.size());
-                binding_=std::make_unique<Ort::IoBinding>(*session_);
-                binding_->BindInput(inputName_.c_str(),inputTensor_);
-                binding_->BindOutput(outputName_.c_str(),outputTensor_);
-                std::cout<<"[DML] IoBinding output reuse enabled (experimental)"<<std::endl;
-            }
-        }
-        {
-            char graphFlag[8]{};
-            const DWORD graphLength=GetEnvironmentVariableA("CSASSIST_DML_GRAPH",graphFlag,8);
-            if(graphLength==1&&graphFlag[0]=='1') {
-                graphOptions_=std::make_unique<Ort::RunOptions>();
-                graphOptions_->AddConfigEntry("gpu_graph_id","1");
-                graphCapture_=true;
-                std::cout<<"[DML] graph capture requested (gpu_graph_id=1); falls back automatically if rejected"<<std::endl;
-            }
         }
     }
 
@@ -281,39 +362,31 @@ public:
         auto t0=clock::now();
         makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
         auto t1=clock::now();
+        auto tensor=Ort::Value::CreateTensor<float>(
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         std::vector<Ort::Value> outputs;
-        std::vector<YoloDetection> detections;
-        const float* values=nullptr;
-        int count=0;
-        if(binding_) {
-            if(graphCapture_&&graphOptions_) {
-                try {
-                    session_->Run(*graphOptions_,*binding_);
-                } catch(const std::exception& graphError) {
-                    graphCapture_=false;
-                    std::cerr<<"[DML] graph capture rejected: "<<graphError.what()
-                             <<" | continuing with bound IoBinding runs"<<std::endl;
-                    session_->Run(Ort::RunOptions{nullptr},*binding_);
-                }
-            } else {
-                session_->Run(Ort::RunOptions{nullptr},*binding_);
+        if(graphCaptureActive_) {
+            try {
+                outputs=runGraphCapture();
+            } catch(const std::exception& e) {
+                rejectGraphCapture(e.what());
             }
-            count=outputRows_;
-            values=outputBuffer_.data();
-        } else {
-            outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&inputTensor_,1,outNames,1);
-            if(outputs.empty()||!outputs[0].IsTensor())
-                throw std::runtime_error("YOLO returned an invalid output tensor.");
-            auto info=outputs[0].GetTensorTypeAndShapeInfo();
-            const auto shape=info.GetShape();
-            if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
-                throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
-            count=static_cast<int>(shape[1]);
-            values=outputs[0].GetTensorData<float>();
         }
+        if(outputs.empty())
+            outputs=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
         auto t2=clock::now();
+
+        std::vector<YoloDetection> detections;
+        if(outputs.empty()||!outputs[0].IsTensor())
+            throw std::runtime_error("YOLO returned an invalid output tensor.");
+        auto info=outputs[0].GetTensorTypeAndShapeInfo();
+        const auto shape=info.GetShape();
+        if(shape.size()!=3||shape[0]!=1||shape[1]<=0||shape[2]!=6)
+            throw std::runtime_error("YOLO output shape changed; expected [1,N,6].");
+        const int count=static_cast<int>(shape[1]);
+        const float* values=outputs[0].GetTensorData<float>();
         float maxAbs=0.0f;
         float outputAbsMax=0.0f;
         for(int i=0;i<count*6;++i) {
@@ -360,6 +433,28 @@ public:
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
         stats.modelInputSize=inputSize_;
+        // The first captured frame is validated against the plain result it
+        // replaces; the extra Run happens once per session, after t3, so it does
+        // not pollute the reported pre/post/inference timings.
+        if(graphCaptureReady_&&!graphCaptureChecked_&&!outputs.empty())
+            verifyGraphCapture(outputs);
+        // Guard against a replay that keeps writing a stale captured result: if
+        // the input keeps changing while a non-empty detection set repeats
+        // byte-identically for many frames, the graph is not reading the new
+        // frame and the session drops back to the plain path.
+        if(graphCaptureActive_) {
+            const double signature=static_cast<double>(topScore)*4093.0+
+                static_cast<double>(detections.size());
+            const bool inputChanged=std::fabs(stats.inputMean-graphCaptureLastMean_)>1.0e-6f;
+            if(inputChanged&&!detections.empty()&&signature==graphCaptureLastSignature_) {
+                if(++graphCaptureRepeats_>=12)
+                    rejectGraphCapture("replay output froze while the input kept changing");
+            } else {
+                graphCaptureRepeats_=0;
+            }
+            graphCaptureLastMean_=stats.inputMean;
+            graphCaptureLastSignature_=signature;
+        }
         return detections;
     }
 };
