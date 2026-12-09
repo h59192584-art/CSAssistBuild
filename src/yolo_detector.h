@@ -307,8 +307,10 @@ class YoloDetector {
                 captureInput_.Get(),&captureInputAlloc_));
             Ort::ThrowOnError(dmlApi_->CreateGPUAllocationFromD3DResource(
                 captureOutput_.Get(),&captureOutputAlloc_));
+            // ORT 1.22 rejects any other spelling with "Specified device is not
+            // supported.": the registered device name for DirectML is uppercase.
             captureMemInfo_=std::make_unique<Ort::MemoryInfo>(
-                "Dml",OrtAllocatorType::OrtDeviceAllocator,0,OrtMemTypeDefault);
+                "DML",OrtAllocatorType::OrtDeviceAllocator,0,OrtMemTypeDefault);
             captureInputValue_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
                 *captureMemInfo_,static_cast<float*>(captureInputAlloc_),inputBuffer_.size(),
                 inputShape_.data(),inputShape_.size()));
