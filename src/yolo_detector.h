@@ -236,18 +236,17 @@ public:
         options.SetIntraOpNumThreads(1);
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
-        // GRAPH(2): opt-in capture. Both flags are required: capture replays a
-        // graph whose input and output addresses never move, so the plain
-        // per-Run tensor plumbing cannot be mixed with it.
+        // GRAPH(2): opt-in capture. Measured on ORT 1.22 + DirectML: a capture
+        // session accepts the option, but with CPU-bound IoBinding the replay
+        // keeps the input snapshot taken during capture (SynchronizeBoundInputs
+        // does not refresh it) and non-binding Run returns a null output handle
+        // after the first run. Capture therefore requires device-side DML tensors
+        // for both input and output; this build only has host tensors, so the
+        // request is refused instead of freezing detections on frame 1.
         if(!forceCpu&&envFlag("CSASSIST_DML_GRAPH")&&envFlag("CSASSIST_DML_IOBINDING")) {
-            try {
-                options.AddConfigEntry("ep.dml.enable_graph_capture","1");
-                options.AddConfigEntry("session.enable_graph_capture","1");
-                graphCaptureReady_=true;
-                std::cerr<<"[DML] graph capture requested (IoBinding in/out)"<<std::endl;
-            } catch(const std::exception& e) {
-                rejectGraphCapture(std::string("session option rejected: ")+e.what());
-            }
+            std::cerr<<"[DML] graph capture refused: ORT 1.22 DirectML capture needs device-side"
+                        " input/output tensors (host IoBinding replays a frozen first frame)"
+                        "; running without capture"<<std::endl;
         }
         if(!forceCpu) {
             if(highPriorityDmlQueue) {
