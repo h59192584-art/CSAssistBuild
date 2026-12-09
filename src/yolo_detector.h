@@ -201,13 +201,31 @@ class YoloDetector {
                 std::to_string(static_cast<long long>(hr))+")");
     }
 
+    static D3D12_RESOURCE_BARRIER captureTransition(ID3D12Resource* resource,
+        D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags=D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barrier.Transition.pResource=resource;
+        barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore=before;
+        barrier.Transition.StateAfter=after;
+        return barrier;
+    }
+
     void captureUploadFrame() {
         const size_t inBytes=inputBuffer_.size()*sizeof(float);
         std::memcpy(captureUploadPtr_,inputBuffer_.data(),inBytes);
         captureUploadAlloc_->Reset();
         captureList_->Reset(captureUploadAlloc_.Get(),nullptr);
+        const D3D12_RESOURCE_BARRIER toCopy[]={captureTransition(captureInput_.Get(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST)};
+        captureList_->ResourceBarrier(1,toCopy);
         captureList_->CopyBufferRegion(captureInput_.Get(),0,captureUpload_.Get(),0,
             static_cast<UINT64>(inBytes));
+        const D3D12_RESOURCE_BARRIER toUav[]={captureTransition(captureInput_.Get(),
+            D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+        captureList_->ResourceBarrier(1,toUav);
         captureList_->Close();
         ID3D12CommandList* lists[]={captureList_.Get()};
         dmlQueue_->ExecuteCommandLists(1,lists);
@@ -217,8 +235,14 @@ class YoloDetector {
         const size_t outBytes=captureOutputHost_.size()*sizeof(float);
         captureReadbackAlloc_->Reset();
         captureList_->Reset(captureReadbackAlloc_.Get(),nullptr);
+        const D3D12_RESOURCE_BARRIER toSource[]={captureTransition(captureOutput_.Get(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)};
+        captureList_->ResourceBarrier(1,toSource);
         captureList_->CopyBufferRegion(captureReadback_.Get(),0,captureOutput_.Get(),0,
             static_cast<UINT64>(outBytes));
+        const D3D12_RESOURCE_BARRIER backToUav[]={captureTransition(captureOutput_.Get(),
+            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+        captureList_->ResourceBarrier(1,backToUav);
         captureList_->Close();
         ID3D12CommandList* lists[]={captureList_.Get()};
         dmlQueue_->ExecuteCommandLists(1,lists);
@@ -277,9 +301,14 @@ class YoloDetector {
             const size_t outBytes=captureOutputHost_.size()*sizeof(float);
             createCaptureBuffer(inBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,
                 D3D12_RESOURCE_FLAG_NONE,captureUpload_);
-            createCaptureBuffer(inBytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,
+            // The DML EP binds its buffers while they are in UAV state and never
+            // transitions externally supplied resources, so these must start (and
+            // return to) D3D12_RESOURCE_STATE_UNORDERED_ACCESS around every copy.
+            createCaptureBuffer(inBytes,D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,captureInput_);
-            createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,
+            createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,captureOutput_);
             createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_FLAG_NONE,captureReadback_);
