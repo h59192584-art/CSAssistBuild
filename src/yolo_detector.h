@@ -266,6 +266,7 @@ class YoloDetector {
 
     void captureRunOnce() {
         captureUploadFrame();
+        std::cerr<<"[DML] capture run: input uploaded"<<std::endl;
         Ort::RunOptions runOptions{nullptr};
         const std::string id=std::to_string(captureGraphId_);
         runOptions.AddConfigEntry("gpu_graph_id",id.c_str());
@@ -291,11 +292,13 @@ class YoloDetector {
             return false;
         }
         try {
+            std::cerr<<"[DML] capture step 1: provider api"<<std::endl;
             Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
                 "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi_)));
             if(!dmlApi_||!dmlApi_->CreateGPUAllocationFromD3DResource||!dmlApi_->FreeGPUAllocation)
                 throw std::runtime_error("ORT DML allocation API is unavailable");
 
+            std::cerr<<"[DML] capture step 2: sizes"<<std::endl;
             const size_t inBytes=inputBuffer_.size()*sizeof(float);
             captureOutputHost_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
             const size_t outBytes=captureOutputHost_.size()*sizeof(float);
@@ -312,9 +315,11 @@ class YoloDetector {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,captureOutput_);
             createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_FLAG_NONE,captureReadback_);
+            std::cerr<<"[DML] capture step 3: buffers created"<<std::endl;
             if(FAILED(captureUpload_->Map(0,nullptr,&captureUploadPtr_))||!captureUploadPtr_)
                 throw std::runtime_error("upload heap map failed");
 
+            std::cerr<<"[DML] capture step 4: upload mapped"<<std::endl;
             if(FAILED(d3d12Device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
                     IID_PPV_ARGS(captureUploadAlloc_.GetAddressOf())))||
                FAILED(d3d12Device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -332,14 +337,18 @@ class YoloDetector {
             captureFenceEvent_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
             if(!captureFenceEvent_)throw std::runtime_error("fence event creation failed");
 
+            std::cerr<<"[DML] capture step 5: fence ready"<<std::endl;
             Ort::ThrowOnError(dmlApi_->CreateGPUAllocationFromD3DResource(
                 captureInput_.Get(),&captureInputAlloc_));
+            std::cerr<<"[DML] capture step 6: input allocation "<<captureInputAlloc_<<std::endl;
             Ort::ThrowOnError(dmlApi_->CreateGPUAllocationFromD3DResource(
                 captureOutput_.Get(),&captureOutputAlloc_));
             // ORT 1.22 rejects any other spelling with "Specified device is not
             // supported.": the registered device name for DirectML is uppercase.
+            std::cerr<<"[DML] capture step 7: output allocation "<<captureOutputAlloc_<<std::endl;
             captureMemInfo_=std::make_unique<Ort::MemoryInfo>(
                 "DML",OrtAllocatorType::OrtDeviceAllocator,0,OrtMemTypeDefault);
+            std::cerr<<"[DML] capture step 8: meminfo ok"<<std::endl;
             captureInputValue_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
                 *captureMemInfo_,static_cast<float*>(captureInputAlloc_),inputBuffer_.size(),
                 inputShape_.data(),inputShape_.size()));
@@ -347,10 +356,12 @@ class YoloDetector {
             captureOutputValue_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
                 *captureMemInfo_,static_cast<float*>(captureOutputAlloc_),captureOutputHost_.size(),
                 captureOutputShape_.data(),captureOutputShape_.size()));
+            std::cerr<<"[DML] capture step 9: tensors created"<<std::endl;
             captureBinding_=std::make_unique<Ort::IoBinding>(*session_);
             captureBinding_->BindInput(inputName_.c_str(),*captureInputValue_);
             captureBinding_->BindOutput(outputName_.c_str(),*captureOutputValue_);
 
+            std::cerr<<"[DML] capture step 10: bound in/out"<<std::endl;
             // The first of these runs performs the capture, the rest are replays.
             for(int warmup=0;warmup<3;++warmup)captureRunOnce();
             float maxAbs=0.0f;
