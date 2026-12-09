@@ -104,7 +104,7 @@ class YoloDetector {
     bool captureActive_=false;
     int captureGraphId_=1;
     std::string captureRejectReason_;
-    std::string modelPath_;
+    std::filesystem::path modelPath_;
     int dmlDeviceId_=0;
     bool highPriorityDmlQueue_=false;
     const OrtDmlApiV1* dmlApi_=nullptr;
@@ -427,7 +427,7 @@ public:
         // queue so the frame can be fed from our own D3D12 buffers, so capture is
         // only armed when the DML1 path below succeeds; otherwise the request is
         // logged and the normal host-tensor path runs.
-        modelPath_=modelPath.string();
+        modelPath_=modelPath;
         dmlDeviceId_=dmlDeviceId;
         highPriorityDmlQueue_=highPriorityDmlQueue;
         captureRequested_=!forceCpu&&envFlag("CSASSIST_DML_GRAPH")&&envFlag("CSASSIST_DML_IOBINDING");
