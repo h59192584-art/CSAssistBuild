@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -34,13 +33,6 @@ struct OrtDmlApiV1 {
     OrtStatus* (ORT_API_CALL* SessionOptionsAppendExecutionProvider_DML1)(
         OrtSessionOptions* options, IDMLDevice* dml_device,
         ID3D12CommandQueue* command_queue);
-    // Declared in dml_provider_factory.h right after the two append calls. Needed
-    // to wrap our own ID3D12Resource as a DirectML tensor for graph capture.
-    OrtStatus* (ORT_API_CALL* CreateGPUAllocationFromD3DResource)(
-        ID3D12Resource* d3d_resource, void** dml_resource);
-    OrtStatus* (ORT_API_CALL* FreeGPUAllocation)(void* dml_resource);
-    OrtStatus* (ORT_API_CALL* GetD3D12ResourceFromAllocation)(
-        OrtAllocator* provider, void* dml_resource, ID3D12Resource** d3d_resource);
 };
 
 struct YoloDetection {
@@ -91,40 +83,23 @@ class YoloDetector {
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;
     std::string preprocessPath_="not initialized";
-    // GRAPH(1): DirectML graph capture with device-side tensors.
-    // ORT 1.22 capture is only correct when the bound input and output live in
-    // DirectML device memory: a host binding replays the frame-1 snapshot and a
-    // non-binding Run returns a null output handle after the first run. So each
-    // frame is uploaded into a D3D12 buffer, wrapped as a DML tensor, captured
-    // once through gpu_graph_id and replayed; the result is copied back through a
-    // readback heap. Because a capture-enabled session cannot fall back in place,
-    // any failure tears capture down and rebuilds a plain session.
-    bool captureRequested_=false;
-    bool captureReady_=false;
-    bool captureActive_=false;
-    int captureGraphId_=1;
-    std::string captureRejectReason_;
-    std::filesystem::path modelPath_;
-    int dmlDeviceId_=0;
-    bool highPriorityDmlQueue_=false;
-    const OrtDmlApiV1* dmlApi_=nullptr;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> captureUploadAlloc_,captureReadbackAlloc_;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> captureList_;
-    Microsoft::WRL::ComPtr<ID3D12Fence> captureFence_;
-    HANDLE captureFenceEvent_=nullptr;
-    UINT64 captureFenceValue_=0;
-    Microsoft::WRL::ComPtr<ID3D12Resource> captureUpload_,captureInput_,captureOutput_,captureReadback_;
-    void* captureUploadPtr_=nullptr;
-    void* captureInputAlloc_=nullptr;
-    void* captureOutputAlloc_=nullptr;
-    std::unique_ptr<Ort::MemoryInfo> captureMemInfo_;
-    std::unique_ptr<Ort::IoBinding> captureBinding_;
-    std::unique_ptr<Ort::Value> captureInputValue_,captureOutputValue_;
-    std::array<int64_t,3> captureOutputShape_{1,0,6};
-    std::vector<float> captureOutputHost_;
-    float captureLastInputMean_=-1.0f;
-    double captureLastSignature_=-1.0;
-    int captureStaleRepeats_=0;
+    // GRAPH(1): DirectML graph capture. CSASSIST_DML_GRAPH=1 with
+    // CSASSIST_DML_IOBINDING=1 (set by the desktop switch "DirectML 图捕获")
+    // asks the DML EP to record the whole graph once and replay it, which removes
+    // the per-node dispatch cost. Capture needs fixed tensor addresses, so the
+    // session is driven through IoBinding with pre-allocated input/output tensors.
+    // Any rejection (driver, EP or output mismatch) falls back to a plain Run.
+    bool graphCaptureReady_=false;
+    bool graphCaptureActive_=false;
+    bool graphCaptureChecked_=false;
+    int graphId_=1;
+    std::unique_ptr<Ort::IoBinding> ioBinding_;
+    std::unique_ptr<Ort::Value> boundInput_;
+    std::unique_ptr<Ort::Value> boundOutput_;
+    std::vector<float> boundOutputValues_;
+    float graphCaptureLastMean_=-1.0f;
+    double graphCaptureLastSignature_=-1.0;
+    int graphCaptureRepeats_=0;
 
     static bool envFlag(const char* name) {
         char value[8]{};
@@ -132,294 +107,90 @@ class YoloDetector {
         return length==1&&value[0]=='1';
     }
 
-    void failCapture(const std::string& reason) {
-        captureRejectReason_=reason;
-        captureReady_=false;
-        captureActive_=false;
-        teardownCapture();
+    void rejectGraphCapture(const std::string& reason) {
+        graphCaptureReady_=false;
+        graphCaptureActive_=false;
+        ioBinding_.reset();
+        boundInput_.reset();
+        boundOutput_.reset();
         std::cerr<<"[DML] graph capture rejected: "<<reason<<std::endl;
     }
 
-    void teardownCapture() {
-        if(captureUploadPtr_&&captureUpload_) {
-            D3D12_RANGE written{0,0};
-            captureUpload_->Unmap(0,&written);
-            captureUploadPtr_=nullptr;
-        }
-        captureBinding_.reset();
-        captureInputValue_.reset();
-        captureOutputValue_.reset();
-        if(dmlApi_&&dmlApi_->FreeGPUAllocation) {
-            if(captureInputAlloc_) {
-                dmlApi_->FreeGPUAllocation(captureInputAlloc_);
-                captureInputAlloc_=nullptr;
-            }
-            if(captureOutputAlloc_) {
-                dmlApi_->FreeGPUAllocation(captureOutputAlloc_);
-                captureOutputAlloc_=nullptr;
-            }
-        }
-        captureUpload_.Reset();
-        captureInput_.Reset();
-        captureOutput_.Reset();
-        captureReadback_.Reset();
-        captureList_.Reset();
-        captureUploadAlloc_.Reset();
-        captureReadbackAlloc_.Reset();
-        captureFence_.Reset();
-        if(captureFenceEvent_) {
-            CloseHandle(captureFenceEvent_);
-            captureFenceEvent_=nullptr;
-        }
-        captureFenceValue_=0;
-        captureOutputHost_.clear();
-    }
-
-    void createCaptureBuffer(size_t bytes,D3D12_HEAP_TYPE heap,D3D12_RESOURCE_STATES state,
-        D3D12_RESOURCE_FLAGS flags,Microsoft::WRL::ComPtr<ID3D12Resource>& target) {
-        D3D12_HEAP_PROPERTIES props{};
-        props.Type=heap;
-        props.CPUPageProperty=D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        props.MemoryPoolPreference=D3D12_MEMORY_POOL_UNKNOWN;
-        props.CreationNodeMask=1;
-        props.VisibleNodeMask=1;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width=bytes;
-        desc.Height=1;
-        desc.DepthOrArraySize=1;
-        desc.MipLevels=1;
-        desc.Format=DXGI_FORMAT_UNKNOWN;
-        desc.SampleDesc.Count=1;
-        desc.SampleDesc.Quality=0;
-        desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        desc.Flags=flags;
-        const HRESULT hr=d3d12Device_->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,
-            &desc,state,nullptr,IID_PPV_ARGS(target.ReleaseAndGetAddressOf()));
-        if(FAILED(hr))
-            throw std::runtime_error("CreateCommittedResource failed (hr="+
-                std::to_string(static_cast<long long>(hr))+")");
-    }
-
-    static D3D12_RESOURCE_BARRIER captureTransition(ID3D12Resource* resource,
-        D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Flags=D3D12_RESOURCE_BARRIER_FLAG_NONE;
-        barrier.Transition.pResource=resource;
-        barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore=before;
-        barrier.Transition.StateAfter=after;
-        return barrier;
-    }
-
-    void captureUploadFrame() {
-        const size_t inBytes=inputBuffer_.size()*sizeof(float);
-        std::memcpy(captureUploadPtr_,inputBuffer_.data(),inBytes);
-        captureUploadAlloc_->Reset();
-        captureList_->Reset(captureUploadAlloc_.Get(),nullptr);
-        const D3D12_RESOURCE_BARRIER toCopy[]={captureTransition(captureInput_.Get(),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST)};
-        captureList_->ResourceBarrier(1,toCopy);
-        captureList_->CopyBufferRegion(captureInput_.Get(),0,captureUpload_.Get(),0,
-            static_cast<UINT64>(inBytes));
-        const D3D12_RESOURCE_BARRIER toUav[]={captureTransition(captureInput_.Get(),
-            D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-        captureList_->ResourceBarrier(1,toUav);
-        captureList_->Close();
-        ID3D12CommandList* lists[]={captureList_.Get()};
-        dmlQueue_->ExecuteCommandLists(1,lists);
-    }
-
-    void captureReadbackOutput() {
-        const size_t outBytes=captureOutputHost_.size()*sizeof(float);
-        captureReadbackAlloc_->Reset();
-        captureList_->Reset(captureReadbackAlloc_.Get(),nullptr);
-        const D3D12_RESOURCE_BARRIER toSource[]={captureTransition(captureOutput_.Get(),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)};
-        captureList_->ResourceBarrier(1,toSource);
-        captureList_->CopyBufferRegion(captureReadback_.Get(),0,captureOutput_.Get(),0,
-            static_cast<UINT64>(outBytes));
-        const D3D12_RESOURCE_BARRIER backToUav[]={captureTransition(captureOutput_.Get(),
-            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-        captureList_->ResourceBarrier(1,backToUav);
-        captureList_->Close();
-        ID3D12CommandList* lists[]={captureList_.Get()};
-        dmlQueue_->ExecuteCommandLists(1,lists);
-        ++captureFenceValue_;
-        if(FAILED(dmlQueue_->Signal(captureFence_.Get(),captureFenceValue_)))
-            throw std::runtime_error("fence signal failed");
-        if(captureFence_->GetCompletedValue()<captureFenceValue_) {
-            if(FAILED(captureFence_->SetEventOnCompletion(captureFenceValue_,captureFenceEvent_)))
-                throw std::runtime_error("fence wait registration failed");
-            if(WaitForSingleObject(captureFenceEvent_,5000)!=WAIT_OBJECT_0)
-                throw std::runtime_error("readback wait timed out");
-        }
-        void* mapped=nullptr;
-        const D3D12_RANGE readRange{0,outBytes};
-        if(FAILED(captureReadback_->Map(0,&readRange,&mapped))||!mapped)
-            throw std::runtime_error("readback map failed");
-        std::memcpy(captureOutputHost_.data(),mapped,outBytes);
-        const D3D12_RANGE written{0,0};
-        captureReadback_->Unmap(0,&written);
-    }
-
-    void captureRunOnce() {
-        captureUploadFrame();
-        std::cerr<<"[DML] capture run: input uploaded"<<std::endl;
-        Ort::RunOptions runOptions{nullptr};
-        const std::string id=std::to_string(captureGraphId_);
-        runOptions.AddConfigEntry("gpu_graph_id",id.c_str());
-        // Capture happens on the first call; later calls replay the same graph on
-        // the same device buffers, so only the upload copy feeds new frames.
-        session_->Run(runOptions,*captureBinding_);
-        captureReadbackOutput();
-    }
-
-    std::vector<Ort::Value> captureInferOutputs() {
-        captureRunOnce();
-        std::vector<Ort::Value> outputs;
-        outputs.push_back(Ort::Value::CreateTensor<float>(*memory_,
-            captureOutputHost_.data(),captureOutputHost_.size(),
-            captureOutputShape_.data(),captureOutputShape_.size()));
-        return outputs;
-    }
-
-    bool initDeviceCapture(int dmlDeviceId) {
-        captureRejectReason_.clear();
-        if(!d3d12Device_||!dmlDevice_||!dmlQueue_) {
-            captureRejectReason_="DML1 device or command queue unavailable";
-            return false;
-        }
+    bool setupGraphCaptureBinding() {
         try {
-            std::cerr<<"[DML] capture step 1: provider api"<<std::endl;
-            Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
-                "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi_)));
-            if(!dmlApi_||!dmlApi_->CreateGPUAllocationFromD3DResource||!dmlApi_->FreeGPUAllocation)
-                throw std::runtime_error("ORT DML allocation API is unavailable");
-
-            std::cerr<<"[DML] capture step 2: sizes"<<std::endl;
-            const size_t inBytes=inputBuffer_.size()*sizeof(float);
-            captureOutputHost_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
-            const size_t outBytes=captureOutputHost_.size()*sizeof(float);
-            createCaptureBuffer(inBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,
-                D3D12_RESOURCE_FLAG_NONE,captureUpload_);
-            // The DML EP binds its buffers while they are in UAV state and never
-            // transitions externally supplied resources, so these must start (and
-            // return to) D3D12_RESOURCE_STATE_UNORDERED_ACCESS around every copy.
-            createCaptureBuffer(inBytes,D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,captureInput_);
-            createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,captureOutput_);
-            createCaptureBuffer(outBytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_FLAG_NONE,captureReadback_);
-            std::cerr<<"[DML] capture step 3: buffers created"<<std::endl;
-            if(FAILED(captureUpload_->Map(0,nullptr,&captureUploadPtr_))||!captureUploadPtr_)
-                throw std::runtime_error("upload heap map failed");
-
-            std::cerr<<"[DML] capture step 4: upload mapped"<<std::endl;
-            if(FAILED(d3d12Device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                    IID_PPV_ARGS(captureUploadAlloc_.GetAddressOf())))||
-               FAILED(d3d12Device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                    IID_PPV_ARGS(captureReadbackAlloc_.GetAddressOf()))))
-                throw std::runtime_error("command allocator creation failed");
-            if(FAILED(d3d12Device_->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                    captureUploadAlloc_.Get(),nullptr,
-                    IID_PPV_ARGS(captureList_.GetAddressOf()))))
-                throw std::runtime_error("command list creation failed");
-            if(FAILED(captureList_->Close()))
-                throw std::runtime_error("command list close failed");
-            if(FAILED(d3d12Device_->CreateFence(0,D3D12_FENCE_FLAG_NONE,
-                    IID_PPV_ARGS(captureFence_.GetAddressOf()))))
-                throw std::runtime_error("fence creation failed");
-            captureFenceEvent_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-            if(!captureFenceEvent_)throw std::runtime_error("fence event creation failed");
-
-            std::cerr<<"[DML] capture step 5: fence ready"<<std::endl;
-            Ort::ThrowOnError(dmlApi_->CreateGPUAllocationFromD3DResource(
-                captureInput_.Get(),&captureInputAlloc_));
-            std::cerr<<"[DML] capture step 6: input allocation "<<captureInputAlloc_<<std::endl;
-            Ort::ThrowOnError(dmlApi_->CreateGPUAllocationFromD3DResource(
-                captureOutput_.Get(),&captureOutputAlloc_));
-            // ORT 1.22 rejects any other spelling with "Specified device is not
-            // supported.": the registered device name for DirectML is uppercase.
-            std::cerr<<"[DML] capture step 7: output allocation "<<captureOutputAlloc_<<std::endl;
-            captureMemInfo_=std::make_unique<Ort::MemoryInfo>(
-                "DML",OrtAllocatorType::OrtDeviceAllocator,0,OrtMemTypeDefault);
-            std::cerr<<"[DML] capture step 8: meminfo ok"<<std::endl;
-            captureInputValue_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
-                *captureMemInfo_,static_cast<float*>(captureInputAlloc_),inputBuffer_.size(),
+            ioBinding_=std::make_unique<Ort::IoBinding>(*session_);
+            boundInput_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *memory_,inputBuffer_.data(),inputBuffer_.size(),
                 inputShape_.data(),inputShape_.size()));
-            captureOutputShape_={1,static_cast<int64_t>(outputRows_),6};
-            captureOutputValue_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
-                *captureMemInfo_,static_cast<float*>(captureOutputAlloc_),captureOutputHost_.size(),
-                captureOutputShape_.data(),captureOutputShape_.size()));
-            std::cerr<<"[DML] capture step 9: tensors created"<<std::endl;
-            captureBinding_=std::make_unique<Ort::IoBinding>(*session_);
-            captureBinding_->BindInput(inputName_.c_str(),*captureInputValue_);
-            captureBinding_->BindOutput(outputName_.c_str(),*captureOutputValue_);
-
-            std::cerr<<"[DML] capture step 10: bound in/out"<<std::endl;
-            // The first of these runs performs the capture, the rest are replays.
-            for(int warmup=0;warmup<3;++warmup)captureRunOnce();
-            float maxAbs=0.0f;
-            for(const float value:captureOutputHost_) {
-                if(!std::isfinite(value))
-                    throw std::runtime_error("captured output is not finite");
-                maxAbs=std::max(maxAbs,std::abs(value));
-            }
-            if(maxAbs<=0.0f)throw std::runtime_error("captured output is all zeros");
-            captureActive_=true;
-            std::cerr<<"[DML] graph capture active (device tensors, DML1 adapter "
-                     <<dmlDeviceId<<", gpu_graph_id="<<captureGraphId_
-                     <<", output abs max "<<maxAbs<<")"<<std::endl;
+            boundOutputValues_.assign(static_cast<size_t>(outputRows_)*6,0.0f);
+            const std::array<int64_t,3> outputShape{
+                1,static_cast<int64_t>(outputRows_),6};
+            boundOutput_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+                *memory_,boundOutputValues_.data(),boundOutputValues_.size(),
+                outputShape.data(),outputShape.size()));
+            ioBinding_->BindInput(inputName_.c_str(),*boundInput_);
+            ioBinding_->BindOutput(outputName_.c_str(),*boundOutput_);
             return true;
         } catch(const std::exception& e) {
-            failCapture(e.what());
+            rejectGraphCapture(std::string("io binding setup failed: ")+e.what());
             return false;
         }
     }
 
-    void rebuildSessionWithoutCapture() {
-        Ort::SessionOptions options;
-        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-        if(!envFlag("CSASSIST_DML_MEM_PATTERN"))options.DisableMemPattern();
-        options.SetIntraOpNumThreads(1);
-        options.SetInterOpNumThreads(1);
-        options.SetLogSeverityLevel(3);
-        bool usedDml1=false;
-        if(highPriorityDmlQueue_&&dmlDevice_&&dmlQueue_) {
-            try {
-                const OrtDmlApiV1* dmlApi=nullptr;
-                Ort::ThrowOnError(Ort::GetApi().GetExecutionProviderApi(
-                    "DML",ORT_API_VERSION,reinterpret_cast<const void**>(&dmlApi)));
-                if(!dmlApi||!dmlApi->SessionOptionsAppendExecutionProvider_DML1)
-                    throw std::runtime_error("DML1 API unavailable");
-                Ort::ThrowOnError(dmlApi->SessionOptionsAppendExecutionProvider_DML1(
-                    options,dmlDevice_.Get(),dmlQueue_.Get()));
-                usedDml1=true;
-            } catch(const std::exception&) {
-                usedDml1=false;
+    std::vector<Ort::Value> runGraphCapture() {
+        Ort::RunOptions runOptions{nullptr};
+        const std::string id=std::to_string(graphId_);
+        runOptions.AddConfigEntry("gpu_graph_id",id.c_str());
+        session_->Run(runOptions,*ioBinding_);
+        return ioBinding_->GetOutputValues();
+    }
+
+    // Capture is only trusted after the captured graph reproduces the plain Run
+    // output on the same frame. A stale address or a silently dropped copy shows
+    // up here as a large delta and downgrades the session to the normal path.
+    void verifyGraphCapture(const std::vector<Ort::Value>& reference) {
+        graphCaptureChecked_=true;
+        if(reference.empty()||!reference[0].IsTensor()) {
+            rejectGraphCapture("plain reference is not a tensor");
+            return;
+        }
+        if(!setupGraphCaptureBinding())return;
+        try {
+            auto captured=runGraphCapture();
+            if(captured.empty()||!captured[0].IsTensor()) {
+                rejectGraphCapture("captured run returned no tensor");
+                return;
             }
+            const auto shape=captured[0].GetTensorTypeAndShapeInfo().GetShape();
+            if(shape.size()!=3||shape[0]!=1||shape[1]!=static_cast<int64_t>(outputRows_)||
+               shape[2]!=6) {
+                rejectGraphCapture("captured output shape changed");
+                return;
+            }
+            const float* plain=reference[0].GetTensorData<float>();
+            const float* replay=captured[0].GetTensorData<float>();
+            const size_t count=static_cast<size_t>(outputRows_)*6;
+            float maxAbs=0.0f,maxDiff=0.0f;
+            for(size_t i=0;i<count;++i) {
+                if(!std::isfinite(replay[i])) {
+                    rejectGraphCapture("captured output is not finite");
+                    return;
+                }
+                maxAbs=std::max(maxAbs,std::abs(plain[i]));
+                maxDiff=std::max(maxDiff,std::abs(plain[i]-replay[i]));
+            }
+            const float tolerance=std::max(1.0e-3f,maxAbs*1.0e-3f);
+            if(maxDiff>tolerance) {
+                rejectGraphCapture("output mismatch vs plain run (max "+
+                    std::to_string(maxDiff)+" > "+std::to_string(tolerance)+")");
+                return;
+            }
+            graphCaptureActive_=true;
+            std::cerr<<"[DML] graph capture replay verified (gpu_graph_id="<<graphId_<<
+                ", IoBinding in/out, max delta "<<maxDiff<<")"<<std::endl;
+        } catch(const std::exception& e) {
+            rejectGraphCapture(e.what());
         }
-        if(!usedDml1)
-            Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId_));
-        session_.reset();
-        session_=std::make_unique<Ort::Session>(*env_,modelPath_.c_str(),options);
-        provider_="DirectML without graph capture (DXGI adapter "+
-            std::to_string(dmlDeviceId_)+(usedDml1?", DML1 queue":"")+")";
-        auto tensor=Ort::Value::CreateTensor<float>(*memory_,inputBuffer_.data(),
-            inputBuffer_.size(),inputShape_.data(),inputShape_.size());
-        const char* inNames[]={inputName_.c_str()};
-        const char* outNames[]={outputName_.c_str()};
-        for(int warmup=0;warmup<5;++warmup) {
-            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
-            if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
-        }
-        std::cerr<<"[DML] session rebuilt without graph capture"<<std::endl;
     }
 
     void makeInput(const std::vector<uint8_t>& bgra,int width,int height,
@@ -465,18 +236,22 @@ public:
         options.SetIntraOpNumThreads(1);
         options.SetInterOpNumThreads(1);
         options.SetLogSeverityLevel(3);
-        // GRAPH(2): opt-in capture. A capture session needs the DML1 device and
-        // queue so the frame can be fed from our own D3D12 buffers, so capture is
-        // only armed when the DML1 path below succeeds; otherwise the request is
-        // logged and the normal host-tensor path runs.
-        modelPath_=modelPath;
-        dmlDeviceId_=dmlDeviceId;
-        highPriorityDmlQueue_=highPriorityDmlQueue;
-        captureRequested_=!forceCpu&&envFlag("CSASSIST_DML_GRAPH")&&envFlag("CSASSIST_DML_IOBINDING");
-        if(captureRequested_)
-            std::cerr<<"[DML] graph capture requested (device tensors, DML1 queue)"<<std::endl;
+        // GRAPH(2): opt-in capture. Measured on ORT 1.22 + DirectML: a capture
+        // session accepts the option, but with CPU-bound IoBinding the replay
+        // keeps the input snapshot taken during capture (SynchronizeBoundInputs
+        // does not refresh it) and non-binding Run returns a null output handle
+        // after the first run. Capture therefore requires device-side DML tensors
+        // for both input and output; this build only has host tensors, so the
+        // request is refused instead of freezing detections on frame 1.
+        if(!forceCpu&&envFlag("CSASSIST_DML_GRAPH")&&envFlag("CSASSIST_DML_IOBINDING")) {
+            std::cerr<<"[DML] graph capture refused: ORT 1.22 DirectML capture cannot be used"
+                        " from this build. Host IoBinding replays the frame-1 snapshot, and"
+                        " wrapping our own D3D12 buffers as DML tensors faults inside"
+                        " onnxruntime.dll during the captured Run. Running without capture."
+                     <<std::endl;
+        }
         if(!forceCpu) {
-            if(highPriorityDmlQueue||captureRequested_) {
+            if(highPriorityDmlQueue) {
                 try {
                     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
                     HRESULT hr=CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
@@ -496,15 +271,12 @@ public:
 
                     D3D12_COMMAND_QUEUE_DESC queueDesc{};
                     queueDesc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
-                    // Capture only needs our own queue; keep NORMAL unless the
-                    // user explicitly asked for the high-priority DML1 queue.
-                    queueDesc.Priority=highPriorityDmlQueue?D3D12_COMMAND_QUEUE_PRIORITY_HIGH:
-                        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+                    queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
                     queueDesc.Flags=D3D12_COMMAND_QUEUE_FLAG_NONE;
                     queueDesc.NodeMask=0;
                     hr=d3d12Device_->CreateCommandQueue(
                         &queueDesc,IID_PPV_ARGS(dmlQueue_.GetAddressOf()));
-                    std::string queuePriority=highPriorityDmlQueue?"HIGH":"NORMAL";
+                    std::string queuePriority="HIGH";
                     if(FAILED(hr)) {
                         dmlQueue_.Reset();
                         queueDesc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
@@ -523,19 +295,10 @@ public:
                         options,dmlDevice_.Get(),dmlQueue_.Get()));
                     provider_="DirectML DML1 (DXGI adapter "+std::to_string(dmlDeviceId)+
                         ", compute queue "+queuePriority+")";
-                    if(captureRequested_) {
-                        options.AddConfigEntry("ep.dml.enable_graph_capture","1");
-                        captureReady_=true;
-                        std::cerr<<"[DML] capture session option set on the DML1 device"
-                                 <<std::endl;
-                    }
                 } catch(const std::exception& e) {
                     dmlQueue_.Reset();
                     dmlDevice_.Reset();
                     d3d12Device_.Reset();
-                    if(captureRequested_)
-                        std::cerr<<"[DML] graph capture rejected: DML1 device unavailable ("
-                                 <<e.what()<<")"<<std::endl;
                     Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_DML(options,dmlDeviceId));
                     provider_="DirectML legacy fallback (DML1 unavailable: "+
                         std::string(e.what())+")";
@@ -552,12 +315,14 @@ public:
         } catch(const std::exception& e) {
             // GRAPH(3): the DML EP validates capture support while the session is
             // created, before any frame runs, so a model with even one CPU-fallback
-            // node would abort the whole core. Rebuild without capture and keep the
-            // normal inference path alive.
-            if(!captureReady_)throw;
-            captureReady_=false;
-            captureActive_=false;
-            teardownCapture();
+            // node aborts the whole core. Rebuild the options without capture and
+            // keep the normal inference path alive.
+            if(!graphCaptureReady_)throw;
+            graphCaptureReady_=false;
+            graphCaptureActive_=false;
+            ioBinding_.reset();
+            boundInput_.reset();
+            boundOutput_.reset();
             std::cerr<<"[DML] graph capture rejected: "<<e.what()
                      <<" (the DML EP requires every node to be assigned to it; a model with"
                       " CPU-fallback nodes cannot be captured. The e2e head usually keeps one"
@@ -625,27 +390,14 @@ public:
         preprocessPath_=preprocessBackendName();
 
         // Multiple warm-up runs absorb DirectML graph compilation and first-use
-        // allocations before live frames enter the inference worker. A capture
-        // session must not see a non-binding Run (it returns a null output handle
-        // from the second call on), so capture warms up through the D3D12 path.
-        if(captureReady_) {
-            if(!initDeviceCapture(dmlDeviceId)) {
-                std::cerr<<"[DML] graph capture disabled for this session; rebuilding the"
-                            " session without capture"<<std::endl;
-                captureReady_=false;
-                rebuildSessionWithoutCapture();
-            }
-        }
-        if(!captureActive_) {
-            auto tensor=Ort::Value::CreateTensor<float>(
-                *memory_,inputBuffer_.data(),inputBuffer_.size(),
-                inputShape_.data(),inputShape_.size());
-            const char* inNames[]={inputName_.c_str()};
-            const char* outNames[]={outputName_.c_str()};
-            for(int warmup=0;warmup<5;++warmup) {
-                auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
-                if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
-            }
+        // allocations before live frames enter the inference worker.
+        auto tensor=Ort::Value::CreateTensor<float>(
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
+        const char* inNames[]={inputName_.c_str()};
+        const char* outNames[]={outputName_.c_str()};
+        for(int warmup=0;warmup<5;++warmup) {
+            auto output=session_->Run(Ort::RunOptions{nullptr},inNames,&tensor,1,outNames,1);
+            if(output.empty())throw std::runtime_error("Model warm-up returned no output.");
         }
     }
 
@@ -665,19 +417,11 @@ public:
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         std::vector<Ort::Value> outputs;
-        if(captureActive_) {
+        if(graphCaptureActive_) {
             try {
-                outputs=captureInferOutputs();
+                outputs=runGraphCapture();
             } catch(const std::exception& e) {
-                // A capture session cannot fall back in place: a non-binding Run
-                // returns a null output handle. Rebuild the session without
-                // capture and report the reason once.
-                captureReady_=false;
-                captureActive_=false;
-                teardownCapture();
-                std::cerr<<"[DML] graph capture failed at runtime: "<<e.what()
-                         <<"; rebuilding the session without capture"<<std::endl;
-                rebuildSessionWithoutCapture();
+                rejectGraphCapture(e.what());
             }
         }
         if(outputs.empty())
@@ -739,29 +483,27 @@ public:
         stats.topScore=topScore;
         stats.detectionCount=static_cast<int>(detections.size());
         stats.modelInputSize=inputSize_;
+        // The first captured frame is validated against the plain result it
+        // replaces; the extra Run happens once per session, after t3, so it does
+        // not pollute the reported pre/post/inference timings.
+        if(graphCaptureReady_&&!graphCaptureChecked_&&!outputs.empty())
+            verifyGraphCapture(outputs);
         // Guard against a replay that keeps writing a stale captured result: if
-        // the device upload is not reaching the graph, the input mean keeps
-        // changing while a non-empty detection set repeats identically for many
-        // frames. That tears capture down and rebuilds a plain session.
-        if(captureActive_) {
+        // the input keeps changing while a non-empty detection set repeats
+        // byte-identically for many frames, the graph is not reading the new
+        // frame and the session drops back to the plain path.
+        if(graphCaptureActive_) {
             const double signature=static_cast<double>(topScore)*4093.0+
                 static_cast<double>(detections.size());
-            const bool inputChanged=std::fabs(stats.inputMean-captureLastInputMean_)>1.0e-6f;
-            if(inputChanged&&!detections.empty()&&signature==captureLastSignature_) {
-                if(++captureStaleRepeats_>=12) {
-                    captureActive_=false;
-                    captureReady_=false;
-                    teardownCapture();
-                    std::cerr<<"[DML] graph capture rejected: replay output froze while the"
-                                " input kept changing; rebuilding the session without capture"
-                             <<std::endl;
-                    rebuildSessionWithoutCapture();
-                }
+            const bool inputChanged=std::fabs(stats.inputMean-graphCaptureLastMean_)>1.0e-6f;
+            if(inputChanged&&!detections.empty()&&signature==graphCaptureLastSignature_) {
+                if(++graphCaptureRepeats_>=12)
+                    rejectGraphCapture("replay output froze while the input kept changing");
             } else {
-                captureStaleRepeats_=0;
+                graphCaptureRepeats_=0;
             }
-            captureLastInputMean_=stats.inputMean;
-            captureLastSignature_=signature;
+            graphCaptureLastMean_=stats.inputMean;
+            graphCaptureLastSignature_=signature;
         }
         return detections;
     }
