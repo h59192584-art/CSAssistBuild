@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <cstdlib>
 #include <avrt.h>
 #pragma comment(lib,"avrt.lib")
 #include "pid_udp.h"
@@ -498,6 +499,15 @@ class Engine {
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
+// AIM-RADIUS / TRIGGER: features added on top of v10.
+std::atomic<int> aimRadiusPx{0};                       // 0 = unlimited, 416-space pixels
+std::atomic<int> triggerHotkeyVk{0};
+std::atomic<int> triggerHotkeyMods{0};
+std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
+std::atomic<bool> triggerFeatureEnabled{false};
+std::atomic<double> triggerZoneRatio{0.35};
+std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
+std::atomic<uint64_t> triggerFireCount{0};
     std::atomic<bool> assistHotkeyResetPending{false};
     std::atomic<uint64_t> assistHotkeyDownAtMs{0};
     std::atomic<bool> assistFirstOutputPending{false};
@@ -1269,6 +1279,7 @@ class Engine {
                 std::optional<std::pair<double,double>> previewAim;
                 int aimClass=-1;
                 double aimErrorX=0.0,aimErrorY=0.0;
+    double aimBoxW=0.0,aimBoxH=0.0;
                 float aimConfidence=-1.0f;
                 int bestPriority=std::numeric_limits<int>::max();
                 double bestMetric=std::numeric_limits<double>::infinity();
@@ -1303,6 +1314,12 @@ class Engine {
                         const double mx=sameLockedClass?centerX-previousX:dx;
                         const double my=sameLockedClass?targetY-previousY:dy;
                         const double metric=mx*mx+my*my;
+                        // AIM-RADIUS: while the assist key is held, only targets inside
+                        // the configured radius around the reticle stay eligible.
+                        const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
+                        if(radiusLimit>0&&
+                           assistHotkeyDown.load(std::memory_order_relaxed)&&
+                           metric>static_cast<double>(radiusLimit)*radiusLimit)continue;
                         const bool betterPriority=priority<bestPriority;
                         const bool betterSamePriority=priority==bestPriority&&metric<bestMetric-1e-9;
                         const bool tied=priority==bestPriority&&std::abs(metric-bestMetric)<=1e-9;
@@ -1313,6 +1330,8 @@ class Engine {
                             aimClass=det.classId;
                             aimErrorX=dx;
                             aimErrorY=dy;
+                            aimBoxW=boxW;
+                            aimBoxH=boxH;
                             previewAim=std::make_pair(centerX,targetY);
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
@@ -1444,6 +1463,21 @@ class Engine {
                         lastPidTargetX=targetX;
                         lastPidTargetY=targetY;
                         hasLastPidTarget=true;
+                        // TRIGGER: only while the dedicated hotkey is held, and only
+                        // when the reticle sits inside the configured box zone.
+                        if(triggerArmed.load(std::memory_order_relaxed)&&
+                           triggerFeatureEnabled.load(std::memory_order_relaxed)) {
+                            const double zone=triggerZoneRatio.load(std::memory_order_relaxed);
+                            const double halfW=aimBoxW*zone*0.5,halfH=aimBoxH*zone*0.5;
+                            if(std::abs(aimErrorX)<=halfW&&std::abs(aimErrorY)<=halfH) {
+                                controlSender->requestTrigger(observationNow);
+                                triggerFireCount.fetch_add(1,std::memory_order_relaxed);
+                            } else {
+                                controlSender->cancelTrigger();
+                            }
+                        } else {
+                            controlSender->cancelTrigger();
+                        }
                         // A release may arrive while this frame is being prepared.
                         // Recheck the atomic gate immediately before enqueueing output.
                         observationFresh=isObservationFresh();
@@ -2397,6 +2431,9 @@ public:
             runtimePidSettings=settings;
         }
         controlSender=std::make_unique<UdpPidSender>(ip,port,settings);
+            controlSender->configureTrigger(triggerFeatureEnabled.load(),
+                triggerZoneRatio.load(),triggerDelayMs.load(),triggerHoldMs.load(),
+                triggerCooldownMs.load());
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[CONTROL] UDP configured: GLOBAL HOTKEY | destination="<<ip<<":"<<port
                  <<" | max-step="<<(settings.maxMove>0?std::to_string(settings.maxMove):"UNLIMITED")
@@ -2410,6 +2447,9 @@ public:
             runtimePidSettings=settings;
         }
         controlSender=std::make_unique<UdpPidSender>(comPort,baud,settings,pidRateHz,maskEnabled);
+            controlSender->configureTrigger(triggerFeatureEnabled.load(),
+                triggerZoneRatio.load(),triggerDelayMs.load(),triggerHoldMs.load(),
+                triggerCooldownMs.load());
         assistConfigured.store(true,std::memory_order_relaxed);
         std::cout<<"[OUTPUT] MAKCU direct serial connected"
                  <<" | COM="<<comPort
@@ -2500,6 +2540,11 @@ public:
                classHotkeyModifiers[i].load(std::memory_order_acquire)==modifiers) {
                 runtimeClassEnabledMask.fetch_xor(1u<<i,std::memory_order_acq_rel);
                 classHotkeyToggleCount.fetch_add(1,std::memory_order_relaxed);
+                // The desktop turns these lines into a distinct tone and an overlay
+                // label, so a toggle is identifiable while the game is focused.
+                const bool classOn=
+                    (runtimeClassEnabledMask.load(std::memory_order_acquire)&(1u<<i))!=0;
+                std::cout<<"[TOGGLE] class"<<i<<"="<<(classOn?1:0)<<std::endl;
                 return true;
             }
         }
@@ -2969,6 +3014,8 @@ public:
                 <<" | AssistConfigured="<<(assistConfigured.load()?1:0)
                 <<" | ClassEnabledMask="<<runtimeClassEnabledMask.load(std::memory_order_relaxed)
                 <<" | ClassHotkeyToggleCount="<<classHotkeyToggleCount.load(std::memory_order_relaxed)
+    <<" | TriggerFires="<<triggerFireCount.load(std::memory_order_relaxed)
+    <<" | AimRadiusPx="<<aimRadiusPx.load(std::memory_order_relaxed)
                 <<" | ClassHotkeysConfigured="<<([&](){uint64_t n=0;for(const auto& k:classHotkeyVirtualKeys)if(k.load(std::memory_order_relaxed))++n;return n;})()
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
                 <<" | HotkeyToFirstOutputMs="<<assistHotkeyToFirstOutputMs.load()
@@ -3486,6 +3533,7 @@ void mouseHotkeyPollerMain() {
     bool lastDown=false;
     std::array<bool,7> lastClassDown{};
     bool lastCrosshairSampleDown=false;
+    bool lastTriggerHotkeyDown=false;
     int lastCrosshairSampleVk=-1,lastCrosshairSampleModifiers=-1;
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
         if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)&&isMouseHotkey()) {
@@ -3514,6 +3562,17 @@ void mouseHotkeyPollerMain() {
                 (GetAsyncKeyState(sampleVk)&0x8000)!=0;
             if(sampleComboDown&&!lastCrosshairSampleDown)engine->requestCrosshairSample();
             lastCrosshairSampleDown=sampleComboDown;
+            {
+                const int triggerVk=triggerHotkeyVk.load(std::memory_order_relaxed);
+                const int triggerMods=triggerHotkeyMods.load(std::memory_order_relaxed);
+                const bool triggerCombo=triggerVk>0&&currentModifiers==triggerMods&&
+                    (GetAsyncKeyState(triggerVk)&0x8000)!=0;
+                if(triggerCombo!=lastTriggerHotkeyDown) {
+                    lastTriggerHotkeyDown=triggerCombo;
+                    triggerArmed.store(triggerCombo,std::memory_order_release);
+                    std::cout<<"[TOGGLE] trigger="<<(triggerCombo?1:0)<<std::endl;
+                }
+            }
             if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)) {
                 for(size_t i=0;i<lastClassDown.size();++i) {
                     const int classVk=engine->classHotkeyVirtualKey(i);
@@ -3741,6 +3800,9 @@ int wmain(int argc,wchar_t** argv) {
         unsigned makcuPidRateHz=100;
         bool physicalMotionMask=false;
         std::wstring assistHotkeyText=L"mouse-right",assistHotkeyMode=L"hold";
+        std::wstring triggerHotkeyText=L"key-f6";
+        bool triggerEnabledArg=false;
+        int aimRadiusArg=0,triggerZonePct=35,triggerDelayArg=30,triggerHoldArg=40,triggerCooldownArg=120;
         int udpPort=46792;
         std::string udpIp="192.168.77.2";
         PidSettings pidSettings;
@@ -3827,6 +3889,13 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--trajectory-process"&&i+1<argc)puzzleProcess=argv[++i];
             else if(a==L"--assist-arm")assistArm=true;
             else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
+        else if(a==L"--aim-radius"&&i+1<argc)aimRadiusArg=std::clamp(_wtoi(argv[++i]),0,416);
+        else if(a==L"--trigger-enabled")triggerEnabledArg=true;
+        else if(a==L"--trigger-hotkey"&&i+1<argc)triggerHotkeyText=argv[++i];
+        else if(a==L"--trigger-zone"&&i+1<argc)triggerZonePct=std::clamp(_wtoi(argv[++i]),5,100);
+        else if(a==L"--trigger-delay"&&i+1<argc)triggerDelayArg=std::clamp(_wtoi(argv[++i]),0,500);
+        else if(a==L"--trigger-hold"&&i+1<argc)triggerHoldArg=std::clamp(_wtoi(argv[++i]),10,500);
+        else if(a==L"--trigger-cooldown"&&i+1<argc)triggerCooldownArg=std::clamp(_wtoi(argv[++i]),0,2000);
             else if(a==L"--assist-hotkey-mode"&&i+1<argc)assistHotkeyMode=lowerWide(argv[++i]);
             else if(a==L"--crosshair-enable")crosshairEnable=true;
             else if(a==L"--pid-kp-x"&&i+1<argc)pidSettings.kpX=std::stod(argv[++i]);
@@ -3947,6 +4016,26 @@ int wmain(int argc,wchar_t** argv) {
                 throw std::runtime_error("Trajectory requires explicitly armed MAKCU, foreground process and normal session");
             puzzleData=loadPuzzleTrajectory(puzzlePath);
         }
+        aimRadiusPx.store(aimRadiusArg,std::memory_order_release);
+        triggerFeatureEnabled.store(triggerEnabledArg,std::memory_order_release);
+        triggerZoneRatio.store(static_cast<double>(triggerZonePct)/100.0,std::memory_order_release);
+        triggerDelayMs.store(triggerDelayArg,std::memory_order_release);
+        triggerHoldMs.store(triggerHoldArg,std::memory_order_release);
+        triggerCooldownMs.store(triggerCooldownArg,std::memory_order_release);
+        {
+            AssistHotkeyConfig triggerKey{};
+            if(!parseAssistHotkey(triggerHotkeyText,triggerKey))
+                throw std::runtime_error("Invalid --trigger-hotkey. Use key-f1..f12, key-a..z, key-0..9 or mouse-*.");
+            if(triggerKey.kind==AssistHotkeyKind::Keyboard) {
+                triggerHotkeyVk.store(triggerKey.vk,std::memory_order_release);
+                triggerHotkeyMods.store(triggerKey.requiredModifiers,std::memory_order_release);
+            } else {
+                std::cerr<<"[TRIGGER] hotkey must be a keyboard key; auto-trigger disabled"<<std::endl;
+                triggerFeatureEnabled.store(false,std::memory_order_release);
+            }
+        }
+        std::cout<<"[TRIGGER] aim-radius="<<aimRadiusArg<<"px | hotkey armed by keyboard"
+                 <<" | zone="<<triggerZonePct<<"% | enabled="<<(triggerEnabledArg?1:0)<<std::endl;
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
         startupSettings.deviceOutputHotkey={};
