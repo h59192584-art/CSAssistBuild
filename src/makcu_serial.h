@@ -35,6 +35,12 @@ class MakcuSerialSender {
     const bool maskEnabled_;
     PhysicalMotionGate maskGate_;
     std::atomic<bool> maskShuttingDown_{false};
+    // v10 auto-trigger: press -> hold -> release -> cooldown, driven by the same
+    // worker so a fire never interleaves a km.move on the wire.
+    bool fireEnabled_=false,fireActive_=false,fireRequested_=false;
+    double fireZone_=0.35;
+    int fireDelayMs_=30,fireHoldMs_=40,fireCooldownMs_=120;
+    std::chrono::steady_clock::time_point firePressAt_{},fireReleaseAt_{},fireNextAllowed_{};
     bool maskActive_=false,maskChordWasBoth_=false;
     HWND maskChordWindow_=nullptr;
     PhysicalMaskLease maskLease_;
@@ -227,6 +233,35 @@ class MakcuSerialSender {
         }
         return true;
     }
+    bool writeFire(bool down) {
+        static constexpr char press[]="km.left(1)\r\n";
+        static constexpr char release[]="km.left(0)\r\n";
+        return writeAll(down?press:release,static_cast<DWORD>(down?sizeof(press)-1:sizeof(release)-1));
+    }
+    void serviceTrigger(std::chrono::steady_clock::time_point now) {
+        if(!fireEnabled_)return;
+        if(fireActive_&&now>=fireReleaseAt_) {
+            if(!writeFire(false))std::cerr<<"[TRIGGER] release write failed"<<std::endl;
+            fireActive_=false;
+            fireNextAllowed_=now+std::chrono::milliseconds(fireCooldownMs_);
+            return;
+        }
+        if(!fireRequested_||fireActive_)return;
+        if(now<fireNextAllowed_){fireRequested_=false;firePressAt_={};return;}
+        if(firePressAt_.time_since_epoch().count()==0) {
+            firePressAt_=now+std::chrono::milliseconds(fireDelayMs_);
+            if(fireDelayMs_>0)return;
+        }
+        if(now<firePressAt_)return;
+        fireRequested_=false;
+        firePressAt_={};
+        if(!writeFire(true)) {
+            std::cerr<<"[TRIGGER] press write failed"<<std::endl;
+            return;
+        }
+        fireActive_=true;
+        fireReleaseAt_=now+std::chrono::milliseconds(fireHoldMs_);
+    }
     bool maskReadyToWrite(){
         if(!maskEnabled_)return true;
         const auto now=std::chrono::steady_clock::now();
@@ -294,11 +329,14 @@ class MakcuSerialSender {
                 std::unique_lock<std::mutex> lock(mtx_);
                 // Sleep until a pending source is eligible. No spin and no catch-up burst.
                 if(maskEnabled_){
-                    cv_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stopping_||!puzzleQueue_.empty()||(pending_&&pidRate.ready(std::chrono::steady_clock::now()));});
+                    cv_.wait_for(lock,std::chrono::milliseconds(2),[&]{return stopping_||!puzzleQueue_.empty()||
+            fireRequested_||fireActive_||(pending_&&pidRate.ready(std::chrono::steady_clock::now()));});
                 }else for(;;) {
-                    cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty();});
+                    cv_.wait(lock,[&]{return stopping_||pending_||!puzzleQueue_.empty()||
+            fireRequested_||fireActive_;});
                     if(stopping_||!puzzleQueue_.empty()||pidRate.ready(std::chrono::steady_clock::now()))break;
-                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty();});
+                    cv_.wait_until(lock,pidRate.nextAllowed(),[&]{return stopping_||!pending_||!puzzleQueue_.empty()||
+            fireRequested_||fireActive_;});
                 }
                 if(stopping_) break;
                 const auto now=std::chrono::steady_clock::now();
@@ -330,7 +368,8 @@ class MakcuSerialSender {
                 failed_.store(true,std::memory_order_release);writeErrors_.fetch_add(1,std::memory_order_relaxed);
                 cv_.notify_all();break;
             }
-            if(maskEnabled_&&(wasMasked!=maskActive_||!maskReadyToWrite())){
+            serviceTrigger(std::chrono::steady_clock::now());
+        if(maskEnabled_&&(wasMasked!=maskActive_||!maskReadyToWrite())){
                 discardMaskedMoves(havePid,havePuzzle);
                 continue;
             }
@@ -471,6 +510,31 @@ public:
         outputGate_.setArmed(enabled);
         if(maskEnabled_&&!enabled)maskGate_.publish(false,{});
     }
+    void configureTrigger(bool enabled,double zone,int delayMs,int holdMs,int cooldownMs) {
+        fireEnabled_=enabled;
+        if(zone>0.05&&zone<=1.0)fireZone_=zone;
+        fireDelayMs_=std::clamp(delayMs,0,500);
+        fireHoldMs_=std::clamp(holdMs,10,500);
+        fireCooldownMs_=std::clamp(cooldownMs,0,2000);
+        if(enabled)
+            std::cout<<"[TRIGGER] auto-fire on | zone="<<fireZone_<<" delay="<<fireDelayMs_
+                     <<"ms hold="<<fireHoldMs_<<"ms cooldown="<<fireCooldownMs_<<"ms"<<std::endl;
+        else {
+            fireRequested_=false;
+            std::cout<<"[TRIGGER] auto-fire off"<<std::endl;
+        }
+    }
+    void requestTrigger(std::chrono::steady_clock::time_point now) noexcept {
+        if(!fireEnabled_)return;
+        if(fireActive_||fireRequested_)return;
+        if(now<fireNextAllowed_)return;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            fireRequested_=true;
+        }
+        cv_.notify_all();
+    }
+    void cancelTrigger() noexcept {fireRequested_=false;firePressAt_={};}
     void shutdownPhysicalMask() noexcept {if(maskEnabled_)maskShuttingDown_.store(true,std::memory_order_release);}
     void publishPhysicalObservation(bool found,std::chrono::steady_clock::time_point captured) noexcept {
         if(maskEnabled_)maskGate_.publish(found,captured);
