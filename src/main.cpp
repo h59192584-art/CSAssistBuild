@@ -262,6 +262,11 @@ std::atomic<bool> triggerFeatureEnabled{false};
 std::atomic<double> triggerZoneRatio{0.35};
 std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
 std::atomic<uint64_t> triggerFireCount{0};
+static bool envFlagA(const char* name) {
+    char value[8]{};
+    const DWORD length=GetEnvironmentVariableA(name,value,8);
+    return length==1&&value[0]=='1';
+}
 
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
@@ -3535,6 +3540,7 @@ void mouseHotkeyPollerMain() {
     std::array<bool,7> lastClassDown{};
     bool lastCrosshairSampleDown=false;
     bool lastTriggerHotkeyDown=false;
+    const bool debugTriggerKeys=envFlagA("CSASSIST_TRIGGER_DEBUG");
     int lastCrosshairSampleVk=-1,lastCrosshairSampleModifiers=-1;
     while(!mouseHotkeyPollerStop.load(std::memory_order_acquire)) {
         if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)&&isMouseHotkey()) {
@@ -3568,6 +3574,12 @@ void mouseHotkeyPollerMain() {
                 const int triggerMods=triggerHotkeyMods.load(std::memory_order_relaxed);
                 const bool triggerCombo=triggerVk>0&&currentModifiers==triggerMods&&
                     (GetAsyncKeyState(triggerVk)&0x8000)!=0;
+                if(debugTriggerKeys&&triggerVk>0) {
+                    const bool rawDown=(GetAsyncKeyState(triggerVk)&0x8000)!=0;
+                    if(rawDown!=triggerCombo)
+                        std::cout<<"[TRIGGER-DEBUG] vk="<<triggerVk<<" mods="<<currentModifiers
+                                 <<"/"<<triggerMods<<" down="<<rawDown<<std::endl;
+                }
                 if(triggerCombo!=lastTriggerHotkeyDown) {
                     lastTriggerHotkeyDown=triggerCombo;
                     triggerArmed.store(triggerCombo,std::memory_order_release);
@@ -4035,7 +4047,8 @@ int wmain(int argc,wchar_t** argv) {
                 triggerFeatureEnabled.store(false,std::memory_order_release);
             }
         }
-        std::cout<<"[TRIGGER] aim-radius="<<aimRadiusArg<<"px | hotkey armed by keyboard"
+        std::cout<<"[TRIGGER] aim-radius="<<aimRadiusArg<<"px | hotkey vk=0x"<<std::hex
+                 <<triggerHotkeyVk.load()<<std::dec<<" mods="<<triggerHotkeyMods.load()
                  <<" | zone="<<triggerZonePct<<"% | enabled="<<(triggerEnabledArg?1:0)<<std::endl;
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
             throw std::runtime_error("Invalid --assist-hotkey. Use mouse-left/right/middle/x1/x2 or key-f1..f12/space/shift/ctrl/alt/a..z/0..9.");
