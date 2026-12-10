@@ -2840,9 +2840,10 @@ public:
             };
             static bool logInitialized=false;
             static std::ofstream perfLog;
+static bool perfLogEnabled=false; // --perf-log; off by default, no per-second disk writes
             if(!logInitialized) {
                 logInitialized=true;
-                try {
+                if(perfLogEnabled) try {
                     const auto folder=std::filesystem::absolute("logs");
                     std::filesystem::create_directories(folder);
                     SYSTEMTIME st{};
@@ -3944,6 +3945,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
         else if(a==L"--aim-radius"&&i+1<argc)aimRadiusArg=std::clamp(_wtoi(argv[++i]),0,10000);
         else if(a==L"--trigger-enabled")triggerEnabledArg=true;
+        else if(a==L"--perf-log")perfLogEnabled=true;
         else if(a==L"--trigger-hotkey"&&i+1<argc)triggerHotkeyText=argv[++i];
         else if(a==L"--trigger-zone"&&i+1<argc)triggerZonePct=std::clamp(_wtoi(argv[++i]),5,100);
         else if(a==L"--trigger-delay"&&i+1<argc)triggerDelayArg=std::clamp(_wtoi(argv[++i]),0,500);
