@@ -91,6 +91,9 @@ namespace CSAssist.Desktop {
    var c=Page("控制 / 类别","控制与类别","每个数值旁的 − / + 按钮按最小实用单位调整；修改后点击保存 / 应用。");
    var d=Page("设备 / 快捷键","设备与快捷键","设备输出默认关闭。只有在你自己的离线测试环境中才需要启用。");
    var q=Page("轨迹解谜","轨迹解谜","左右键同时按住触发一次，任一键释放立即取消后续轨迹指令；ESC 中止。方向约定：dx>0 向右、dx<0 向左；dy>0 向下。");
+   // UI-SIMPLIFY: hidden specs still get a control so edits[]/LoadEdits keep
+   // working; the control is simply never added to a page.
+   foreach(var hidden in Settings.Specs.Where(s=>s.Hidden))Field(hidden);
    foreach(var group in Settings.Specs.Where(s=>!s.Hidden).GroupBy(s=>s.Group)){
     if(group.Key=="资源与显示"){
      var common=new Expander{Header="常用显示设置",IsExpanded=true,Margin=new Thickness(0,6,0,7)};
