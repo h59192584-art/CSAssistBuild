@@ -268,6 +268,7 @@ static bool envFlagA(const char* name) {
     return length==1&&value[0]=='1';
 }
 
+bool perfLogEnabled=false; // --perf-log: opt-in PERF file writer, off by default
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
@@ -2840,7 +2841,6 @@ public:
             };
             static bool logInitialized=false;
             static std::ofstream perfLog;
-static bool perfLogEnabled=false; // --perf-log; off by default, no per-second disk writes
             if(!logInitialized) {
                 logInitialized=true;
                 if(perfLogEnabled) try {
