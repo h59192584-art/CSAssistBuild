@@ -140,7 +140,7 @@ namespace CSAssist.Desktop {
    Control e;
    if(s.Bool)e=new CheckBox{VerticalAlignment=VerticalAlignment.Center,MinHeight=32,Content="启用 / 关闭",Foreground=Brushes.Black,Background=Brushes.White};
    else if(s.Options!=null)e=new ComboBox{MinHeight=34,ItemsSource=s.Options};
-   else if((s.Key.StartsWith("class",StringComparison.Ordinal)&&s.Key.EndsWith("_hotkey",StringComparison.Ordinal))||s.Key=="crosshair_sample_hotkey"){
+   else if((s.Key.StartsWith("class",StringComparison.Ordinal)&&s.Key.EndsWith("_hotkey",StringComparison.Ordinal))||s.Key=="crosshair_sample_hotkey"||s.Key=="trigger_hotkey"){
     var hotkeyBox=new TextBox{MinHeight=34,VerticalContentAlignment=VerticalAlignment.Center,Padding=new Thickness(6,2,6,2),IsReadOnly=true,Background=Brushes.White,Tag="hotkey-capture"};
     hotkeyBox.ToolTip="点击此框后按下自定义按键或组合键；Esc / Backspace 清除。示例：F8、Ctrl+F8、Shift+4。";
     hotkeyBox.PreviewKeyDown+=(sender,args)=>CaptureHotkey(hotkeyBox,args);
