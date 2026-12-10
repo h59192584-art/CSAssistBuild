@@ -744,7 +744,15 @@ class Engine {
                         base.crosshairEnabled=crosshairEnabled.load(std::memory_order_acquire);
                         base.crosshairSampleHotkey={crosshairSampleHotkeyVk.load(std::memory_order_acquire),crosshairSampleHotkeyModifiers.load(std::memory_order_acquire)};
                         base.deviceOutputHotkey=runtimeDeviceOutputHotkey;
-                        base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
+                        base.triggerEnabled=triggerFeatureEnabled.load(std::memory_order_acquire);
+        base.triggerZonePct=triggerZoneRatio.load(std::memory_order_acquire)*100.0;
+        base.triggerDelayMs=triggerDelayMs.load(std::memory_order_acquire);
+        base.triggerHoldMs=triggerHoldMs.load(std::memory_order_acquire);
+        base.triggerCooldownMs=triggerCooldownMs.load(std::memory_order_acquire);
+        base.triggerHotkey=RuntimeClassHotkey{triggerHotkeyVk.load(std::memory_order_acquire),
+            triggerHotkeyMods.load(std::memory_order_acquire)};
+        base.aimRadiusPx=aimRadiusPx.load(std::memory_order_acquire);
+        base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
                         {
@@ -759,6 +767,7 @@ class Engine {
                                 runtimePidSettings=next.pid;
                             }
                             configureClassHotkeys(next);
+                            applyTriggerSettings(next);
                             idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
                             activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
                             {std::lock_guard<std::mutex> lock(inferenceRateMtx);resourceGovernor.configure(next.resource); }
@@ -2465,9 +2474,37 @@ public:
                  <<" | PID shared with UDP backend"
                  <<" | serial worker=ON"<<std::endl;
     }
+    // SAVE/APPLY path: the desktop writes [trigger] into runtime_params.ini, the
+    // watcher reloads it and this pushes the values into the running session, so
+    // no restart is needed for zone/delay/hold/cooldown/hotkey/radius changes.
+    void applyTriggerSettings(const RuntimeSettingsFile& settings) {
+        aimRadiusPx.store(settings.aimRadiusPx,std::memory_order_release);
+        triggerZoneRatio.store(settings.triggerZonePct/100.0,std::memory_order_release);
+        triggerDelayMs.store(settings.triggerDelayMs,std::memory_order_release);
+        triggerHoldMs.store(settings.triggerHoldMs,std::memory_order_release);
+        triggerCooldownMs.store(settings.triggerCooldownMs,std::memory_order_release);
+        triggerHotkeyVk.store(settings.triggerHotkey.virtualKey,std::memory_order_release);
+        triggerHotkeyMods.store(settings.triggerHotkey.modifiers,std::memory_order_release);
+        const bool wasEnabled=triggerFeatureEnabled.exchange(
+            settings.triggerEnabled,std::memory_order_acq_rel);
+        if(controlSender)
+            controlSender->configureTrigger(settings.triggerEnabled,settings.triggerZonePct/100.0,
+                settings.triggerDelayMs,settings.triggerHoldMs,settings.triggerCooldownMs);
+        if(wasEnabled!=settings.triggerEnabled) {
+            if(!settings.triggerEnabled) {
+                triggerArmed.store(false,std::memory_order_release);
+                if(controlSender)controlSender->cancelTrigger();
+            }
+            std::cout<<"[TRIGGER] auto-trigger "<<(settings.triggerEnabled?"enabled":"disabled")
+                     <<" (live) | zone="<<settings.triggerZonePct<<"% | delay="
+                     <<settings.triggerDelayMs<<"ms hold="<<settings.triggerHoldMs
+                     <<"ms cooldown="<<settings.triggerCooldownMs<<"ms"<<std::endl;
+        }
+    }
     void configureRuntimeDefaults(const RuntimeSettingsFile& settings) {
         {std::lock_guard<std::mutex> lock(settingsMtx);runtimePidSettings=settings.pid;}
         configureClassHotkeys(settings);
+        applyTriggerSettings(settings);
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
@@ -3580,11 +3617,14 @@ void mouseHotkeyPollerMain() {
                         std::cout<<"[TRIGGER-DEBUG] vk="<<triggerVk<<" mods="<<currentModifiers
                                  <<"/"<<triggerMods<<" down="<<rawDown<<std::endl;
                 }
-                if(triggerCombo!=lastTriggerHotkeyDown) {
-                    lastTriggerHotkeyDown=triggerCombo;
-                    triggerArmed.store(triggerCombo,std::memory_order_release);
-                    std::cout<<"[TOGGLE] trigger="<<(triggerCombo?1:0)<<std::endl;
+                // Press toggles the trigger on/off; holding the key repeats nothing
+                // because only the down edge flips the latch.
+                if(triggerCombo&&!lastTriggerHotkeyDown) {
+                    const bool armedNow=!triggerArmed.load(std::memory_order_relaxed);
+                    triggerArmed.store(armedNow,std::memory_order_release);
+                    std::cout<<"[TOGGLE] trigger="<<(armedNow?1:0)<<std::endl;
                 }
+                lastTriggerHotkeyDown=triggerCombo;
             }
             if(mouseHotkeyPollerAssistEnabled.load(std::memory_order_acquire)) {
                 for(size_t i=0;i<lastClassDown.size();++i) {
@@ -3902,7 +3942,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(a==L"--trajectory-process"&&i+1<argc)puzzleProcess=argv[++i];
             else if(a==L"--assist-arm")assistArm=true;
             else if(a==L"--assist-hotkey"&&i+1<argc)assistHotkeyText=argv[++i];
-        else if(a==L"--aim-radius"&&i+1<argc)aimRadiusArg=std::clamp(_wtoi(argv[++i]),0,416);
+        else if(a==L"--aim-radius"&&i+1<argc)aimRadiusArg=std::clamp(_wtoi(argv[++i]),0,10000);
         else if(a==L"--trigger-enabled")triggerEnabledArg=true;
         else if(a==L"--trigger-hotkey"&&i+1<argc)triggerHotkeyText=argv[++i];
         else if(a==L"--trigger-zone"&&i+1<argc)triggerZonePct=std::clamp(_wtoi(argv[++i]),5,100);
@@ -4036,18 +4076,29 @@ int wmain(int argc,wchar_t** argv) {
         triggerHoldMs.store(triggerHoldArg,std::memory_order_release);
         triggerCooldownMs.store(triggerCooldownArg,std::memory_order_release);
         {
+            // The desktop captures the key in a box and writes the same text the
+            // class hotkeys use ("F6", "CTRL+F8"), so accept that spelling too.
+            std::wstring text=triggerHotkeyText;
+            while(!text.empty()&&(text.front()==L' '||text.front()==L'\t'))text.erase(text.begin());
+            while(!text.empty()&&(text.back()==L' '||text.back()==L'\t'))text.pop_back();
             AssistHotkeyConfig triggerKey{};
-            if(!parseAssistHotkey(triggerHotkeyText,triggerKey))
-                throw std::runtime_error("Invalid --trigger-hotkey. Use key-f1..f12, key-a..z, key-0..9 or mouse-*.");
-            if(triggerKey.kind==AssistHotkeyKind::Keyboard) {
+            bool parsed=!text.empty()&&parseAssistHotkey(text,triggerKey);
+            if(!parsed&&!text.empty()&&text.rfind(L"key-",0)!=0)
+                parsed=parseAssistHotkey(std::wstring(L"key-")+text,triggerKey);
+            if(text.empty()) {
+                triggerHotkeyVk.store(0,std::memory_order_release);
+                triggerHotkeyMods.store(0,std::memory_order_release);
+                std::cout<<"[TRIGGER] hotkey unbound; the trigger stays off until a key is set"
+                         <<std::endl;
+            } else if(!parsed||triggerKey.kind!=AssistHotkeyKind::Keyboard) {
+                throw std::runtime_error(
+                    "Invalid --trigger-hotkey. Use a keyboard key such as F6, G or CTRL+F8.");
+            } else {
                 triggerHotkeyVk.store(triggerKey.vk,std::memory_order_release);
                 triggerHotkeyMods.store(triggerKey.requiredModifiers,std::memory_order_release);
-            } else {
-                std::cerr<<"[TRIGGER] hotkey must be a keyboard key; auto-trigger disabled"<<std::endl;
-                triggerFeatureEnabled.store(false,std::memory_order_release);
             }
         }
-        std::cout<<"[TRIGGER] aim-radius="<<aimRadiusArg<<"px | hotkey vk=0x"<<std::hex
+        std::cout<<"[TRIGGER] aim-radius="<<aimRadiusArg<<"px | toggle hotkey vk=0x"<<std::hex
                  <<triggerHotkeyVk.load()<<std::dec<<" mods="<<triggerHotkeyMods.load()
                  <<" | zone="<<triggerZonePct<<"% | enabled="<<(triggerEnabledArg?1:0)<<std::endl;
         if(!parseAssistHotkey(assistHotkeyText,gAssistHotkey))
