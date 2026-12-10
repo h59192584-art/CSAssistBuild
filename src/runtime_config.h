@@ -30,6 +30,12 @@ struct RuntimeSettingsFile {
     int activeInferenceFps=180;
     CrosshairSettings crosshair;
     ResourceGovernorSettings resource;
+    // Live-applied aim/trigger block (see [trigger] in runtime_params.ini).
+    bool triggerEnabled=false;
+    double triggerZonePct=35.0;
+    int triggerDelayMs=30,triggerHoldMs=40,triggerCooldownMs=120;
+    RuntimeClassHotkey triggerHotkey{};
+    int aimRadiusPx=0;
 };
 
 namespace runtime_config_detail {
@@ -208,6 +214,38 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
     if(candidate.crosshair.sMin>candidate.crosshair.sMax||
        candidate.crosshair.vMin>candidate.crosshair.vMax) {
         error="Crosshair S/V minimum must not exceed maximum";return false;
+    }
+    // [trigger] is optional so an older runtime_params.ini keeps loading.
+    {
+        auto optInt=[&](const char* key,int& out,int lo,int hi) {
+            if(values.find(key)==values.end())return true;
+            return parseInt(values,key,out,lo,hi);
+        };
+        auto optDouble=[&](const char* key,double& out,double lo,double hi) {
+            if(values.find(key)==values.end())return true;
+            return parseDouble(values,key,out,lo,hi);
+        };
+        auto optBool=[&](const char* key,bool& out) {
+            if(values.find(key)==values.end())return true;
+            return parseBool(values,key,out);
+        };
+        if(!optBool("trigger.enabled",candidate.triggerEnabled)||
+           !optDouble("trigger.zone",candidate.triggerZonePct,5.0,100.0)||
+           !optInt("trigger.delay",candidate.triggerDelayMs,0,500)||
+           !optInt("trigger.hold",candidate.triggerHoldMs,10,500)||
+           !optInt("trigger.cooldown",candidate.triggerCooldownMs,0,2000)||
+           !optInt("trigger.aim_radius",candidate.aimRadiusPx,0,10000)) {
+            error="A [trigger] value in runtime_params.ini is outside its valid range";
+            return false;
+        }
+        const auto triggerHotkeyIt=values.find("trigger.hotkey");
+        if(triggerHotkeyIt!=values.end()&&!triggerHotkeyIt->second.empty()&&
+           !parseClassHotkey(triggerHotkeyIt->second,candidate.triggerHotkey)) {
+            error="Invalid trigger hotkey; use Ctrl/Shift/Alt + A-Z, 0, 4-9, F1-F12 or navigation keys";
+            return false;
+        }
+        if(triggerHotkeyIt!=values.end()&&triggerHotkeyIt->second.empty())
+            candidate.triggerHotkey=RuntimeClassHotkey{};
     }
     const auto sampleHotkeyIt=values.find("crosshair.sample_hotkey");
     if(sampleHotkeyIt!=values.end()&&!parseClassHotkey(sampleHotkeyIt->second,candidate.crosshairSampleHotkey)) {
