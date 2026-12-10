@@ -253,6 +253,16 @@ std::chrono::steady_clock::time_point qpc100nsToSteady(int64_t ticks) {
     return steadyNow-age;
 }
 
+// AIM-RADIUS / TRIGGER: features added on top of v10.
+std::atomic<int> aimRadiusPx{0};                       // 0 = unlimited, 416-space pixels
+std::atomic<int> triggerHotkeyVk{0};
+std::atomic<int> triggerHotkeyMods{0};
+std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
+std::atomic<bool> triggerFeatureEnabled{false};
+std::atomic<double> triggerZoneRatio{0.35};
+std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
+std::atomic<uint64_t> triggerFireCount{0};
+
 class Engine {
     winrt::com_ptr<ID3D11Device> dev;
     winrt::com_ptr<ID3D11DeviceContext> ctx;
@@ -499,15 +509,6 @@ class Engine {
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
-// AIM-RADIUS / TRIGGER: features added on top of v10.
-std::atomic<int> aimRadiusPx{0};                       // 0 = unlimited, 416-space pixels
-std::atomic<int> triggerHotkeyVk{0};
-std::atomic<int> triggerHotkeyMods{0};
-std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
-std::atomic<bool> triggerFeatureEnabled{false};
-std::atomic<double> triggerZoneRatio{0.35};
-std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
-std::atomic<uint64_t> triggerFireCount{0};
     std::atomic<bool> assistHotkeyResetPending{false};
     std::atomic<uint64_t> assistHotkeyDownAtMs{0};
     std::atomic<bool> assistFirstOutputPending{false};
