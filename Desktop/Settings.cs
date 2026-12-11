@@ -71,7 +71,18 @@ namespace CSAssist.Desktop {
    Hide("perf_log");
 
   }
-  public static Dictionary<string,string> Defaults(string host){var d=Specs.ToDictionary(s=>s.Key,s=>s.Default);d["model"]=Path.Combine(host,"cs1.6-26s-416-fp16.onnx");return d;}
+  public static Dictionary<string,string> Defaults(string host){var d=Specs.ToDictionary(s=>s.Key,s=>s.Default);d["model"]=Path.Combine(host,"cs1.6-26s-416-fp16.onnx");PinValues(d);return d;}
+  public static void PinValues(Dictionary<string,string> d){
+   // UI-SIMPLIFY: hidden controls keep fixed values so the core always gets a
+   // monitor/DML/MAKCU configuration, whatever an older config file says.
+   d["capture"]="monitor";d["backend"]="directml";
+   d["buffers"]=d["capture_single_buffer"]=="true"?"1":"2";
+   d["output_mode"]="makcu";d["makcu_pid_rate_hz"]="1000";
+   d["dml_graph_capture"]="false";d["dml_mem_pattern"]="false";
+   d["ov_input"]="fp32";d["dxgi_api"]="auto";
+   d["requests"]="1";d["ov_async"]="false";d["ov_remote"]="false";
+   d["remote_execution"]="sync";d["gpu_sync"]="auto";d["ov_int8"]="false";
+  }
   public static Dictionary<string,string> Read(string path,string host){var d=Defaults(host);if(!File.Exists(path))return d;var raw=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path,Encoding.UTF8));if(raw==null)throw new InvalidDataException("配置 JSON 必须是对象");foreach(var kv in raw){if(d.ContainsKey(kv.Key)&&kv.Value!=null)d[kv.Key]=kv.Value is bool?((bool)kv.Value?"true":"false"):Convert.ToString(kv.Value,C);}if(d["idle_inference_fps"]=="15"&&d["active_inference_fps"]=="60"&&d["adaptive_gpu"]=="true"){d["idle_inference_fps"]="180";d["active_inference_fps"]="180";d["adaptive_gpu"]="false";}if(d["ov_async"]=="true"&&d["ov_queue_priority"]=="low"&&d["ov_queue_throttle"]=="high"){d["ov_async"]="false";d["ov_queue_priority"]="medium";d["ov_queue_throttle"]="medium";}// UI-SIMPLIFY: hidden controls keep fixed values so the core always gets a
     // monitor/DML/MAKCU configuration, whatever an older config file says.
     d["capture"]="monitor";d["backend"]="directml";
