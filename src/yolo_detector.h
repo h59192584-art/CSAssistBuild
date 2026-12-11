@@ -80,6 +80,7 @@ class YoloDetector {
     int outputRows_=300;
     float confidenceThreshold_=0.25f; // V1.27.1 baseline; default target confidence is 0.35
     std::vector<float> inputBuffer_;
+    std::unique_ptr<Ort::Value> inputTensor_; // created once, wraps inputBuffer_
     std::vector<int> xMap_,yMap_;
     int mapWidth_=0,mapHeight_=0;
     std::string preprocessPath_="not initialized";
@@ -387,12 +388,13 @@ public:
         memory_=std::make_unique<Ort::MemoryInfo>(
             Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault));
         inputBuffer_.assign(static_cast<size_t>(inputSize_)*inputSize_*3,0.0f);
+        inputTensor_=std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
+            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size()));
         preprocessPath_=preprocessBackendName();
 
         // Multiple warm-up runs absorb DirectML graph compilation and first-use
         // allocations before live frames enter the inference worker.
-        auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
+        Ort::Value& tensor=*inputTensor_;
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         for(int warmup=0;warmup<5;++warmup) {
@@ -412,8 +414,9 @@ public:
         auto t0=clock::now();
         makeInput(bgra,width,height,stats.inputMean,stats.inputMax);
         auto t1=clock::now();
-        auto tensor=Ort::Value::CreateTensor<float>(
-            *memory_,inputBuffer_.data(),inputBuffer_.size(),inputShape_.data(),inputShape_.size());
+        // Reuse the tensor created in initialize(); only its buffer contents
+        // change per frame, so no wrapper allocation is needed in the hot path.
+        Ort::Value& tensor=*inputTensor_;
         const char* inNames[]={inputName_.c_str()};
         const char* outNames[]={outputName_.c_str()};
         std::vector<Ort::Value> outputs;
