@@ -2090,7 +2090,7 @@ class Engine {
                     if(out->size()!=bytes)out->resize(bytes);
                     std::memcpy(out->data(),data,bytes);
                     // BI_RGB leaves the alpha byte undefined. Normalize it for consumers.
-                    for(size_t i=3;i<bytes;i+=4)out[i]=255;
+                    for(size_t i=3;i<bytes;i+=4)(*out)[i]=255;
                     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
                     {std::lock_guard<std::mutex> lock(mtx);fw=sw;fh=sh;ms=ms==0?elapsed:0.15*elapsed+0.85*ms;callbackWorkMs=ms;}
                     publishCpuFrame(std::move(out),static_cast<UINT>(g.w),static_cast<UINT>(g.h),began);
