@@ -39,7 +39,7 @@ namespace CSAssist.Desktop {
    Num(v,"v3_predict_ms","V3 额外预测时间 (ms)","20",0,60);
    Num(v,"v3_gain_rate","V3 增益爬升","0.30",0.01,1);
    Bool(v,"v3_ff_x","V3 X 前馈及预测",true,true);Bool(v,"v3_ff_y","V3 Y 前馈及预测",false,true);
-   var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","参与目标选择",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度","0.35",0,1);Text(g,k+"hotkey","类别切换快捷键","","点击输入框后按下组合键；Esc 清除。运行中可热更新。",true);}
+   var names=new[]{"BODY","HEAD","TEAMMATE","AI","TOOL","DOWN","FYB"};for(int i=0;i<7;i++){string g="类别 / "+names[i]+" ("+i+")",k="class"+i+"_";Bool(g,k+"enabled","参与目标选择",i<2,true);Num(g,k+"priority","优先级",i==0?"2":i==1?"1":"100",1,1000,true);Num(g,k+"x","X 位置","0.5",0,1);Num(g,k+"y","Y 位置",i==0?"0.3":"0.5",0,1);Num(g,k+"confidence","置信度",i==1?"0.30":"0.35",0,1);Text(g,k+"hotkey","类别切换快捷键","","点击输入框后按下组合键；Esc 清除。运行中可热更新。",true);}
    const string q="轨迹解谜";
    Bool(q,"puzzle_enabled","启用轨迹解谜",false,false,"每次启动须主动启用；左右键同时按下，任一松开即取消");
    Opt(q,"puzzle_mode","轨迹来源","json","json|stages","json：导入文件；stages：多阶段定速下移。",true);
