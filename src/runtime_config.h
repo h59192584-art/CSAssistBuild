@@ -36,6 +36,8 @@ struct RuntimeSettingsFile {
     int triggerDelayMs=30,triggerHoldMs=40,triggerCooldownMs=120;
     RuntimeClassHotkey triggerHotkey{};
     int aimRadiusPx=0;
+    // [lock] sticky selection block.
+    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80;
 };
 
 namespace runtime_config_detail {
@@ -246,6 +248,18 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         }
         if(triggerHotkeyIt!=values.end()&&triggerHotkeyIt->second.empty())
             candidate.triggerHotkey=RuntimeClassHotkey{};
+    }
+    {
+        auto optInt=[&](const char* key,int& out,int lo,int hi) {
+            if(values.find(key)==values.end())return true;
+            return parseInt(values,key,out,lo,hi);
+        };
+        if(!optInt("lock.hold_ms",candidate.lockHoldMs,0,1000)||
+           !optInt("lock.memory_ms",candidate.lockMemoryMs,0,500)||
+           !optInt("lock.jump_px",candidate.lockJumpPx,10,400)) {
+            error="A [lock] value in runtime_params.ini is outside its valid range";
+            return false;
+        }
     }
     const auto sampleHotkeyIt=values.find("crosshair.sample_hotkey");
     if(sampleHotkeyIt!=values.end()&&!parseClassHotkey(sampleHotkeyIt->second,candidate.crosshairSampleHotkey)) {
