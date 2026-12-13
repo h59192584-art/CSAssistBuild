@@ -262,7 +262,10 @@ std::atomic<int> lockMemoryMs{120};  // keep the last point briefly
 std::atomic<int> lockJumpPx{80};     // controller reset distance
 std::atomic<int> lockRadiusPx{90};   // same-class identity gate around the lock
 std::atomic<bool> headProxyEnabled{true}; // aim body-top when HEAD is not detected
-std::atomic<double> headProxyRatio{0.12}; // fraction of the body box height                       // 0 = unlimited, 416-space pixels
+std::atomic<double> headProxyRatio{0.12}; // fraction of the body box height
+std::atomic<int> lockAcquireFrames{1};    // consecutive frames before a new lock
+std::atomic<uint64_t> aimProxyFrames{0},aimMemoryFrames{0},lockChanges{0};
+int pendingLockClass=-1,pendingLockCount=0;
 std::atomic<int> triggerHotkeyVk{0};
 std::atomic<int> triggerHotkeyMods{0};
 std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
@@ -1404,8 +1407,10 @@ class Engine {
                     // the HEAD confidence threshold, so the sticky lock never starts and
                     // the aim stays on the body. While HEAD is missing, aim at the top
                     // of the nearest body box instead, keeping the HEAD class identity.
+                    // Only when HEAD is enabled: with HEAD unchecked the aim must
+                    // stay on the body point, not on the body's top edge.
                     if(!aim&&headProxyEnabled.load(std::memory_order_relaxed)&&
-                       (activeClassMask&1u)!=0&&cfg.classes.size()>1) {
+                       (activeClassMask&2u)!=0&&(activeClassMask&1u)!=0&&cfg.classes.size()>1) {
                         const auto& bodyCfg=cfg.classes[0];
                         const double ratio=headProxyRatio.load(std::memory_order_relaxed);
                         bool haveProxy=false;
@@ -1441,7 +1446,10 @@ class Engine {
                             previewAim=std::make_pair(centerX,targetY);
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
-                        if(haveProxy)aimFromProxy=true;
+                        if(haveProxy) {
+                            aimFromProxy=true;
+                            aimProxyFrames.fetch_add(1,std::memory_order_relaxed);
+                        }
                     }
                     if(!aim) {
                         const int memoryMs=lockMemoryMs.load(std::memory_order_relaxed);
@@ -1462,6 +1470,7 @@ class Engine {
                             previewAim=std::make_pair(previousX,previousY);
                             aim=std::make_pair(previousX/416.0*frameW,previousY/416.0*frameH);
                             aimFromMemory=true;
+                            aimMemoryFrames.fetch_add(1,std::memory_order_relaxed);
                         } else {
                             for(const auto& det:results)consider(det);
                         }
@@ -1532,10 +1541,23 @@ class Engine {
 
                 if(isLatest && aim && previewAim && !aimFromMemory) {
                     std::lock_guard<std::mutex> lock(targetSelectionMtx);
-                    lockedTargetClass=aimClass;
-                    lockedTargetX=previewAim->first;
-                    lockedTargetY=previewAim->second;
-                    lockedTargetAt=done;
+                    // ACQ: a brand new class must persist N frames before it owns
+                    // the lock, so a single-frame false positive cannot start one.
+                    const int need=std::max(1,lockAcquireFrames.load(std::memory_order_relaxed));
+                    if(aimClass!=lockedTargetClass) {
+                        if(pendingLockClass==aimClass)++pendingLockCount;
+                        else {pendingLockClass=aimClass;pendingLockCount=1;}
+                    } else {
+                        pendingLockClass=aimClass;pendingLockCount=need;
+                    }
+                    if(pendingLockCount>=need) {
+                        if(lockedTargetClass>=0&&lockedTargetClass!=aimClass)
+                            lockChanges.fetch_add(1,std::memory_order_relaxed);
+                        lockedTargetClass=aimClass;
+                        lockedTargetX=previewAim->first;
+                        lockedTargetY=previewAim->second;
+                        lockedTargetAt=done;
+                    }
                 }
 
                 // Fail-closed output: held hotkey + fresh target + non-zero quantized movement are required.
@@ -2604,6 +2626,7 @@ public:
         lockRadiusPx.store(settings.lockRadiusPx,std::memory_order_release);
         headProxyEnabled.store(settings.headProxy,std::memory_order_release);
         headProxyRatio.store(settings.headProxyRatio/100.0,std::memory_order_release);
+        lockAcquireFrames.store(settings.lockAcquireFrames,std::memory_order_release);
     }
     void applyTriggerSettings(const RuntimeSettingsFile& settings) {
         aimRadiusPx.store(settings.aimRadiusPx,std::memory_order_release);
@@ -3188,6 +3211,10 @@ public:
                 <<" | ClassHotkeyToggleCount="<<classHotkeyToggleCount.load(std::memory_order_relaxed)
     <<" | TriggerFires="<<triggerFireCount.load(std::memory_order_relaxed)
     <<" | SlowFrames>8ms="<<slowInferenceFrames.load(std::memory_order_relaxed)
+    <<" | AimProxyFrames="<<aimProxyFrames.load(std::memory_order_relaxed)
+    <<" | AimMemoryFrames="<<aimMemoryFrames.load(std::memory_order_relaxed)
+    <<" | LockChanges="<<lockChanges.load(std::memory_order_relaxed)
+    <<" | LockAcquireFrames="<<lockAcquireFrames.load(std::memory_order_relaxed)
     <<" | AimRadiusPx="<<aimRadiusPx.load(std::memory_order_relaxed)
                 <<" | ClassHotkeysConfigured="<<([&](){uint64_t n=0;for(const auto& k:classHotkeyVirtualKeys)if(k.load(std::memory_order_relaxed))++n;return n;})()
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
