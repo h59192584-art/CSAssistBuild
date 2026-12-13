@@ -37,7 +37,7 @@ struct RuntimeSettingsFile {
     RuntimeClassHotkey triggerHotkey{};
     int aimRadiusPx=0;
     // [lock] sticky selection block.
-    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80,lockRadiusPx=90;
+    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80,lockRadiusPx=90,lockAcquireFrames=1;
     bool headProxy=true;
     double headProxyRatio=12.0; // percent of the body box height
 };
@@ -259,7 +259,8 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         if(!optInt("lock.hold_ms",candidate.lockHoldMs,0,1000)||
            !optInt("lock.memory_ms",candidate.lockMemoryMs,0,500)||
            !optInt("lock.jump_px",candidate.lockJumpPx,10,400)||
-           !optInt("lock.radius_px",candidate.lockRadiusPx,0,400)) {
+           !optInt("lock.radius_px",candidate.lockRadiusPx,0,400)||
+           !optInt("lock.acquire_frames",candidate.lockAcquireFrames,1,3)) {
             error="A [lock] value in runtime_params.ini is outside its valid range";
             return false;
         }
