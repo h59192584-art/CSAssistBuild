@@ -1459,10 +1459,12 @@ class Engine {
                     // the HEAD confidence threshold, so the sticky lock never starts and
                     // the aim stays on the body. While HEAD is missing, aim at the top
                     // of the nearest body box instead, keeping the HEAD class identity.
-                    // Only when HEAD is enabled: with HEAD unchecked the aim must
-                    // stay on the body point, not on the body's top edge.
+                    // Head proxy needs only the HEAD class to be enabled: it derives a
+                    // head point from the nearest body box, so BODY does not have to
+                    // take part in selection. With HEAD unchecked the aim stays on the
+                    // plain body point.
                     if(!aim&&headProxyEnabled.load(std::memory_order_relaxed)&&
-                       (activeClassMask&2u)!=0&&(activeClassMask&1u)!=0&&cfg.classes.size()>1) {
+                       (activeClassMask&2u)!=0&&cfg.classes.size()>1) {
                         const auto& bodyCfg=cfg.classes[0];
                         const double ratio=headProxyRatio.load(std::memory_order_relaxed);
                         bool haveProxy=false;
