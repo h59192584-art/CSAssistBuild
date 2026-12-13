@@ -277,6 +277,8 @@ std::atomic<uint64_t> aimProxyFrames{0},aimMemoryFrames{0},lockChanges{0};
 int pendingLockClass=-1,pendingLockCount=0;
 double lastAimPointX=0.0,lastAimPointY=0.0;
 bool haveLastAimPoint=false;
+double lastOriginX=208.0,lastOriginY=208.0;
+bool haveLastOrigin=false;
 std::chrono::steady_clock::time_point recoilUntil{};
 bool triggerAnyZoneHot=false; // set during selection, consumed by the trigger
 std::atomic<int> triggerHotkeyVk{0};
@@ -1329,6 +1331,28 @@ class Engine {
                 const bool reticleFound=crosshairOriginForFrame(capturedAt,frameW,frameH,aimOriginX,aimOriginY);
                 crosshairOriginUsingReticle.store(crosshairEnabled.load(std::memory_order_acquire)&&reticleFound,
                     std::memory_order_relaxed);
+                // RECOIL: firing kicks the view, so the reticle itself jumps as well
+                // as the targets. Detect either movement and, while the kick lasts,
+                // keep using the last valid reticle instead of the ROI-centre fallback
+                // (that fallback would shift the whole aim error by the recoil).
+                if(reticleFound) {
+                    const double kick=static_cast<double>(
+                        recoilPxPerFrame.load(std::memory_order_relaxed));
+                    if(kick>0.0&&haveLastOrigin) {
+                        const double dxOrigin=aimOriginX-lastOriginX;
+                        const double dyOrigin=aimOriginY-lastOriginY;
+                        if(std::abs(dxOrigin)>=kick||std::abs(dyOrigin)>=kick)
+                            recoilUntil=done+std::chrono::milliseconds(
+                                recoilHoldMs.load(std::memory_order_relaxed));
+                    }
+                    lastOriginX=aimOriginX;
+                    lastOriginY=aimOriginY;
+                    haveLastOrigin=true;
+                } else if(done<recoilUntil&&haveLastOrigin) {
+                    aimOriginX=lastOriginX;
+                    aimOriginY=lastOriginY;
+                }
+                const bool recoilActive=done<recoilUntil;
                 if(crosshairEnabled.load(std::memory_order_acquire)&&!reticleFound)
                     crosshairCenterFallbacks.fetch_add(1,std::memory_order_relaxed);
 
@@ -1338,7 +1362,6 @@ class Engine {
                 int aimClass=-1;
                 bool aimFromMemory=false;
                 bool aimFromProxy=false;
-                bool recoilActive=false;
                 double aimErrorX=0.0,aimErrorY=0.0;
     double aimBoxW=0.0,aimBoxH=0.0;
                 float aimConfidence=-1.0f;
@@ -1348,7 +1371,6 @@ class Engine {
                 if(controlSender) {
                     int previousClass=-1;
                     double previousX=208.0,previousY=208.0;
-                    recoilActive=done<recoilUntil;
                     bool lockValid=false;
                     {
                         std::lock_guard<std::mutex> lock(targetSelectionMtx);
