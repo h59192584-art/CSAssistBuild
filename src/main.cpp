@@ -262,6 +262,7 @@ std::atomic<bool> triggerFeatureEnabled{false};
 std::atomic<double> triggerZoneRatio{0.35};
 std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
 std::atomic<uint64_t> triggerFireCount{0};
+std::atomic<uint64_t> slowInferenceFrames{0}; // > 8 ms
 static bool envFlagA(const char* name) {
     char value[8]{};
     const DWORD length=GetEnvironmentVariableA(name,value,8);
@@ -281,6 +282,19 @@ class Engine {
     static constexpr size_t SlotCount = 3;
     ReadbackSlot slots[SlotCount];
     size_t nextSlot = 0;
+    // POOL(1): one allocation per ROI size instead of one per frame. A buffer is
+    // reused as soon as the consumers drop it (use_count()==1).
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> cpuFramePool_;
+    std::shared_ptr<std::vector<uint8_t>> acquireCpuFrame(size_t bytes) {
+        for(auto& buffer:cpuFramePool_) {
+            if(buffer.use_count()!=1)continue;
+            if(buffer->size()!=bytes)buffer->resize(bytes);
+            return buffer;
+        }
+        auto buffer=std::make_shared<std::vector<uint8_t>>(bytes);
+        cpuFramePool_.push_back(buffer);
+        return buffer;
+    }
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice rtdev{nullptr};
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -1018,13 +1032,13 @@ class Engine {
         {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
         readbackWakeCv.notify_all();
     }
-    void publishCpuFrame(std::vector<uint8_t> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
+    void publishCpuFrame(std::shared_ptr<std::vector<uint8_t>> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
         using clock=Clock;
         if(stopping.load())return;
         const auto completedAt=clock::now();
         const double age=std::chrono::duration<double,std::milli>(
             completedAt-capturedAt).count();
-        auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
+        std::shared_ptr<const std::vector<uint8_t>> frameData=std::move(out);
         bool published=false;
         // A sidecar must never replace the GPU inference mailbox or schedule host inference.
         if(gpuPathEnabled.load(std::memory_order_acquire)) {
@@ -1088,7 +1102,7 @@ class Engine {
                 wakeGeneration=readbackWakeGeneration;
             }
             bool hasPendingCopy=false;
-            std::vector<uint8_t> out;
+            std::shared_ptr<std::vector<uint8_t>> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
@@ -1121,7 +1135,7 @@ class Engine {
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
                         // Allocate before Map so an allocation exception cannot leave a mapped resource.
-                        out.resize(static_cast<size_t>(tw)*th*4);
+                        out=acquireCpuFrame(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
@@ -1130,7 +1144,7 @@ class Engine {
                             check_hresult(mapHr);
                         }
                         for(UINT row=0;row<th;++row)
-                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
+                            std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
@@ -1596,6 +1610,8 @@ class Engine {
                 auto results=ovDetector
                     ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
                     : detector->infer(*framePixels,frameW,frameH,stats);
+                if(stats.inferenceMs>8.0)
+                    slowInferenceFrames.fetch_add(1,std::memory_order_relaxed);
                 const auto done=clock::now();
                 publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,dispatchWaitMs);
             } catch(const std::exception& e) {
@@ -2070,7 +2086,9 @@ class Engine {
                 if(!diagnosticOnly.load()) {
                     const auto bytes=static_cast<size_t>(g.w)*g.h*4;
                     const auto* data=static_cast<const uint8_t*>(g.bits);
-                    std::vector<uint8_t> out(data,data+bytes);
+                    auto out=acquireCpuFrame(static_cast<size_t>(bytes));
+                    if(out->size()!=bytes)out->resize(bytes);
+                    std::memcpy(out->data(),data,bytes);
                     // BI_RGB leaves the alpha byte undefined. Normalize it for consumers.
                     for(size_t i=3;i<bytes;i+=4)out[i]=255;
                     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
@@ -3059,6 +3077,7 @@ public:
                 <<" | ClassEnabledMask="<<runtimeClassEnabledMask.load(std::memory_order_relaxed)
                 <<" | ClassHotkeyToggleCount="<<classHotkeyToggleCount.load(std::memory_order_relaxed)
     <<" | TriggerFires="<<triggerFireCount.load(std::memory_order_relaxed)
+    <<" | SlowFrames>8ms="<<slowInferenceFrames.load(std::memory_order_relaxed)
     <<" | AimRadiusPx="<<aimRadiusPx.load(std::memory_order_relaxed)
                 <<" | ClassHotkeysConfigured="<<([&](){uint64_t n=0;for(const auto& k:classHotkeyVirtualKeys)if(k.load(std::memory_order_relaxed))++n;return n;})()
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
