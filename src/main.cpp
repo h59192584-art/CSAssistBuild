@@ -259,7 +259,10 @@ std::atomic<int> aimRadiusPx{0};
 // dropout instead of handing the aim to the next priority class.
 std::atomic<int> lockHoldMs{250};    // class lock lifetime
 std::atomic<int> lockMemoryMs{120};  // keep the last point briefly
-std::atomic<int> lockJumpPx{80};     // controller reset distance                       // 0 = unlimited, 416-space pixels
+std::atomic<int> lockJumpPx{80};     // controller reset distance
+std::atomic<int> lockRadiusPx{90};   // same-class identity gate around the lock
+std::atomic<bool> headProxyEnabled{true}; // aim body-top when HEAD is not detected
+std::atomic<double> headProxyRatio{0.12}; // fraction of the body box height                       // 0 = unlimited, 416-space pixels
 std::atomic<int> triggerHotkeyVk{0};
 std::atomic<int> triggerHotkeyMods{0};
 std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
@@ -1318,6 +1321,7 @@ class Engine {
                 std::optional<std::pair<double,double>> previewAim;
                 int aimClass=-1;
                 bool aimFromMemory=false;
+                bool aimFromProxy=false;
                 double aimErrorX=0.0,aimErrorY=0.0;
     double aimBoxW=0.0,aimBoxH=0.0;
                 float aimConfidence=-1.0f;
@@ -1358,6 +1362,11 @@ class Engine {
                         const double mx=sameLockedClass?centerX-previousX:dx;
                         const double my=sameLockedClass?targetY-previousY:dy;
                         const double metric=mx*mx+my*my;
+                        // LOCK(3): identity gate. While locked, a same-class box that
+                        // jumped away is another enemy, not our target.
+                        const int lockRadius=lockRadiusPx.load(std::memory_order_relaxed);
+                        if(sameLockedClass&&lockRadius>0&&
+                           metric>static_cast<double>(lockRadius)*lockRadius)return;
                         // AIM-RADIUS: while the assist key is held, only targets inside
                         // the configured radius around the reticle stay eligible.
                         const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
@@ -1390,6 +1399,49 @@ class Engine {
                             lockedClassSeen=true;
                             consider(det);
                         }
+                    }
+                    // LOCK(4): at range the head is a ~10 px box and often falls below
+                    // the HEAD confidence threshold, so the sticky lock never starts and
+                    // the aim stays on the body. While HEAD is missing, aim at the top
+                    // of the nearest body box instead, keeping the HEAD class identity.
+                    if(!aim&&headProxyEnabled.load(std::memory_order_relaxed)&&
+                       (activeClassMask&1u)!=0&&cfg.classes.size()>1) {
+                        const auto& bodyCfg=cfg.classes[0];
+                        const double ratio=headProxyRatio.load(std::memory_order_relaxed);
+                        bool haveProxy=false;
+                        double bestProxyMetric=std::numeric_limits<double>::infinity();
+                        for(const auto& det:results) {
+                            if(det.classId!=0)continue;
+                            if(!std::isfinite(det.confidence))continue;
+                            if(det.confidence<std::max(cfg.minConfidence,bodyCfg.minConfidence))continue;
+                            const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
+                            if(!(boxW>0.0)||!(boxH>0.0))continue;
+                            const double centerX=det.x1+boxW*bodyCfg.xRatio;
+                            const double targetY=det.y1+boxH*ratio;
+                            if(!std::isfinite(centerX)||!std::isfinite(targetY))continue;
+                            const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
+                            const double px=lockValid?centerX-previousX:dx;
+                            const double py=lockValid?targetY-previousY:dy;
+                            const double proxyMetric=px*px+py*py;
+                            const int lockRadius=lockRadiusPx.load(std::memory_order_relaxed);
+                            if(lockValid&&lockRadius>0&&
+                               proxyMetric>static_cast<double>(lockRadius)*lockRadius)continue;
+                            const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
+                            if(radiusLimit>0&&assistHotkeyDown.load(std::memory_order_relaxed)&&
+                               dx*dx+dy*dy>static_cast<double>(radiusLimit)*radiusLimit)continue;
+                            if(proxyMetric>=bestProxyMetric)continue;
+                            bestProxyMetric=proxyMetric;
+                            haveProxy=true;
+                            aimErrorX=dx;
+                            aimErrorY=dy;
+                            aimClass=1;
+                            aimConfidence=det.confidence;
+                            aimBoxW=boxW;
+                            aimBoxH=boxH;
+                            previewAim=std::make_pair(centerX,targetY);
+                            aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
+                        }
+                        if(haveProxy)aimFromProxy=true;
                     }
                     if(!aim) {
                         const int memoryMs=lockMemoryMs.load(std::memory_order_relaxed);
@@ -2549,6 +2601,9 @@ public:
         lockHoldMs.store(settings.lockHoldMs,std::memory_order_release);
         lockMemoryMs.store(settings.lockMemoryMs,std::memory_order_release);
         lockJumpPx.store(settings.lockJumpPx,std::memory_order_release);
+        lockRadiusPx.store(settings.lockRadiusPx,std::memory_order_release);
+        headProxyEnabled.store(settings.headProxy,std::memory_order_release);
+        headProxyRatio.store(settings.headProxyRatio/100.0,std::memory_order_release);
     }
     void applyTriggerSettings(const RuntimeSettingsFile& settings) {
         aimRadiusPx.store(settings.aimRadiusPx,std::memory_order_release);
