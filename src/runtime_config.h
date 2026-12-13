@@ -37,7 +37,9 @@ struct RuntimeSettingsFile {
     RuntimeClassHotkey triggerHotkey{};
     int aimRadiusPx=0;
     // [lock] sticky selection block.
-    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80;
+    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80,lockRadiusPx=90;
+    bool headProxy=true;
+    double headProxyRatio=12.0; // percent of the body box height
 };
 
 namespace runtime_config_detail {
@@ -256,8 +258,19 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         };
         if(!optInt("lock.hold_ms",candidate.lockHoldMs,0,1000)||
            !optInt("lock.memory_ms",candidate.lockMemoryMs,0,500)||
-           !optInt("lock.jump_px",candidate.lockJumpPx,10,400)) {
+           !optInt("lock.jump_px",candidate.lockJumpPx,10,400)||
+           !optInt("lock.radius_px",candidate.lockRadiusPx,0,400)) {
             error="A [lock] value in runtime_params.ini is outside its valid range";
+            return false;
+        }
+        if(values.find("lock.head_proxy")!=values.end()&&
+           !parseBool(values,"lock.head_proxy",candidate.headProxy)) {
+            error="lock.head_proxy must be 0 or 1";
+            return false;
+        }
+        if(values.find("lock.head_proxy_ratio")!=values.end()&&
+           !parseDouble(values,"lock.head_proxy_ratio",candidate.headProxyRatio,1.0,40.0)) {
+            error="lock.head_proxy_ratio must be between 1 and 40";
             return false;
         }
     }
