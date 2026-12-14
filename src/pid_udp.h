@@ -430,6 +430,11 @@ class UdpPidSender {
     V3Adapter v3_;
     std::chrono::steady_clock::time_point v3FrameAt_{};
     int modelInputSize_=416;
+    // Frame-generation robust control inputs: the captured stream mixes real and
+    // interpolated frames, so both the frame age and the sample spacing jitter from
+    // frame to frame. Feeding the raw values makes V3's prediction horizon swing.
+    double softLatencyEmaMs_=-1.0;
+    double frameDtEma_=0.0;
 #endif
     PidSettings settings_;
     MotionControlState motionState_{};
@@ -491,6 +496,8 @@ public:
         pidY_.reset();
 #ifdef CSASSIST_V3_CONTROL
         v3_.configure(settings_.v3);v3_.reset();v3FrameAt_={};
+        softLatencyEmaMs_=-1.0;
+        frameDtEma_=0.0;
         if(makcu_)makcu_->takeWrittenMoves();
 #endif
         lastUpdate_={};
@@ -541,15 +548,29 @@ public:
 #ifdef CSASSIST_V3_CONTROL
         const double softwareFrameAgeMs=std::chrono::duration<double,std::milli>(now-sourceCapturedAt).count();
         V3Settings effectiveV3=settings_.v3;
-        effectiveV3.latencyMs=SoftwareLatencyWindow::resolveFrame(settings_.v3,softwareFrameAgeMs);
+        // Smooth the age over ~120 ms before deriving the prediction horizon.
+        {
+            const double raw=std::clamp(softwareFrameAgeMs,0.0,60.0);
+            if(softLatencyEmaMs_<0.0)softLatencyEmaMs_=raw;
+            else {
+                const double alpha=1.0-std::exp(-std::clamp(dt,0.001,0.05)/0.12);
+                softLatencyEmaMs_+=(raw-softLatencyEmaMs_)*alpha;
+            }
+        }
+        effectiveV3.latencyMs=SoftwareLatencyWindow::resolveFrame(settings_.v3,softLatencyEmaMs_);
         effectiveV3.autoLatency=false; // resolved at entry for this frame
         effectiveV3.maxStep=V3Adapter::maxStepForModelInput(modelInputSize_);
         v3_.configure(effectiveV3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
-        const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
+        const double frameDtRaw=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
             std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
         v3FrameAt_=sourceCapturedAt;
-        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
+        // Smooth the spacing handed to the controller as well: interpolated samples
+        // arrive at irregular phases, which made dt (and velocity) jump per frame.
+        const double frameDtClamped=std::clamp(frameDtRaw,0.002,0.05);
+        frameDtEma_=frameDtEma_==0.0?frameDtClamped:
+            0.8*frameDtEma_+0.2*frameDtClamped;
+        const auto out=v3_.update(ex,ey,now,frameDtEma_);
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
         if(settings_.directionBrake) {
