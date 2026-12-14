@@ -254,33 +254,7 @@ std::chrono::steady_clock::time_point qpc100nsToSteady(int64_t ticks) {
 }
 
 // AIM-RADIUS / TRIGGER: features added on top of v10.
-std::atomic<int> aimRadiusPx{0};
-// LOCK: sticky target selection; a locked class survives a short
-// dropout instead of handing the aim to the next priority class.
-std::atomic<int> lockHoldMs{250};    // class lock lifetime
-std::atomic<int> lockMemoryMs{120};  // keep the last point briefly
-std::atomic<int> lockJumpPx{80};     // controller reset distance
-std::atomic<int> lockRadiusPx{90};   // same-class identity gate around the lock
-std::atomic<bool> headProxyEnabled{true}; // aim body-top when HEAD is not detected
-std::atomic<double> headProxyRatio{0.12}; // fraction of the body box height
-std::atomic<int> lockAcquireFrames{1};    // consecutive frames before a new lock
-// SMART: pick head vs body by box size instead of the priority numbers.
-std::atomic<bool> smartPriority{false};
-std::atomic<int> smartHeadMinPx{12};
-// RECOIL: a coherent per-frame jump of the whole target is weapon kick, not a
-// new target. Do not reset the controller and keep the current lock.
-std::atomic<int> recoilPxPerFrame{6};
-std::atomic<int> recoilHoldMs{140};
-std::atomic<bool> triggerAnyZone{true};
-std::atomic<uint64_t> triggerAnyFires{0};
-std::atomic<uint64_t> aimProxyFrames{0},aimMemoryFrames{0},lockChanges{0};
-int pendingLockClass=-1,pendingLockCount=0;
-double lastAimPointX=0.0,lastAimPointY=0.0;
-bool haveLastAimPoint=false;
-double lastOriginX=208.0,lastOriginY=208.0;
-bool haveLastOrigin=false;
-std::chrono::steady_clock::time_point recoilUntil{};
-bool triggerAnyZoneHot=false; // set during selection, consumed by the trigger
+std::atomic<int> aimRadiusPx{0};                       // 0 = unlimited, 416-space pixels
 std::atomic<int> triggerHotkeyVk{0};
 std::atomic<int> triggerHotkeyMods{0};
 std::atomic<bool> triggerArmed{false};                 // hold-to-arm hotkey state
@@ -288,7 +262,6 @@ std::atomic<bool> triggerFeatureEnabled{false};
 std::atomic<double> triggerZoneRatio{0.35};
 std::atomic<int> triggerDelayMs{30},triggerHoldMs{40},triggerCooldownMs{120};
 std::atomic<uint64_t> triggerFireCount{0};
-std::atomic<uint64_t> slowInferenceFrames{0}; // > 8 ms
 static bool envFlagA(const char* name) {
     char value[8]{};
     const DWORD length=GetEnvironmentVariableA(name,value,8);
@@ -308,19 +281,6 @@ class Engine {
     static constexpr size_t SlotCount = 3;
     ReadbackSlot slots[SlotCount];
     size_t nextSlot = 0;
-    // POOL(1): one allocation per ROI size instead of one per frame. A buffer is
-    // reused as soon as the consumers drop it (use_count()==1).
-    std::vector<std::shared_ptr<std::vector<uint8_t>>> cpuFramePool_;
-    std::shared_ptr<std::vector<uint8_t>> acquireCpuFrame(size_t bytes) {
-        for(auto& buffer:cpuFramePool_) {
-            if(buffer.use_count()!=1)continue;
-            if(buffer->size()!=bytes)buffer->resize(bytes);
-            return buffer;
-        }
-        auto buffer=std::make_shared<std::vector<uint8_t>>(bytes);
-        cpuFramePool_.push_back(buffer);
-        return buffer;
-    }
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice rtdev{nullptr};
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
@@ -793,9 +753,6 @@ class Engine {
         base.triggerHotkey=RuntimeClassHotkey{triggerHotkeyVk.load(std::memory_order_acquire),
             triggerHotkeyMods.load(std::memory_order_acquire)};
         base.aimRadiusPx=aimRadiusPx.load(std::memory_order_acquire);
-        base.lockHoldMs=lockHoldMs.load(std::memory_order_acquire);
-        base.lockMemoryMs=lockMemoryMs.load(std::memory_order_acquire);
-        base.lockJumpPx=lockJumpPx.load(std::memory_order_acquire);
         base.idleInferenceFps=idleInferenceFps.load(std::memory_order_acquire);
                         base.activeInferenceFps=activeInferenceFps.load(std::memory_order_acquire);
                         {std::lock_guard<std::mutex> lock(inferenceRateMtx);base.resource=resourceGovernor.settings();}
@@ -812,7 +769,6 @@ class Engine {
                             }
                             configureClassHotkeys(next);
                             applyTriggerSettings(next);
-                            applyLockSettings(next);
                             idleInferenceFps.store(next.idleInferenceFps,std::memory_order_release);
                             activeInferenceFps.store(next.activeInferenceFps,std::memory_order_release);
                             {std::lock_guard<std::mutex> lock(inferenceRateMtx);resourceGovernor.configure(next.resource); }
@@ -1062,13 +1018,13 @@ class Engine {
         {std::lock_guard<std::mutex> lock(readbackWakeMtx);}
         readbackWakeCv.notify_all();
     }
-    void publishCpuFrame(std::shared_ptr<std::vector<uint8_t>> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
+    void publishCpuFrame(std::vector<uint8_t> out, UINT completedWidth, UINT completedHeight, Clock::time_point capturedAt) {
         using clock=Clock;
         if(stopping.load())return;
         const auto completedAt=clock::now();
         const double age=std::chrono::duration<double,std::milli>(
             completedAt-capturedAt).count();
-        std::shared_ptr<const std::vector<uint8_t>> frameData=std::move(out);
+        auto frameData=std::make_shared<const std::vector<uint8_t>>(std::move(out));
         bool published=false;
         // A sidecar must never replace the GPU inference mailbox or schedule host inference.
         if(gpuPathEnabled.load(std::memory_order_acquire)) {
@@ -1132,7 +1088,7 @@ class Engine {
                 wakeGeneration=readbackWakeGeneration;
             }
             bool hasPendingCopy=false;
-            std::shared_ptr<std::vector<uint8_t>> out;
+            std::vector<uint8_t> out;
             clock::time_point capturedAt{};
             UINT completedWidth=0,completedHeight=0;
             bool gotFrame=false;
@@ -1165,7 +1121,7 @@ class Engine {
                             if(ready[i] && i!=newest)slots[i].pending=false;
 
                         // Allocate before Map so an allocation exception cannot leave a mapped resource.
-                        out=acquireCpuFrame(static_cast<size_t>(tw)*th*4);
+                        out.resize(static_cast<size_t>(tw)*th*4);
                         D3D11_MAPPED_SUBRESOURCE map{};
                         const HRESULT mapHr=ctx->Map(
                             slots[newest].texture.get(),0,D3D11_MAP_READ,0,&map);
@@ -1174,7 +1130,7 @@ class Engine {
                             check_hresult(mapHr);
                         }
                         for(UINT row=0;row<th;++row)
-                            std::memcpy(out->data()+static_cast<size_t>(row)*tw*4,
+                            std::memcpy(out.data()+static_cast<size_t>(row)*tw*4,
                                 static_cast<const uint8_t*>(map.pData)+
                                     static_cast<size_t>(row)*map.RowPitch,
                                 static_cast<size_t>(tw)*4);
@@ -1331,28 +1287,6 @@ class Engine {
                 const bool reticleFound=crosshairOriginForFrame(capturedAt,frameW,frameH,aimOriginX,aimOriginY);
                 crosshairOriginUsingReticle.store(crosshairEnabled.load(std::memory_order_acquire)&&reticleFound,
                     std::memory_order_relaxed);
-                // RECOIL: firing kicks the view, so the reticle itself jumps as well
-                // as the targets. Detect either movement and, while the kick lasts,
-                // keep using the last valid reticle instead of the ROI-centre fallback
-                // (that fallback would shift the whole aim error by the recoil).
-                if(reticleFound) {
-                    const double kick=static_cast<double>(
-                        recoilPxPerFrame.load(std::memory_order_relaxed));
-                    if(kick>0.0&&haveLastOrigin) {
-                        const double dxOrigin=aimOriginX-lastOriginX;
-                        const double dyOrigin=aimOriginY-lastOriginY;
-                        if(std::abs(dxOrigin)>=kick||std::abs(dyOrigin)>=kick)
-                            recoilUntil=done+std::chrono::milliseconds(
-                                recoilHoldMs.load(std::memory_order_relaxed));
-                    }
-                    lastOriginX=aimOriginX;
-                    lastOriginY=aimOriginY;
-                    haveLastOrigin=true;
-                } else if(done<recoilUntil&&haveLastOrigin) {
-                    aimOriginX=lastOriginX;
-                    aimOriginY=lastOriginY;
-                }
-                const bool recoilActive=done<recoilUntil;
                 if(crosshairEnabled.load(std::memory_order_acquire)&&!reticleFound)
                     crosshairCenterFallbacks.fetch_add(1,std::memory_order_relaxed);
 
@@ -1361,7 +1295,6 @@ class Engine {
                 std::optional<std::pair<double,double>> previewAim;
                 int aimClass=-1;
                 bool aimFromMemory=false;
-                bool aimFromProxy=false;
                 double aimErrorX=0.0,aimErrorY=0.0;
     double aimBoxW=0.0,aimBoxH=0.0;
                 float aimConfidence=-1.0f;
@@ -1374,15 +1307,13 @@ class Engine {
                     bool lockValid=false;
                     {
                         std::lock_guard<std::mutex> lock(targetSelectionMtx);
-                        const int holdMs=lockHoldMs.load(std::memory_order_relaxed);
+                        // LOCK: a selected class stays selected for 300 ms (measured in
+                        // capture time, so a slow frame cannot shorten the window).
                         const long long lockAgeMs=lockedTargetClass>=0?
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 capturedAt-lockedTargetAt).count():
                             std::numeric_limits<long long>::max();
-                        // During recoil keep the previous class locked even when its
-                        // detections moved out of the identity radius.
-                        lockValid=lockedTargetClass>=0&&
-                            (lockAgeMs<holdMs||recoilActive);
+                        lockValid=lockedTargetClass>=0&&lockAgeMs<300;
                         if(lockValid) {
                             previousClass=lockedTargetClass;
                             previousX=lockedTargetX;
@@ -1395,19 +1326,7 @@ class Engine {
                         if((activeClassMask&(1u<<det.classId))==0)return;
                         if(!std::isfinite(det.confidence)||
                            det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))return;
-                        const double boxW0=det.x2-det.x1,boxH0=det.y2-det.y1;
-                        // SMART: head only when the head box is large enough to trust,
-                        // otherwise that detection is ignored so the body wins.
-                        int priority=classCfg.priority;
-                        if(smartPriority.load(std::memory_order_relaxed)) {
-                            const int minHead=smartHeadMinPx.load(std::memory_order_relaxed);
-                            if(det.classId==1) {
-                                if(boxH0<static_cast<double>(minHead))return;
-                                priority=1;
-                            } else if(det.classId==0) {
-                                priority=2;
-                            }
-                        }
+                        const int priority=classCfg.priority;
                         const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
                         const double centerX=det.x1+boxW*classCfg.xRatio;
                         const double targetY=det.y1+boxH*classCfg.yRatio;
@@ -1417,17 +1336,11 @@ class Engine {
                         const double mx=sameLockedClass?centerX-previousX:dx;
                         const double my=sameLockedClass?targetY-previousY:dy;
                         const double metric=mx*mx+my*my;
-                        // LOCK(3): identity gate. While locked, a same-class box that
-                        // jumped away is another enemy, not our target.
-                        // During recoil the whole scene shifts, so allow a wider gate,
-                        // but never drop the gate: disabling it let the aim hop to any
-                        // other same-class enemy while firing.
-                        const int lockRadius=lockRadiusPx.load(std::memory_order_relaxed);
-                        const double gatePx=recoilActive?
-                            static_cast<double>(lockRadius)*2.0:static_cast<double>(lockRadius);
-                        if(sameLockedClass&&lockRadius>0&&metric>gatePx*gatePx)return;
-                        // AIM-RADIUS: while the assist key is held, only targets inside
-                        // the configured radius around the reticle stay eligible.
+                        // Identity gate: while locked, a same-class box that jumped more
+                        // than 90 px away is a different enemy, not our target.
+                        if(sameLockedClass&&metric>90.0*90.0)return;
+                        // AIM-RADIUS: measured from the reticle itself, not from the
+                        // previous lock point (the old code mixed the two distances).
                         const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
                         if(radiusLimit>0&&
                            assistHotkeyDown.load(std::memory_order_relaxed)&&
@@ -1448,117 +1361,21 @@ class Engine {
                             aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
                         }
                     };
-                    // LOCK(1): while the lock is alive the locked class outranks the
-                    // priority order, so a one-frame head dropout cannot hand the aim
-                    // to the body and make the reticle pump up and down.
-                    bool lockedClassSeen=false;
+                    // LOCK(1): the locked class outranks the priority numbers, so one
+                    // missing head frame cannot hand the aim to the body and back.
                     if(lockValid) {
-                        for(const auto& det:results) {
-                            if(det.classId!=previousClass)continue;
-                            lockedClassSeen=true;
-                            consider(det);
-                        }
-                    }
-                    // LOCK(4): at range the head is a ~10 px box and often falls below
-                    // the HEAD confidence threshold, so the sticky lock never starts and
-                    // the aim stays on the body. While HEAD is missing, aim at the top
-                    // of the nearest body box instead, keeping the HEAD class identity.
-                    // Head proxy needs only the HEAD class to be enabled: it derives a
-                    // head point from the nearest body box, so BODY does not have to
-                    // take part in selection. With HEAD unchecked the aim stays on the
-                    // plain body point.
-                    if(!aim&&headProxyEnabled.load(std::memory_order_relaxed)&&
-                       !smartPriority.load(std::memory_order_relaxed)&&
-                       (activeClassMask&2u)!=0&&cfg.classes.size()>1) {
-                        const auto& bodyCfg=cfg.classes[0];
-                        const double ratio=headProxyRatio.load(std::memory_order_relaxed);
-                        bool haveProxy=false;
-                        double bestProxyMetric=std::numeric_limits<double>::infinity();
-                        for(const auto& det:results) {
-                            if(det.classId!=0)continue;
-                            if(!std::isfinite(det.confidence))continue;
-                            if(det.confidence<std::max(cfg.minConfidence,bodyCfg.minConfidence))continue;
-                            const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
-                            if(!(boxW>0.0)||!(boxH>0.0))continue;
-                            const double centerX=det.x1+boxW*bodyCfg.xRatio;
-                            const double targetY=det.y1+boxH*ratio;
-                            if(!std::isfinite(centerX)||!std::isfinite(targetY))continue;
-                            const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
-                            const double px=lockValid?centerX-previousX:dx;
-                            const double py=lockValid?targetY-previousY:dy;
-                            const double proxyMetric=px*px+py*py;
-                            const int lockRadius=lockRadiusPx.load(std::memory_order_relaxed);
-                            if(lockValid&&lockRadius>0&&
-                               proxyMetric>static_cast<double>(lockRadius)*lockRadius)continue;
-                            const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
-                            if(radiusLimit>0&&assistHotkeyDown.load(std::memory_order_relaxed)&&
-                               dx*dx+dy*dy>static_cast<double>(radiusLimit)*radiusLimit)continue;
-                            if(proxyMetric>=bestProxyMetric)continue;
-                            bestProxyMetric=proxyMetric;
-                            haveProxy=true;
-                            aimErrorX=dx;
-                            aimErrorY=dy;
-                            aimClass=1;
-                            aimConfidence=det.confidence;
-                            aimBoxW=boxW;
-                            aimBoxH=boxH;
-                            previewAim=std::make_pair(centerX,targetY);
-                            aim=std::make_pair(centerX/416.0*frameW,targetY/416.0*frameH);
-                        }
-                        if(haveProxy) {
-                            aimFromProxy=true;
-                            aimProxyFrames.fetch_add(1,std::memory_order_relaxed);
-                        }
-                    }
-                    // TRIG(any): the trigger may fire when the reticle crosses ANY
-                    // eligible box, not only the selected/locked one.
-                    triggerAnyZoneHot=false;
-                    if(triggerAnyZone.load(std::memory_order_relaxed)) {
-                        const double zone=triggerZoneRatio.load(std::memory_order_relaxed);
-                        for(const auto& det:results) {
-                            if(det.classId<0||det.classId>=static_cast<int>(cfg.classes.size()))continue;
-                            const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
-                            if((activeClassMask&(1u<<det.classId))==0)continue;
-                            if(!std::isfinite(det.confidence)||
-                               det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))continue;
-                            const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
-                            if(!(boxW>0.0)||!(boxH>0.0))continue;
-                            const double centerX=det.x1+boxW*classCfg.xRatio;
-                            const double centerY=det.y1+boxH*classCfg.yRatio;
-                            const double halfW=boxW*zone*0.5,halfH=boxH*zone*0.5;
-                            if(std::abs(centerX-aimOriginX)<=halfW&&
-                               std::abs(centerY-aimOriginY)<=halfH) {
-                                triggerAnyZoneHot=true;
-                                break;
-                            }
-                        }
-                    }
-                    // RECOIL bookkeeping: a coherent jump of the aim point is weapon
-                    // kick; arm the hold window so the controller is not reset.
-                    if(aim&&previewAim) {
-                        if(haveLastAimPoint) {
-                            const double dy=previewAim->second-lastAimPointY;
-                            const double dx=previewAim->first-lastAimPointX;
-                            const double kick=recoilPxPerFrame.load(std::memory_order_relaxed);
-                            if(std::abs(dy)>=kick&&std::abs(dy)>=std::abs(dx)) {
-                                recoilUntil=done+std::chrono::milliseconds(
-                                    recoilHoldMs.load(std::memory_order_relaxed));
-                            }
-                        }
-                        lastAimPointX=previewAim->first;
-                        lastAimPointY=previewAim->second;
-                        haveLastAimPoint=true;
+                        for(const auto& det:results)
+                            if(det.classId==previousClass)consider(det);
                     }
                     if(!aim) {
-                        const int memoryMs=lockMemoryMs.load(std::memory_order_relaxed);
-                        const long long memoryAgeMs=
+                        const long long memoryAgeMs=lockedTargetClass>=0?
                             std::chrono::duration_cast<std::chrono::milliseconds>(
-                                done-lockedTargetAt).count();
-                        const bool memoryValid=lockValid&&memoryMs>0&&memoryAgeMs<memoryMs;
-                        if(memoryValid) {
-                            // LOCK(2): keep pulling to the last known point for a short
-                            // window instead of jumping to another class. The box size is
-                            // unknown here, so the auto-trigger zone stays closed.
+                                capturedAt-lockedTargetAt).count():
+                            std::numeric_limits<long long>::max();
+                        if(lockValid&&memoryAgeMs<80) {
+                            // LOCK(2): short memory: keep the last point for 80 ms
+                            // instead of jumping to another class. The box size is
+                            // unknown, so the auto-trigger zone stays closed.
                             aimErrorX=previousX-aimOriginX;
                             aimErrorY=previousY-aimOriginY;
                             aimClass=previousClass;
@@ -1568,7 +1385,6 @@ class Engine {
                             previewAim=std::make_pair(previousX,previousY);
                             aim=std::make_pair(previousX/416.0*frameW,previousY/416.0*frameH);
                             aimFromMemory=true;
-                            aimMemoryFrames.fetch_add(1,std::memory_order_relaxed);
                         } else {
                             for(const auto& det:results)consider(det);
                         }
@@ -1639,18 +1455,15 @@ class Engine {
 
                 if(isLatest && aim && previewAim && !aimFromMemory) {
                     std::lock_guard<std::mutex> lock(targetSelectionMtx);
-                    // ACQ: a brand new class must persist N frames before it owns
-                    // the lock, so a single-frame false positive cannot start one.
-                    const int need=std::max(1,lockAcquireFrames.load(std::memory_order_relaxed));
+                    // ACQ: a new class must be picked twice in a row before it owns
+                    // the lock; one noisy frame cannot steal the target.
                     if(aimClass!=lockedTargetClass) {
                         if(pendingLockClass==aimClass)++pendingLockCount;
                         else {pendingLockClass=aimClass;pendingLockCount=1;}
                     } else {
-                        pendingLockClass=aimClass;pendingLockCount=need;
+                        pendingLockClass=aimClass;pendingLockCount=2;
                     }
-                    if(pendingLockCount>=need) {
-                        if(lockedTargetClass>=0&&lockedTargetClass!=aimClass)
-                            lockChanges.fetch_add(1,std::memory_order_relaxed);
+                    if(pendingLockCount>=2) {
                         lockedTargetClass=aimClass;
                         lockedTargetX=previewAim->first;
                         lockedTargetY=previewAim->second;
@@ -1704,10 +1517,8 @@ class Engine {
                         const double targetY=aim->second;
                         const double jumpX=targetX-lastPidTargetX;
                         const double jumpY=targetY-lastPidTargetY;
-                const double jumpPx=static_cast<double>(
-                    lockJumpPx.load(std::memory_order_relaxed));
                         if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
-                           (!recoilActive&&jumpX*jumpX+jumpY*jumpY>jumpPx*jumpPx)) {
+                           jumpX*jumpX+jumpY*jumpY>80.0*80.0) {
                             controlSender->reset();
                         }
                         lastPidTargetClass=aimClass;
@@ -1720,13 +1531,9 @@ class Engine {
                            triggerFeatureEnabled.load(std::memory_order_relaxed)) {
                             const double zone=triggerZoneRatio.load(std::memory_order_relaxed);
                             const double halfW=aimBoxW*zone*0.5,halfH=aimBoxH*zone*0.5;
-                            const bool selectedInZone=aimBoxW>0.0&&
-                                std::abs(aimErrorX)<=halfW&&std::abs(aimErrorY)<=halfH;
-                            if(selectedInZone||triggerAnyZoneHot) {
+                            if(std::abs(aimErrorX)<=halfW&&std::abs(aimErrorY)<=halfH) {
                                 controlSender->requestTrigger(observationNow);
                                 triggerFireCount.fetch_add(1,std::memory_order_relaxed);
-                                if(!selectedInZone&&triggerAnyZoneHot)
-                                    triggerAnyFires.fetch_add(1,std::memory_order_relaxed);
                             } else {
                                 controlSender->cancelTrigger();
                             }
@@ -1835,8 +1642,6 @@ class Engine {
                 auto results=ovDetector
                     ? ovDetector->infer(*framePixels,frameW,frameH,stats,workerId)
                     : detector->infer(*framePixels,frameW,frameH,stats);
-                if(stats.inferenceMs>8.0)
-                    slowInferenceFrames.fetch_add(1,std::memory_order_relaxed);
                 const auto done=clock::now();
                 publishResult(std::move(results),stats,framePixels,frameW,frameH,capturedAt,done,dispatchWaitMs);
             } catch(const std::exception& e) {
@@ -2311,11 +2116,9 @@ class Engine {
                 if(!diagnosticOnly.load()) {
                     const auto bytes=static_cast<size_t>(g.w)*g.h*4;
                     const auto* data=static_cast<const uint8_t*>(g.bits);
-                    auto out=acquireCpuFrame(static_cast<size_t>(bytes));
-                    if(out->size()!=bytes)out->resize(bytes);
-                    std::memcpy(out->data(),data,bytes);
+                    std::vector<uint8_t> out(data,data+bytes);
                     // BI_RGB leaves the alpha byte undefined. Normalize it for consumers.
-                    for(size_t i=3;i<bytes;i+=4)(*out)[i]=255;
+                    for(size_t i=3;i<bytes;i+=4)out[i]=255;
                     const double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
                     {std::lock_guard<std::mutex> lock(mtx);fw=sw;fh=sh;ms=ms==0?elapsed:0.15*elapsed+0.85*ms;callbackWorkMs=ms;}
                     publishCpuFrame(std::move(out),static_cast<UINT>(g.w),static_cast<UINT>(g.h),began);
@@ -2721,20 +2524,6 @@ public:
     // SAVE/APPLY path: the desktop writes [trigger] into runtime_params.ini, the
     // watcher reloads it and this pushes the values into the running session, so
     // no restart is needed for zone/delay/hold/cooldown/hotkey/radius changes.
-    void applyLockSettings(const RuntimeSettingsFile& settings) {
-        lockHoldMs.store(settings.lockHoldMs,std::memory_order_release);
-        lockMemoryMs.store(settings.lockMemoryMs,std::memory_order_release);
-        lockJumpPx.store(settings.lockJumpPx,std::memory_order_release);
-        lockRadiusPx.store(settings.lockRadiusPx,std::memory_order_release);
-        headProxyEnabled.store(settings.headProxy,std::memory_order_release);
-        headProxyRatio.store(settings.headProxyRatio/100.0,std::memory_order_release);
-        lockAcquireFrames.store(settings.lockAcquireFrames,std::memory_order_release);
-        smartPriority.store(settings.smartPriority,std::memory_order_release);
-        smartHeadMinPx.store(settings.smartHeadMinPx,std::memory_order_release);
-        recoilPxPerFrame.store(settings.recoilPxPerFrame,std::memory_order_release);
-        recoilHoldMs.store(settings.recoilHoldMs,std::memory_order_release);
-        triggerAnyZone.store(settings.triggerAnyZone,std::memory_order_release);
-    }
     void applyTriggerSettings(const RuntimeSettingsFile& settings) {
         aimRadiusPx.store(settings.aimRadiusPx,std::memory_order_release);
         triggerZoneRatio.store(settings.triggerZonePct/100.0,std::memory_order_release);
@@ -2763,7 +2552,6 @@ public:
         {std::lock_guard<std::mutex> lock(settingsMtx);runtimePidSettings=settings.pid;}
         configureClassHotkeys(settings);
         applyTriggerSettings(settings);
-        applyLockSettings(settings);
         idleInferenceFps.store(settings.idleInferenceFps,std::memory_order_release);
         activeInferenceFps.store(settings.activeInferenceFps,std::memory_order_release);
         runtimeCrosshairSettings=settings.crosshair;
@@ -3317,13 +3105,6 @@ public:
                 <<" | ClassEnabledMask="<<runtimeClassEnabledMask.load(std::memory_order_relaxed)
                 <<" | ClassHotkeyToggleCount="<<classHotkeyToggleCount.load(std::memory_order_relaxed)
     <<" | TriggerFires="<<triggerFireCount.load(std::memory_order_relaxed)
-    <<" | SlowFrames>8ms="<<slowInferenceFrames.load(std::memory_order_relaxed)
-    <<" | AimProxyFrames="<<aimProxyFrames.load(std::memory_order_relaxed)
-    <<" | AimMemoryFrames="<<aimMemoryFrames.load(std::memory_order_relaxed)
-    <<" | LockChanges="<<lockChanges.load(std::memory_order_relaxed)
-    <<" | LockAcquireFrames="<<lockAcquireFrames.load(std::memory_order_relaxed)
-    <<" | TriggerAnyFires="<<triggerAnyFires.load(std::memory_order_relaxed)
-    <<" | SmartPriority="<<(smartPriority.load(std::memory_order_relaxed)?1:0)
     <<" | AimRadiusPx="<<aimRadiusPx.load(std::memory_order_relaxed)
                 <<" | ClassHotkeysConfigured="<<([&](){uint64_t n=0;for(const auto& k:classHotkeyVirtualKeys)if(k.load(std::memory_order_relaxed))++n;return n;})()
                 <<" | HotkeyHeld="<<(assistHotkeyDown.load()?1:0)
