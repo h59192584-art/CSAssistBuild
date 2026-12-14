@@ -150,10 +150,10 @@ namespace CSAssist.Desktop {
   public static string Ini(Dictionary<string,string>d,int revision){var s=new StringBuilder();Action<string,string> put=(k,v)=>s.AppendLine(k+"="+v);Func<string,string> b=k=>d[k]=="true"?"1":"0";s.AppendLine("[global]");put("revision",revision.ToString(C));foreach(var k in new[]{"roi","idle_inference_fps","active_inference_fps"})put(k,d[k]);put("crosshair_enabled",b("crosshair_enabled"));s.AppendLine("[resource]");put("enabled",b("adaptive_gpu"));put("minimum_fps",d["adaptive_min_fps"]);put("high",d["gpu_high"]);put("low",d["gpu_low"]);s.AppendLine("[pid]");foreach(var k in new[]{"kp_x","ki_x","kd_x","kp_y","ki_y","kd_y","deadzone","max_move","smooth","derivative_filter_ms","latency_comp_ms","max_prediction_ms","max_lead_px","velocity_alpha","max_target_speed"})put(k,d[k]);put("min_confidence",d["confidence"]);put("direction_brake",b("direction_brake"));put("prediction_enabled",b("prediction_enabled"));foreach(var spec in Specs.Where(x=>x.Key.StartsWith("v3_")&&x.Key!="v3_latency_mode"))put(spec.Key,spec.Bool?b(spec.Key):d[spec.Key]);put("v3_auto_latency",d["v3_latency_mode"]=="auto"?"1":"0");s.AppendLine("[classes]");foreach(var spec in Specs.Where(x=>x.Key.StartsWith("class")))put(spec.Key,spec.Bool?b(spec.Key):d[spec.Key]);s.AppendLine("[crosshair]");put("mode",Array.IndexOf(new[]{"sampled-hsv","manual-hsv","manual-rgb"},d["crosshair_mode"]).ToString(C));foreach(var spec in Specs.Where(x=>x.Key.StartsWith("crosshair_")&&x.Key!="crosshair_mode"&&x.Key!="crosshair_enabled"))put(spec.Key.Substring(10),d[spec.Key]);s.AppendLine("[trigger]");put("enabled",b("trigger_enabled"));put("zone",d["trigger_zone"]);put("delay",d["trigger_delay"]);put("hold",d["trigger_hold"]);put("cooldown",d["trigger_cooldown"]);put("hotkey",d["trigger_hotkey"]);
        put("any_zone",b("trigger_any_zone"));put("aim_radius",d["aim_radius"]);
        s.AppendLine("[lock]");
-       int lockHold=250,lockMem=120,lockJump=80,lockRad=90,lockAcq=1;
+       int lockHold=250,lockMem=70,lockJump=80,lockRad=90,lockAcq=1;
        switch(d["lock_mode"]) {
-        case "light": lockHold=170;lockMem=50;lockRad=70;lockAcq=1;break;
-        case "sticky": lockHold=350;lockMem=170;lockRad=110;lockAcq=2;break;
+        case "light": lockHold=170;lockMem=40;lockRad=70;lockAcq=1;break;
+        case "sticky": lockHold=350;lockMem=120;lockRad=110;lockAcq=2;break;
         default: break;
        }
        int recoilPx=6,recoilHold=140;
