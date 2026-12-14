@@ -513,6 +513,7 @@ class Engine {
     TargetMotionPredictor motionPredictor;
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
+    double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
@@ -1296,6 +1297,7 @@ class Engine {
                 std::optional<std::pair<double,double>> previewAim;
                 int aimClass=-1;
                 bool aimFromMemory=false;
+                bool sameClassContinuation=false;
                 double aimErrorX=0.0,aimErrorY=0.0;
     double aimBoxW=0.0,aimBoxH=0.0;
                 float aimConfidence=-1.0f;
@@ -1321,12 +1323,28 @@ class Engine {
                             previousY=lockedTargetY;
                         }
                     }
+                    // TRACK: association distance is measured to the predicted
+                    // position (last point + velocity x time), not the stale point.
+                    double predictedX=previousX,predictedY=previousY;
+                    if(lockValid) {
+                        const double ageMs=static_cast<double>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                capturedAt-lockedTargetAt).count());
+                        const double spanMs=std::clamp(ageMs,0.0,60.0);
+                        predictedX+=lockedTargetVx*spanMs;
+                        predictedY+=lockedTargetVy*spanMs;
+                    }
                     auto consider=[&](const YoloDetection& det) {
                         if(det.classId<0||det.classId>=static_cast<int>(cfg.classes.size()))return;
                         const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
                         if((activeClassMask&(1u<<det.classId))==0)return;
-                        if(!std::isfinite(det.confidence)||
-                           det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))return;
+                        // HYSTERESIS: acquiring needs the normal threshold; keeping
+                        // the already locked class accepts ~0.07 lower confidence, so a
+                        // far small head does not drop the lock for one weak frame.
+                        float confFloor=std::max(cfg.minConfidence,classCfg.minConfidence);
+                        if(lockValid&&det.classId==previousClass)
+                            confFloor=std::max(0.12f,confFloor-0.07f);
+                        if(!std::isfinite(det.confidence)||det.confidence<confFloor)return;
                         const int priority=classCfg.priority;
                         const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
                         const double centerX=det.x1+boxW*classCfg.xRatio;
@@ -1334,8 +1352,8 @@ class Engine {
                         if(!std::isfinite(centerX)||!std::isfinite(targetY))return;
                         const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
                         const bool sameLockedClass=lockValid&&det.classId==previousClass;
-                        const double mx=sameLockedClass?centerX-previousX:dx;
-                        const double my=sameLockedClass?targetY-previousY:dy;
+                        const double mx=sameLockedClass?centerX-predictedX:dx;
+                        const double my=sameLockedClass?targetY-predictedY:dy;
                         const double metric=mx*mx+my*my;
                         // Identity gate: while locked, a same-class box that jumped more
                         // than 90 px away is a different enemy, not our target.
@@ -1374,22 +1392,36 @@ class Engine {
                                 capturedAt-lockedTargetAt).count():
                             std::numeric_limits<long long>::max();
                         if(lockValid&&memoryAgeMs<80) {
-                            // LOCK(2): short memory: keep the last point for 80 ms
-                            // instead of jumping to another class. The box size is
-                            // unknown, so the auto-trigger zone stays closed.
-                            aimErrorX=previousX-aimOriginX;
-                            aimErrorY=previousY-aimOriginY;
+                            // LOCK(2): short memory: keep pulling to the extrapolated
+                            // point for 80 ms instead of jumping to another class.
+                            // Displacement is clamped so one bad velocity sample cannot
+                            // drag the aim across the screen. The box size is unknown,
+                            // so the auto-trigger zone stays closed.
+                            const double spanMs=std::clamp(
+                                static_cast<double>(memoryAgeMs),0.0,80.0);
+                            double memX=previousX+lockedTargetVx*spanMs;
+                            double memY=previousY+lockedTargetVy*spanMs;
+                            const double offX=memX-previousX,offY=memY-previousY;
+                            const double offLen=std::sqrt(offX*offX+offY*offY);
+                            if(offLen>60.0) {
+                                memX=previousX+offX*60.0/offLen;
+                                memY=previousY+offY*60.0/offLen;
+                            }
+                            aimErrorX=memX-aimOriginX;
+                            aimErrorY=memY-aimOriginY;
                             aimClass=previousClass;
                             aimConfidence=0.0f;
                             aimBoxW=0.0;
                             aimBoxH=0.0;
-                            previewAim=std::make_pair(previousX,previousY);
-                            aim=std::make_pair(previousX/416.0*frameW,previousY/416.0*frameH);
+                            previewAim=std::make_pair(memX,memY);
+                            aim=std::make_pair(memX/416.0*frameW,memY/416.0*frameH);
                             aimFromMemory=true;
                         } else {
                             for(const auto& det:results)consider(det);
                         }
                     }
+                    sameClassContinuation=lockValid&&aim&&previousClass>=0&&
+                        aimClass==previousClass;
                 }
                 bool isLatest=false;
                 {
@@ -1465,6 +1497,22 @@ class Engine {
                         pendingLockClass=aimClass;pendingLockCount=2;
                     }
                     if(pendingLockCount>=2) {
+                        if(lockedTargetClass==aimClass&&capturedAt>lockedTargetAt) {
+                            const double dtMs=static_cast<double>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    capturedAt-lockedTargetAt).count());
+                            if(dtMs>0.0) {
+                                const double vx=(previewAim->first-lockedTargetX)/dtMs;
+                                const double vy=(previewAim->second-lockedTargetY)/dtMs;
+                                lockedTargetVx=lockedTargetVx==0.0?vx:
+                                    0.65*lockedTargetVx+0.35*vx;
+                                lockedTargetVy=lockedTargetVy==0.0?vy:
+                                    0.65*lockedTargetVy+0.35*vy;
+                            }
+                        } else {
+                            lockedTargetVx=0.0;
+                            lockedTargetVy=0.0;
+                        }
                         lockedTargetClass=aimClass;
                         lockedTargetX=previewAim->first;
                         lockedTargetY=previewAim->second;
@@ -1518,8 +1566,13 @@ class Engine {
                         const double targetY=aim->second;
                         const double jumpX=targetX-lastPidTargetX;
                         const double jumpY=targetY-lastPidTargetY;
-                        if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
-                           jumpX*jumpX+jumpY*jumpY>80.0*80.0) {
+                const double jumpSq=jumpX*jumpX+jumpY*jumpY;
+                // A moderate jump while still on the same locked target is recoil
+                // or a fast strafe, not a new target: keep the controller state.
+                const bool toleratedJump=sameClassContinuation&&
+                    jumpSq<=200.0*200.0;
+                if(!hasLastPidTarget || aimClass!=lastPidTargetClass ||
+                   (!toleratedJump&&jumpSq>80.0*80.0)) {
                             controlSender->reset();
                         }
                         lastPidTargetClass=aimClass;
