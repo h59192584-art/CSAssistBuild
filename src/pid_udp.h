@@ -553,7 +553,11 @@ public:
             const double raw=std::clamp(softwareFrameAgeMs,0.0,60.0);
             if(softLatencyEmaMs_<0.0)softLatencyEmaMs_=raw;
             else {
-                const double alpha=1.0-std::exp(-std::clamp(dt,0.001,0.05)/0.12);
+                // Asymmetric: rise fast when the real age grows (otherwise the
+                // horizon under-predicts and the aim lags), fall slowly when a
+                // jittery sample dips (that is what kept the aim from swaying).
+                const double tau=(raw>softLatencyEmaMs_)?0.04:0.25;
+                const double alpha=1.0-std::exp(-std::clamp(dt,0.001,0.05)/tau);
                 softLatencyEmaMs_+=(raw-softLatencyEmaMs_)*alpha;
             }
         }
@@ -569,7 +573,7 @@ public:
         // arrive at irregular phases, which made dt (and velocity) jump per frame.
         const double frameDtClamped=std::clamp(frameDtRaw,0.002,0.05);
         frameDtEma_=frameDtEma_==0.0?frameDtClamped:
-            0.8*frameDtEma_+0.2*frameDtClamped;
+            0.5*frameDtEma_+0.5*frameDtClamped;
         const auto out=v3_.update(ex,ey,now,frameDtEma_);
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
