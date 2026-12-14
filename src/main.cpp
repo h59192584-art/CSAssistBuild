@@ -514,6 +514,11 @@ class Engine {
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
+    // Velocity is sampled over a >=16 ms baseline, not between adjacent frames:
+    // frame generation (XeSS FG etc.) inserts interpolated frames whose
+    // per-frame deltas alternate, which made the predictor sway.
+    double lockVelRefX=0.0,lockVelRefY=0.0;
+    std::chrono::steady_clock::time_point lockVelRefAt{};
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
@@ -1497,21 +1502,32 @@ class Engine {
                         pendingLockClass=aimClass;pendingLockCount=2;
                     }
                     if(pendingLockCount>=2) {
-                        if(lockedTargetClass==aimClass&&capturedAt>lockedTargetAt) {
+                        if(lockedTargetClass==aimClass) {
+                            const auto refAt=lockVelRefAt.time_since_epoch().count()!=0?
+                                lockVelRefAt:lockedTargetAt;
                             const double dtMs=static_cast<double>(
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    capturedAt-lockedTargetAt).count());
-                            if(dtMs>0.0) {
-                                const double vx=(previewAim->first-lockedTargetX)/dtMs;
-                                const double vy=(previewAim->second-lockedTargetY)/dtMs;
+                                    capturedAt-refAt).count());
+                            if(dtMs>=16.0) {
+                                double vx=(previewAim->first-lockVelRefX)/dtMs;
+                                double vy=(previewAim->second-lockVelRefY)/dtMs;
+                                // clamp to a plausible 416-space speed (<= 5 px/ms)
+                                const double speed=std::sqrt(vx*vx+vy*vy);
+                                if(speed>5.0) {vx*=5.0/speed;vy*=5.0/speed;}
                                 lockedTargetVx=lockedTargetVx==0.0?vx:
-                                    0.65*lockedTargetVx+0.35*vx;
+                                    0.5*lockedTargetVx+0.5*vx;
                                 lockedTargetVy=lockedTargetVy==0.0?vy:
-                                    0.65*lockedTargetVy+0.35*vy;
+                                    0.5*lockedTargetVy+0.5*vy;
+                                lockVelRefX=previewAim->first;
+                                lockVelRefY=previewAim->second;
+                                lockVelRefAt=capturedAt;
                             }
                         } else {
                             lockedTargetVx=0.0;
                             lockedTargetVy=0.0;
+                            lockVelRefX=previewAim->first;
+                            lockVelRefY=previewAim->second;
+                            lockVelRefAt=capturedAt;
                         }
                         lockedTargetClass=aimClass;
                         lockedTargetX=previewAim->first;
