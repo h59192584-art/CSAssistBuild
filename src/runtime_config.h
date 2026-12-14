@@ -36,14 +36,6 @@ struct RuntimeSettingsFile {
     int triggerDelayMs=30,triggerHoldMs=40,triggerCooldownMs=120;
     RuntimeClassHotkey triggerHotkey{};
     int aimRadiusPx=0;
-    // [lock] sticky selection block.
-    int lockHoldMs=250,lockMemoryMs=120,lockJumpPx=80,lockRadiusPx=90,lockAcquireFrames=1;
-    bool smartPriority=false;
-    int smartHeadMinPx=12;
-    int recoilPxPerFrame=6,recoilHoldMs=140;
-    bool triggerAnyZone=true;
-    bool headProxy=true;
-    double headProxyRatio=12.0; // percent of the body box height
 };
 
 namespace runtime_config_detail {
@@ -246,11 +238,6 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
             error="A [trigger] value in runtime_params.ini is outside its valid range";
             return false;
         }
-        if(values.find("trigger.any_zone")!=values.end()&&
-           !parseBool(values,"trigger.any_zone",candidate.triggerAnyZone)) {
-            error="trigger.any_zone must be 0 or 1";
-            return false;
-        }
         const auto triggerHotkeyIt=values.find("trigger.hotkey");
         if(triggerHotkeyIt!=values.end()&&!triggerHotkeyIt->second.empty()&&
            !parseClassHotkey(triggerHotkeyIt->second,candidate.triggerHotkey)) {
@@ -259,38 +246,6 @@ inline bool loadRuntimeSettingsIni(const std::filesystem::path& path,
         }
         if(triggerHotkeyIt!=values.end()&&triggerHotkeyIt->second.empty())
             candidate.triggerHotkey=RuntimeClassHotkey{};
-    }
-    {
-        auto optInt=[&](const char* key,int& out,int lo,int hi) {
-            if(values.find(key)==values.end())return true;
-            return parseInt(values,key,out,lo,hi);
-        };
-        if(!optInt("lock.hold_ms",candidate.lockHoldMs,0,1000)||
-           !optInt("lock.memory_ms",candidate.lockMemoryMs,0,500)||
-           !optInt("lock.jump_px",candidate.lockJumpPx,10,400)||
-           !optInt("lock.radius_px",candidate.lockRadiusPx,0,400)||
-           !optInt("lock.acquire_frames",candidate.lockAcquireFrames,1,3)||
-           !optInt("lock.smart_head_min_px",candidate.smartHeadMinPx,4,80)||
-           !optInt("lock.recoil_px",candidate.recoilPxPerFrame,0,60)||
-           !optInt("lock.recoil_hold_ms",candidate.recoilHoldMs,0,400)) {
-            error="A [lock] value in runtime_params.ini is outside its valid range";
-            return false;
-        }
-        if(values.find("lock.smart_priority")!=values.end()&&
-           !parseBool(values,"lock.smart_priority",candidate.smartPriority)) {
-            error="lock.smart_priority must be 0 or 1";
-            return false;
-        }
-        if(values.find("lock.head_proxy")!=values.end()&&
-           !parseBool(values,"lock.head_proxy",candidate.headProxy)) {
-            error="lock.head_proxy must be 0 or 1";
-            return false;
-        }
-        if(values.find("lock.head_proxy_ratio")!=values.end()&&
-           !parseDouble(values,"lock.head_proxy_ratio",candidate.headProxyRatio,1.0,40.0)) {
-            error="lock.head_proxy_ratio must be between 1 and 40";
-            return false;
-        }
     }
     const auto sampleHotkeyIt=values.find("crosshair.sample_hotkey");
     if(sampleHotkeyIt!=values.end()&&!parseClassHotkey(sampleHotkeyIt->second,candidate.crosshairSampleHotkey)) {
