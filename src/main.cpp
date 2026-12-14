@@ -1464,6 +1464,7 @@ class Engine {
                     // take part in selection. With HEAD unchecked the aim stays on the
                     // plain body point.
                     if(!aim&&headProxyEnabled.load(std::memory_order_relaxed)&&
+                       !smartPriority.load(std::memory_order_relaxed)&&
                        (activeClassMask&2u)!=0&&cfg.classes.size()>1) {
                         const auto& bodyCfg=cfg.classes[0];
                         const double ratio=headProxyRatio.load(std::memory_order_relaxed);
