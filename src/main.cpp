@@ -1419,9 +1419,13 @@ class Engine {
                         const double metric=mx*mx+my*my;
                         // LOCK(3): identity gate. While locked, a same-class box that
                         // jumped away is another enemy, not our target.
+                        // During recoil the whole scene shifts, so allow a wider gate,
+                        // but never drop the gate: disabling it let the aim hop to any
+                        // other same-class enemy while firing.
                         const int lockRadius=lockRadiusPx.load(std::memory_order_relaxed);
-                        if(sameLockedClass&&!recoilActive&&lockRadius>0&&
-                           metric>static_cast<double>(lockRadius)*lockRadius)return;
+                        const double gatePx=recoilActive?
+                            static_cast<double>(lockRadius)*2.0:static_cast<double>(lockRadius);
+                        if(sameLockedClass&&lockRadius>0&&metric>gatePx*gatePx)return;
                         // AIM-RADIUS: while the assist key is held, only targets inside
                         // the configured radius around the reticle stay eligible.
                         const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
