@@ -1377,7 +1377,7 @@ class Engine {
                         const int holdMs=lockHoldMs.load(std::memory_order_relaxed);
                         const long long lockAgeMs=lockedTargetClass>=0?
                             std::chrono::duration_cast<std::chrono::milliseconds>(
-                                done-lockedTargetAt).count():
+                                capturedAt-lockedTargetAt).count():
                             std::numeric_limits<long long>::max();
                         // During recoil keep the previous class locked even when its
                         // detections moved out of the identity radius.
@@ -1427,7 +1427,7 @@ class Engine {
                         const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
                         if(radiusLimit>0&&
                            assistHotkeyDown.load(std::memory_order_relaxed)&&
-                           metric>static_cast<double>(radiusLimit)*radiusLimit)return;
+                           dx*dx+dy*dy>static_cast<double>(radiusLimit)*radiusLimit)return;
                         const bool betterPriority=priority<bestPriority;
                         const bool betterSamePriority=priority==bestPriority&&metric<bestMetric-1e-9;
                         const bool tied=priority==bestPriority&&std::abs(metric-bestMetric)<=1e-9;
@@ -1649,7 +1649,7 @@ class Engine {
                         lockedTargetClass=aimClass;
                         lockedTargetX=previewAim->first;
                         lockedTargetY=previewAim->second;
-                        lockedTargetAt=done;
+                        lockedTargetAt=capturedAt;
                     }
                 }
 
