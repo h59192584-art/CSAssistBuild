@@ -512,6 +512,7 @@ class Engine {
     std::mutex motionMtx;
     TargetMotionPredictor motionPredictor;
     int lockedTargetClass=-1;
+    int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetX=0.0,lockedTargetY=0.0;
     std::chrono::steady_clock::time_point lockedTargetAt{};
     std::atomic<bool> assistHotkeyDown{false};
