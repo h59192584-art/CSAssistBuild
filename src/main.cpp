@@ -1210,10 +1210,12 @@ class Engine {
                     if(adaptiveCapFps>static_cast<double>(requested))
                         adaptiveCapFps=static_cast<double>(requested);
                     const double duty=emaMs*adaptiveCapFps/1000.0;
-                    if(duty>0.72) adaptiveCapFps=std::max(30.0,adaptiveCapFps*0.9);
-                    else if(duty<0.50)
+                    // Looser than the sway-fix values: the horizon smoothing now
+                    // carries the stability, so the rate can stay higher (less lag).
+                    if(duty>0.80) adaptiveCapFps=std::max(30.0,adaptiveCapFps*0.92);
+                    else if(duty<0.55)
                         adaptiveCapFps=std::min(static_cast<double>(requested),
-                            adaptiveCapFps+2.0);
+                            adaptiveCapFps+3.0);
                 }
                 const int autoCap=static_cast<int>(std::lround(adaptiveCapFps));
                 if(autoCap<cap)cap=std::max(1,autoCap);
