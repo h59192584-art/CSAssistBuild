@@ -511,35 +511,6 @@ class Engine {
     std::mutex targetSelectionMtx;
     std::mutex motionMtx;
     TargetMotionPredictor motionPredictor;
-    // One-euro adaptive low-pass: strong when the target is almost still,
-    // nearly transparent when it moves (so adding it costs no visible lag).
-    struct AimFilter {
-        double x=0.0,y=0.0,dx=0.0,dy=0.0;
-        std::chrono::steady_clock::time_point at{};
-        bool have=false;
-        static double cutoffAlpha(double cutoff,double dt) {
-            const double tau=1.0/(2.0*3.141592653589793*std::max(cutoff,0.01));
-            return 1.0/(1.0+tau/std::max(dt,1e-4));
-        }
-        void reset() { have=false; dx=dy=0.0; }
-        std::pair<double,double> update(double px,double py,
-            std::chrono::steady_clock::time_point now) {
-            if(!have||now<=at) { x=px; y=py; dx=dy=0.0; at=now; have=true; return {px,py}; }
-            const double dt=std::chrono::duration<double>(now-at).count();
-            const double aD=cutoffAlpha(1.0,dt);
-            dx+=((px-x)/dt-dx)*aD;
-            dy+=((py-y)/dt-dy)*aD;
-            const double speed=std::sqrt(dx*dx+dy*dy);
-            const double a=cutoffAlpha(2.5+0.08*speed,dt);
-            x+=(px-x)*a;
-            y+=(py-y)*a;
-            at=now;
-            return {x,y};
-        }
-    };
-    AimFilter aimFilter;
-    int aimFilterClass=-1;
-    int higherStreakClass=-1,higherStreakCount=0;
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
@@ -1386,8 +1357,11 @@ class Engine {
                         if(!std::isfinite(centerX)||!std::isfinite(targetY))return;
                         const double dx=centerX-aimOriginX,dy=targetY-aimOriginY;
                         const bool sameLockedClass=lockValid&&det.classId==previousClass;
-                        const double mx=sameLockedClass?centerX-predictedX:dx;
-                        const double my=sameLockedClass?targetY-predictedY:dy;
+                        // While locked, ALL candidates are scored by distance to the
+                        // locked point: a head that takes over from a body must be the
+                        // head of THIS enemy, not whichever head is nearest the reticle.
+                        const double mx=lockValid?centerX-previousX:dx;
+                        const double my=lockValid?targetY-previousY:dy;
                         const double metric=mx*mx+my*my;
                         // Identity gate: while locked, a same-class box that jumped more
                         // than 90 px away is a different enemy, not our target.
@@ -1505,23 +1479,6 @@ class Engine {
                     }
                     sameClassContinuation=lockValid&&aim&&previousClass>=0&&
                         aimClass==previousClass;
-                }
-                // JITTER: smooth the measured point adaptively. A small head box
-                // jitters by 1-2 px every frame; near-zero speed means the target
-                // is standing, so smooth hard; at speed the cutoff opens up.
-                if(aim&&previewAim&&!aimFromMemory) {
-                    const bool sameTrack=aimFilter.have&&aimClass==aimFilterClass;
-                    const double fdx=previewAim->first-aimFilter.x;
-                    const double fdy=previewAim->second-aimFilter.y;
-                    if(!sameTrack||fdx*fdx+fdy*fdy>150.0*150.0)aimFilter.reset();
-                    const auto fp=aimFilter.update(previewAim->first,previewAim->second,done);
-                    previewAim=std::make_pair(fp.first,fp.second);
-                    aimErrorX=fp.first-aimOriginX;
-                    aimErrorY=fp.second-aimOriginY;
-                    aim=std::make_pair(fp.first/416.0*frameW,fp.second/416.0*frameH);
-                    aimFilterClass=aimClass;
-                } else if(!aim) {
-                    aimFilter.reset();
                 }
                 bool isLatest=false;
                 {
