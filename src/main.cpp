@@ -405,12 +405,6 @@ class Engine {
     std::atomic<int> idleInferenceFps{180},activeInferenceFps{180},currentInferenceCapFps{180};
     std::mutex inferenceRateMtx;
     FrameRateGate rateGate;
-    // AUTO-PACE: frame generation multiplies the capture rate; an unpaced mailbox then
-    // infers past what the GPU can sustain. Measured inference time drives a cap that
-    // keeps our own GPU duty under control, so frame age stays stable (no sway).
-    std::atomic<double> adaptiveInferEmaMs{0.0};
-    double adaptiveCapFps=180.0;
-    std::chrono::steady_clock::time_point adaptiveLastAdjust{};
     ResourceGovernor resourceGovernor;
     std::atomic<int> observedGpuLoad{-1};
     std::atomic<bool> governorFresh{false};
@@ -1198,32 +1192,10 @@ class Engine {
         const int requested=std::clamp(active?activeInferenceFps.load(std::memory_order_acquire):
             idleInferenceFps.load(std::memory_order_acquire),1,180);
         std::lock_guard<std::mutex> lock(inferenceRateMtx);
-        int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
-        if(benchmarkFps==0) {
-            const auto nowStamp=clock::now();
-            const double emaMs=adaptiveInferEmaMs.load(std::memory_order_relaxed);
-            if(emaMs>0.0) {
-                if(adaptiveLastAdjust.time_since_epoch().count()==0)
-                    adaptiveLastAdjust=nowStamp;
-                if(nowStamp-adaptiveLastAdjust>=std::chrono::milliseconds(250)) {
-                    adaptiveLastAdjust=nowStamp;
-                    if(adaptiveCapFps>static_cast<double>(requested))
-                        adaptiveCapFps=static_cast<double>(requested);
-                    const double duty=emaMs*adaptiveCapFps/1000.0;
-                    // Looser than the sway-fix values: the horizon smoothing now
-                    // carries the stability, so the rate can stay higher (less lag).
-                    if(duty>0.85) adaptiveCapFps=std::max(30.0,adaptiveCapFps*0.94);
-                    else if(duty<0.60)
-                        adaptiveCapFps=std::min(static_cast<double>(requested),
-                            adaptiveCapFps+4.0);
-                }
-                const int autoCap=static_cast<int>(std::lround(adaptiveCapFps));
-                if(autoCap<cap)cap=std::max(1,autoCap);
-            }
-        }
-        // The default maximum means the legacy unpaced mailbox in this A/B branch,
-        // as long as the auto ceiling has nothing to throttle.
-        if(benchmarkFps==0 && requested==180 && !resourceGovernor.settings().enabled && cap>=180) {
+        const int cap=benchmarkFps>0?benchmarkFps:resourceGovernor.effectiveCap(requested,GetTickCount64());
+        // The default maximum means the legacy unpaced mailbox in this A/B branch.
+        // Explicit lower caps, adaptive control and read-only benchmark caps still apply.
+        if(benchmarkFps==0 && requested==180 && !resourceGovernor.settings().enabled) {
             currentInferenceCapFps.store(0,std::memory_order_relaxed);
             return true;
         }
@@ -1486,7 +1458,6 @@ class Engine {
                         0.15*stats.preprocessMs+0.85*preprocessAvgMs;
                     inferenceAvgMs=inferenceAvgMs==0?stats.inferenceMs:
                         0.15*stats.inferenceMs+0.85*inferenceAvgMs;
-                    adaptiveInferEmaMs.store(inferenceAvgMs,std::memory_order_relaxed);
                     postprocessAvgMs=postprocessAvgMs==0?stats.postprocessMs:
                         0.15*stats.postprocessMs+0.85*postprocessAvgMs;
                     inferenceMaxMs=std::max(inferenceMaxMs,stats.inferenceMs);
