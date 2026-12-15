@@ -430,16 +430,6 @@ class UdpPidSender {
     V3Adapter v3_;
     std::chrono::steady_clock::time_point v3FrameAt_{};
     int modelInputSize_=416;
-    // Frame-generation robust control inputs: the captured stream mixes real and
-    // interpolated frames, so both the frame age and the sample spacing jitter from
-    // frame to frame. Feeding the raw values makes V3's prediction horizon swing.
-    double softLatencyEmaMs_=-1.0;
-    double frameDtEma_=0.0;
-    // AUTO-LEAD: closed-loop bias for the prediction horizon (ms).
-    double leadBiasMs_=0.0;
-    double lagAlongEmaMs_=0.0;
-    double lastLeadTargetX_=0.0,lastLeadTargetY_=0.0;
-    bool haveLeadSample_=false;
 #endif
     PidSettings settings_;
     MotionControlState motionState_{};
@@ -501,8 +491,6 @@ public:
         pidY_.reset();
 #ifdef CSASSIST_V3_CONTROL
         v3_.configure(settings_.v3);v3_.reset();v3FrameAt_={};
-        softLatencyEmaMs_=-1.0;
-        frameDtEma_=0.0;
         if(makcu_)makcu_->takeWrittenMoves();
 #endif
         lastUpdate_={};
@@ -553,61 +541,15 @@ public:
 #ifdef CSASSIST_V3_CONTROL
         const double softwareFrameAgeMs=std::chrono::duration<double,std::milli>(now-sourceCapturedAt).count();
         V3Settings effectiveV3=settings_.v3;
-        // Smooth the age over ~120 ms before deriving the prediction horizon.
-        {
-            const double raw=std::clamp(softwareFrameAgeMs,0.0,60.0);
-            if(softLatencyEmaMs_<0.0)softLatencyEmaMs_=raw;
-            else {
-                // Asymmetric: rise fast when the real age grows (otherwise the
-                // horizon under-predicts and the aim lags), fall slowly when a
-                // jittery sample dips (that is what kept the aim from swaying).
-                const double tau=(raw>softLatencyEmaMs_)?0.04:0.25;
-                const double alpha=1.0-std::exp(-std::clamp(dt,0.001,0.05)/tau);
-                softLatencyEmaMs_+=(raw-softLatencyEmaMs_)*alpha;
-            }
-        }
-        // AUTO-LEAD: project the tracking error onto the target velocity. Its
-        // time equivalent is how far the aim lags (+) or leads (-) the target.
-        // A slow integral drives that to zero, so the tool stops trading sway
-        // against lag by picking one smoothing constant.
-        // The velocity must be the TARGET's velocity, not the error's rate of
-        // change (the error also moves because of our own corrections).
-        if(haveLeadSample_) {
-            const double dtx=targetX-lastLeadTargetX_,dty=targetY-lastLeadTargetY_;
-            if(dtx*dtx+dty*dty<150.0*150.0) {
-                const double dts=std::clamp(dt,0.002,0.05);
-                const double vtx=dtx/dts,vty=dty/dts;
-                const double speed2=vtx*vtx+vty*vty;
-                if(speed2>400.0) {
-                    const double alongMs=((ex*vtx+ey*vty)/speed2)*1000.0;
-                    lagAlongEmaMs_=0.85*lagAlongEmaMs_+
-                        0.15*std::clamp(alongMs,-40.0,40.0);
-                    leadBiasMs_=std::clamp(leadBiasMs_+
-                        (dts/0.5)*lagAlongEmaMs_,-12.0,45.0);
-                } else {
-                    lagAlongEmaMs_*=0.9;
-                }
-            } else {
-                lagAlongEmaMs_*=0.9;
-            }
-        }
-        lastLeadTargetX_=targetX;lastLeadTargetY_=targetY;haveLeadSample_=true;
-        effectiveV3.latencyMs=std::clamp(
-            SoftwareLatencyWindow::resolveFrame(settings_.v3,softLatencyEmaMs_)+leadBiasMs_,
-            0.0,200.0);
+        effectiveV3.latencyMs=SoftwareLatencyWindow::resolveFrame(settings_.v3,softwareFrameAgeMs);
         effectiveV3.autoLatency=false; // resolved at entry for this frame
         effectiveV3.maxStep=V3Adapter::maxStepForModelInput(modelInputSize_);
         v3_.configure(effectiveV3);
         if(makcu_)for(const auto& record:makcu_->takeWrittenMoves())v3_.record(record.at,record.dx,record.dy);
-        const double frameDtRaw=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
+        const double frameDt=v3FrameAt_.time_since_epoch().count()&&sourceCapturedAt>v3FrameAt_?
             std::chrono::duration<double>(sourceCapturedAt-v3FrameAt_).count():dt;
         v3FrameAt_=sourceCapturedAt;
-        // Smooth the spacing handed to the controller as well: interpolated samples
-        // arrive at irregular phases, which made dt (and velocity) jump per frame.
-        const double frameDtClamped=std::clamp(frameDtRaw,0.002,0.05);
-        frameDtEma_=frameDtEma_==0.0?frameDtClamped:
-            0.5*frameDtEma_+0.5*frameDtClamped;
-        const auto out=v3_.update(ex,ey,now,frameDtEma_);
+        const auto out=v3_.update(ex,ey,now,std::clamp(frameDt,0.001,0.05));
         lastRawX_=out.dx;lastRawY_=out.dy;lastErrorX_=ex;lastErrorY_=ey;
 #else
         if(settings_.directionBrake) {
