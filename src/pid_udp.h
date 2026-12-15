@@ -438,7 +438,7 @@ class UdpPidSender {
     // AUTO-LEAD: closed-loop bias for the prediction horizon (ms).
     double leadBiasMs_=0.0;
     double lagAlongEmaMs_=0.0;
-    double lastLeadEx_=0.0,lastLeadEy_=0.0;
+    double lastLeadTargetX_=0.0,lastLeadTargetY_=0.0;
     bool haveLeadSample_=false;
 #endif
     PidSettings settings_;
@@ -570,18 +570,20 @@ public:
         // time equivalent is how far the aim lags (+) or leads (-) the target.
         // A slow integral drives that to zero, so the tool stops trading sway
         // against lag by picking one smoothing constant.
+        // The velocity must be the TARGET's velocity, not the error's rate of
+        // change (the error also moves because of our own corrections).
         if(haveLeadSample_) {
-            const double dex=ex-lastLeadEx_,dey=ey-lastLeadEy_;
-            if(dex*dex+dey*dey<150.0*150.0) {
+            const double dtx=targetX-lastLeadTargetX_,dty=targetY-lastLeadTargetY_;
+            if(dtx*dtx+dty*dty<150.0*150.0) {
                 const double dts=std::clamp(dt,0.002,0.05);
-                const double vxA=dex/dts,vyA=dey/dts;
-                const double speed2=vxA*vxA+vyA*vyA;
+                const double vtx=dtx/dts,vty=dty/dts;
+                const double speed2=vtx*vtx+vty*vty;
                 if(speed2>400.0) {
-                    const double alongMs=((ex*vxA+ey*vyA)/speed2)*1000.0;
+                    const double alongMs=((ex*vtx+ey*vty)/speed2)*1000.0;
                     lagAlongEmaMs_=0.85*lagAlongEmaMs_+
                         0.15*std::clamp(alongMs,-40.0,40.0);
                     leadBiasMs_=std::clamp(leadBiasMs_+
-                        (dts/0.5)*lagAlongEmaMs_,-12.0,35.0);
+                        (dts/0.5)*lagAlongEmaMs_,-12.0,45.0);
                 } else {
                     lagAlongEmaMs_*=0.9;
                 }
@@ -589,7 +591,7 @@ public:
                 lagAlongEmaMs_*=0.9;
             }
         }
-        lastLeadEx_=ex;lastLeadEy_=ey;haveLeadSample_=true;
+        lastLeadTargetX_=targetX;lastLeadTargetY_=targetY;haveLeadSample_=true;
         effectiveV3.latencyMs=std::clamp(
             SoftwareLatencyWindow::resolveFrame(settings_.v3,softLatencyEmaMs_)+leadBiasMs_,
             0.0,200.0);
