@@ -530,7 +530,7 @@ class Engine {
             dx+=((px-x)/dt-dx)*aD;
             dy+=((py-y)/dt-dy)*aD;
             const double speed=std::sqrt(dx*dx+dy*dy);
-            const double a=cutoffAlpha(1.5+0.06*speed,dt);
+            const double a=cutoffAlpha(2.5+0.08*speed,dt);
             x+=(px-x)*a;
             y+=(py-y)*a;
             at=now;
@@ -539,6 +539,7 @@ class Engine {
     };
     AimFilter aimFilter;
     int aimFilterClass=-1;
+    int higherStreakClass=-1,higherStreakCount=0;
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
@@ -1420,18 +1421,53 @@ class Engine {
                             previousClass<static_cast<int>(cfg.classes.size()))?
                             cfg.classes[static_cast<size_t>(previousClass)].priority:
                             std::numeric_limits<int>::max();
-                        // A class that OUTRANKS the locked one (HEAD over BODY) is
-                        // always considered: once the body is locked first, the head
-                        // must not stay ignored for the rest of the lock window.
-                        // The 2-frame acquire below still filters one-frame ghosts.
+                        // First the locked class alone: a one-frame head dropout must
+                        // not move the aim to the body and back.
+                        for(const auto& det:results)
+                            if(det.classId==previousClass)consider(det);
+                        // A class that OUTRANKS the locked one (HEAD over BODY) may
+                        // take over, but only after it has been continuously eligible
+                        // for 2 frames. Accepting it at once made a single flickering
+                        // head frame hop the aim between head and body (jitter).
+                        bool higherSeen=false;
+                        int higherClass=-1;
                         for(const auto& det:results) {
                             if(det.classId<0||
                                det.classId>=static_cast<int>(cfg.classes.size()))continue;
-                            if(det.classId==previousClass||
-                               cfg.classes[static_cast<size_t>(det.classId)].priority<
-                                   lockedPriority)
-                                consider(det);
+                            if(det.classId==previousClass)continue;
+                            const auto& classCfg=cfg.classes[static_cast<size_t>(det.classId)];
+                            if(classCfg.priority>=lockedPriority)continue;
+                            if((activeClassMask&(1u<<det.classId))==0)continue;
+                            if(!std::isfinite(det.confidence)||
+                               det.confidence<std::max(cfg.minConfidence,classCfg.minConfidence))
+                                continue;
+                            const double boxW=det.x2-det.x1,boxH=det.y2-det.y1;
+                            const double cx=det.x1+boxW*classCfg.xRatio;
+                            const double cy=det.y1+boxH*classCfg.yRatio;
+                            if(!std::isfinite(cx)||!std::isfinite(cy))continue;
+                            const int radiusLimit=aimRadiusPx.load(std::memory_order_relaxed);
+                            if(radiusLimit>0&&assistHotkeyDown.load(std::memory_order_relaxed)) {
+                                const double ddx=cx-aimOriginX,ddy=cy-aimOriginY;
+                                if(ddx*ddx+ddy*ddy>
+                                   static_cast<double>(radiusLimit)*radiusLimit)continue;
+                            }
+                            higherSeen=true;
+                            higherClass=det.classId;
+                            break;
                         }
+                        if(higherSeen&&higherClass==higherStreakClass)
+                            ++higherStreakCount;
+                        else {
+                            higherStreakClass=higherClass;
+                            higherStreakCount=higherSeen?1:0;
+                        }
+                        if(higherSeen&&higherStreakCount>=2) {
+                            for(const auto& det:results)
+                                if(det.classId==higherClass)consider(det);
+                        }
+                    } else {
+                        higherStreakClass=-1;
+                        higherStreakCount=0;
                     }
                     if(!aim) {
                         const long long memoryAgeMs=lockedTargetClass>=0?
@@ -1484,7 +1520,7 @@ class Engine {
                     aimErrorY=fp.second-aimOriginY;
                     aim=std::make_pair(fp.first/416.0*frameW,fp.second/416.0*frameH);
                     aimFilterClass=aimClass;
-                } else if(!aim||aimFromMemory) {
+                } else if(!aim) {
                     aimFilter.reset();
                 }
                 bool isLatest=false;
