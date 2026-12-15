@@ -421,6 +421,7 @@ class Engine {
     std::vector<InferenceRunSample> reportSamples;
     bool reportOverflow=false;
     static constexpr int ConsumerHz=180;
+    bool sampleClockLogged=false;
     int wgcBufferCount=3;
     bool eventDispatch=true;
     std::unique_ptr<YoloDetector> detector;
@@ -1228,8 +1229,23 @@ class Engine {
         // one-slot pending frame. It never calls ONNX Runtime.
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         using clock=std::chrono::steady_clock;
+        // SAMPLE-CLOCK: emulate the fixed cadence of a capture card. The GPU
+        // presentation stream (especially with frame generation) has jittery
+        // timestamps; sampling on our own clock and stamping observations on that
+        // clock gives V3 a uniform time base. Opt-in via CSASSIST_CAPTURE_CLOCK=Hz.
+        int clockHz=0;
+        {
+            char value[16]{};
+            const DWORD length=GetEnvironmentVariableA("CSASSIST_CAPTURE_CLOCK",value,16);
+            if(length>0&&length<16)clockHz=std::clamp(std::atoi(value),30,400);
+        }
+        const int sampleHz=clockHz>0?clockHz:ConsumerHz;
         const auto period=std::chrono::duration_cast<clock::duration>(
-            std::chrono::duration<double>(1.0/static_cast<double>(ConsumerHz)));
+            std::chrono::duration<double>(1.0/static_cast<double>(sampleHz)));
+        if(clockHz>0&&!sampleClockLogged) {
+            sampleClockLogged=true;
+            std::cout<<"[CLOCK] fixed sample clock "<<clockHz<<" Hz"<<std::endl;
+        }
         HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS);
         if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);
         uint64_t seenSeq=0;
@@ -1256,7 +1272,12 @@ class Engine {
                     consumerSamples.pop_front();
             }
 
-            if(fresh)enqueueInferenceFrame(framePixels,frameW,frameH,capturedAt,clock::now());
+            if(fresh&&clockHz>0) {
+            // The frame was presented somewhere in the last tick period; half a
+            // period is the average age. This removes the WGC timestamp jitter.
+            capturedAt=tickTime-std::chrono::duration_cast<clock::duration>(period/2);
+        }
+        if(fresh)enqueueInferenceFrame(framePixels,frameW,frameH,capturedAt,clock::now());
 
             const auto after=clock::now();
             if(timer && next>after) {
