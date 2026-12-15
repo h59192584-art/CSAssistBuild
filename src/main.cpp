@@ -511,6 +511,7 @@ class Engine {
     std::mutex targetSelectionMtx;
     std::mutex motionMtx;
     TargetMotionPredictor motionPredictor;
+    int higherStreakClass=-1,higherStreakCount=0;
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
