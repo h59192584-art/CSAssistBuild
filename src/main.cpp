@@ -511,6 +511,34 @@ class Engine {
     std::mutex targetSelectionMtx;
     std::mutex motionMtx;
     TargetMotionPredictor motionPredictor;
+    // One-euro adaptive low-pass: strong when the target is almost still,
+    // nearly transparent when it moves (so adding it costs no visible lag).
+    struct AimFilter {
+        double x=0.0,y=0.0,dx=0.0,dy=0.0;
+        std::chrono::steady_clock::time_point at{};
+        bool have=false;
+        static double cutoffAlpha(double cutoff,double dt) {
+            const double tau=1.0/(2.0*3.141592653589793*std::max(cutoff,0.01));
+            return 1.0/(1.0+tau/std::max(dt,1e-4));
+        }
+        void reset() { have=false; dx=dy=0.0; }
+        std::pair<double,double> update(double px,double py,
+            std::chrono::steady_clock::time_point now) {
+            if(!have||now<=at) { x=px; y=py; dx=dy=0.0; at=now; have=true; return {px,py}; }
+            const double dt=std::chrono::duration<double>(now-at).count();
+            const double aD=cutoffAlpha(1.0,dt);
+            dx+=((px-x)/dt-dx)*aD;
+            dy+=((py-y)/dt-dy)*aD;
+            const double speed=std::sqrt(dx*dx+dy*dy);
+            const double a=cutoffAlpha(1.5+0.06*speed,dt);
+            x+=(px-x)*a;
+            y+=(py-y)*a;
+            at=now;
+            return {x,y};
+        }
+    };
+    AimFilter aimFilter;
+    int aimFilterClass=-1;
     int lockedTargetClass=-1;
     int pendingLockClass=-1,pendingLockCount=0;
     double lockedTargetVx=0.0,lockedTargetVy=0.0; // 416-space px per ms
@@ -1388,8 +1416,22 @@ class Engine {
                     // LOCK(1): the locked class outranks the priority numbers, so one
                     // missing head frame cannot hand the aim to the body and back.
                     if(lockValid) {
-                        for(const auto& det:results)
-                            if(det.classId==previousClass)consider(det);
+                        const int lockedPriority=(previousClass>=0&&
+                            previousClass<static_cast<int>(cfg.classes.size()))?
+                            cfg.classes[static_cast<size_t>(previousClass)].priority:
+                            std::numeric_limits<int>::max();
+                        // A class that OUTRANKS the locked one (HEAD over BODY) is
+                        // always considered: once the body is locked first, the head
+                        // must not stay ignored for the rest of the lock window.
+                        // The 2-frame acquire below still filters one-frame ghosts.
+                        for(const auto& det:results) {
+                            if(det.classId<0||
+                               det.classId>=static_cast<int>(cfg.classes.size()))continue;
+                            if(det.classId==previousClass||
+                               cfg.classes[static_cast<size_t>(det.classId)].priority<
+                                   lockedPriority)
+                                consider(det);
+                        }
                     }
                     if(!aim) {
                         const long long memoryAgeMs=lockedTargetClass>=0?
@@ -1427,6 +1469,23 @@ class Engine {
                     }
                     sameClassContinuation=lockValid&&aim&&previousClass>=0&&
                         aimClass==previousClass;
+                }
+                // JITTER: smooth the measured point adaptively. A small head box
+                // jitters by 1-2 px every frame; near-zero speed means the target
+                // is standing, so smooth hard; at speed the cutoff opens up.
+                if(aim&&previewAim&&!aimFromMemory) {
+                    const bool sameTrack=aimFilter.have&&aimClass==aimFilterClass;
+                    const double fdx=previewAim->first-aimFilter.x;
+                    const double fdy=previewAim->second-aimFilter.y;
+                    if(!sameTrack||fdx*fdx+fdy*fdy>150.0*150.0)aimFilter.reset();
+                    const auto fp=aimFilter.update(previewAim->first,previewAim->second,done);
+                    previewAim=std::make_pair(fp.first,fp.second);
+                    aimErrorX=fp.first-aimOriginX;
+                    aimErrorY=fp.second-aimOriginY;
+                    aim=std::make_pair(fp.first/416.0*frameW,fp.second/416.0*frameH);
+                    aimFilterClass=aimClass;
+                } else if(!aim||aimFromMemory) {
+                    aimFilter.reset();
                 }
                 bool isLatest=false;
                 {
