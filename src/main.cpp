@@ -2626,11 +2626,14 @@ public:
             // Win11 24H2+: report dirty regions (whole frame still rendered) so
             // an unchanged ROI can skip the GPU copy and inference entirely.
             try {
-                if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                // Opt-in (CSASSIST_WGC_DIRTY=1): skipping ROI-unchanged frames can
+                // starve the inference cadence when the API reports sparse regions.
+                if(envFlagA("CSASSIST_WGC_DIRTY")&&
+                   winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
                     L"Windows.Graphics.Capture.GraphicsCaptureSession",L"DirtyRegionMode")) {
                     session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
                     wgcDirtyRegions=true;
-                    std::cout<<"[WGC] Dirty region reporting enabled (ReportOnly)."<<std::endl;
+                    std::cout<<"[WGC] Dirty region reporting enabled (ReportOnly, opt-in)."<<std::endl;
                 }
             } catch(winrt::hresult_error const& e) {
                 wgcDirtyRegions=false;
