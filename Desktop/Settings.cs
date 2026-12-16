@@ -61,7 +61,7 @@ namespace CSAssist.Desktop {
     if(spec!=null)spec.Group="控制参数";
    }
    foreach(var legacy in Specs.Where(x=>x.Group==p&&x.Key!="confidence"))legacy.Hidden=true;
-   Hide("capture","window_process","window_title","buffers","backend");
+   Hide("window_process","window_title","buffers","backend");
    Hide("dml_graph_capture","dml_mem_pattern");
    Hide("ov_input","dxgi_api","requests","ov_async","ov_remote","remote_execution","gpu_sync");
    Hide("ov_int8","ov_queue_priority","ov_queue_throttle");
@@ -78,7 +78,7 @@ foreach(var kv in baseline){if(d.ContainsKey(kv.Key))d[kv.Key]=kv.Value;}
 return d;}
   public static Dictionary<string,string> Read(string path,string host){var d=Defaults(host);if(!File.Exists(path))return d;var raw=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path,Encoding.UTF8));if(raw==null)throw new InvalidDataException("配置 JSON 必须是对象");foreach(var kv in raw){if(d.ContainsKey(kv.Key)&&kv.Value!=null)d[kv.Key]=kv.Value is bool?((bool)kv.Value?"true":"false"):Convert.ToString(kv.Value,C);}if(d["idle_inference_fps"]=="15"&&d["active_inference_fps"]=="60"&&d["adaptive_gpu"]=="true"){d["idle_inference_fps"]="180";d["active_inference_fps"]="180";d["adaptive_gpu"]="false";}if(d["ov_async"]=="true"&&d["ov_queue_priority"]=="low"&&d["ov_queue_throttle"]=="high"){d["ov_async"]="false";d["ov_queue_priority"]="medium";d["ov_queue_throttle"]="medium";}// UI-SIMPLIFY: hidden controls keep fixed values so the core always gets a
     // monitor/DML/MAKCU configuration, whatever an older config file says.
-    d["capture"]="monitor";d["backend"]="directml";d["buffers"]="2";
+    d["backend"]="directml";d["buffers"]="2";
     d["output_mode"]="makcu";d["makcu_pid_rate_hz"]="1000";
     d["dml_graph_capture"]="false";d["dml_mem_pattern"]="false";
     d["ov_input"]="fp32";d["dxgi_api"]="auto";
