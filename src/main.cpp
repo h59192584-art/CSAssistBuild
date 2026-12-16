@@ -285,6 +285,9 @@ class Engine {
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
     GraphicsCaptureSession session{nullptr};
+    int wgcSourceW=0,wgcSourceH=0;
+    bool wgcDirtyRegions=false;
+    bool wgcBorderDisabled=false;
     winrt::event_token token{};
     bool subscribed=false;
     HWND wnd{};
@@ -2304,6 +2307,25 @@ class Engine {
         try {
             auto f=sender.TryGetNextFrame();
             if(!f)return;
+            // WGC frame pool must be recreated when the source size changes
+            // (resolution / display-mode change). Drop the stale-sized frame.
+            try {
+                const auto cs=f.ContentSize();
+                if(static_cast<int>(cs.Width)!=wgcSourceW||
+                   static_cast<int>(cs.Height)!=wgcSourceH) {
+                    wgcSourceW=static_cast<int>(cs.Width);
+                    wgcSourceH=static_cast<int>(cs.Height);
+                    try {
+                        pool.Recreate(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            wgcBufferCount,cs);
+                        std::wcout<<L"[WGC] Frame pool recreated for "
+                            <<cs.Width<<L"x"<<cs.Height<<L"\n";
+                    } catch(winrt::hresult_error const& e) {
+                        std::wcerr<<L"WGC pool recreate failed: "<<e.message().c_str()<<L"\n";
+                    }
+                    return;
+                }
+            } catch(winrt::hresult_error const&) {}
             const int64_t compositorTicks=f.SystemRelativeTime().count();
             const auto capturedAt=qpc100nsToSteady(compositorTicks);
             const double callbackLagMs=std::max(0.0,
@@ -2344,7 +2366,23 @@ class Engine {
             auto access=f.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::com_ptr<ID3D11Texture2D> src;
             check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),src.put_void()));
-            submitDesktopTexture(src.get(),capturedAt,callbackWorkStart);
+            bool roiDirty=true;
+            if(wgcDirtyRegions) {
+                try {
+                    const auto regions=f.DirtyRegions();
+                    const auto region=captureRegion(wgcSourceW,wgcSourceH,
+                        size.load(std::memory_order_relaxed),offx,offy);
+                    bool any=false;
+                    for(const auto& r:regions) {
+                        if(r.X<region.x+region.width&&r.X+r.Width>region.x&&
+                           r.Y<region.y+region.height&&r.Y+r.Height>region.y) {
+                            any=true;break;
+                        }
+                    }
+                    roiDirty=any;
+                } catch(winrt::hresult_error const&) { roiDirty=true; }
+            }
+            if(roiDirty) submitDesktopTexture(src.get(),capturedAt,callbackWorkStart);
         } catch(winrt::hresult_error const& e) {
             std::wcerr<<L"WGC frame error: "<<e.message().c_str()<<L"\n";
             if(gpuPathEnabled.load()){fatalWorkerFailure.store(true);requestWorkerStop();}
@@ -2391,8 +2429,12 @@ public:
         bool highPriorityDmlQueue,bool preferOpenVino,int ovWorkers,
         int expectedModelSize,const std::string& ovQueuePriority,const std::string& ovQueueThrottle,bool ovAsync,bool ovRemote,bool ovInt8,const std::string& ovInputPrecision,bool ovNativeInput) {
         captureBackend=captureMode==L"dxgi"?"DXGI":captureMode==L"gdi"?"GDI":"WGC";
-        if(captureBackend=="WGC"&&!GraphicsCaptureSession::IsSupported())
-            throw std::runtime_error("Windows Graphics Capture unavailable");
+        if(captureBackend=="WGC"&&!GraphicsCaptureSession::IsSupported()) {
+            if(captureWindow)
+                throw std::runtime_error("Windows Graphics Capture unavailable for window capture");
+            std::cerr<<"[CAPTURE] WGC unavailable on this system; trying DXGI Desktop Duplication."<<std::endl;
+            captureBackend="DXGI";
+        }
         wnd=h;
         setupDevice(monitor.h);
         if(ovRemote){
@@ -2532,7 +2574,9 @@ public:
         DEVMODEW dm{}; dm.dmSize=sizeof(dm);
         if(EnumDisplaySettingsW(monitor.name.c_str(),ENUM_CURRENT_SETTINGS,&dm))
             refreshHz=static_cast<int>(dm.dmDisplayFrequency);
+        bool wgcReady=false;
         if(captureBackend=="WGC") {
+            try {
             auto factory=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
             if(captureWindow) {
                 if(!targetWindow||!IsWindow(targetWindow))
@@ -2555,6 +2599,8 @@ public:
             auto sz=item.Size();
             if(sz.Width==0||sz.Height==0)
                 throw std::runtime_error("WGC capture target has zero size.");
+            wgcSourceW=static_cast<int>(sz.Width);
+            wgcSourceH=static_cast<int>(sz.Height);
             std::wcout<<L"[WGC] Source size: "<<sz.Width<<L"x"<<sz.Height<<L"\n";
             std::cout<<"[PIPELINE] WGCBufferCount="<<wgcBufferCount
                 <<" | DispatchMode="<<(eventDispatch?"EVENT":"POLL-180Hz")
@@ -2565,6 +2611,30 @@ public:
                 rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,wgcBufferCount,sz);
             session=pool.CreateCaptureSession(item);
             session.IsCursorCaptureEnabled(false);
+            // Win11 22H2+: hide the yellow capture border around the source.
+            try {
+                if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession",L"IsBorderRequired")) {
+                    session.IsBorderRequired(false);
+                    wgcBorderDisabled=true;
+                    std::cout<<"[WGC] Capture border disabled (IsBorderRequired=false)."<<std::endl;
+                }
+            } catch(winrt::hresult_error const& e) {
+                std::wcerr<<L"Could not disable WGC border: "<<e.message().c_str()<<L"\n";
+            }
+            // Win11 24H2+: report dirty regions (whole frame still rendered) so
+            // an unchanged ROI can skip the GPU copy and inference entirely.
+            try {
+                if(winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession",L"DirtyRegionMode")) {
+                    session.DirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
+                    wgcDirtyRegions=true;
+                    std::cout<<"[WGC] Dirty region reporting enabled (ReportOnly)."<<std::endl;
+                }
+            } catch(winrt::hresult_error const& e) {
+                wgcDirtyRegions=false;
+                std::wcerr<<L"Could not enable WGC dirty regions: "<<e.message().c_str()<<L"\n";
+            }
 
             // Windows 11 24H2+ exposes MinUpdateInterval. Without setting it,
             // WGC may deliver frames at roughly 60 Hz even on high-refresh displays.
@@ -2587,11 +2657,50 @@ public:
             token=pool.FrameArrived({this,&Engine::frame});
             subscribed=true;
             session.StartCapture();
-        } else {
+            wgcReady=true;
+            } catch(const winrt::hresult_error& e) {
+                std::cerr<<"[CAPTURE] WGC initialization failed: "
+                    <<winrt::to_string(e.message())<<std::endl;
+            } catch(const std::exception& e) {
+                std::cerr<<"[CAPTURE] WGC initialization failed: "<<e.what()<<std::endl;
+            } catch(...) {
+                std::cerr<<"[CAPTURE] WGC initialization failed: unknown error"<<std::endl;
+            }
+            if(!wgcReady) {
+                if(subscribed) { try { pool.FrameArrived(token); } catch(...) {} subscribed=false; }
+                try { if(session) session.Close(); } catch(...) {}
+                session=nullptr; pool=nullptr; item=nullptr;
+                if(captureWindow) {
+                    std::cerr<<"[CAPTURE] Window capture cannot fall back to DXGI/GDI; keeping WGC error."<<std::endl;
+                    throw std::runtime_error("Windows Graphics Capture initialization failed");
+                }
+                std::cerr<<"[CAPTURE] Falling back to DXGI Desktop Duplication."<<std::endl;
+                captureBackend="DXGI";
+            }
+        }
+        if(captureBackend=="DXGI") {
             captureModeName="MONITOR";
             captureTargetName=wideToUtf8(monitor.name);
-            if(captureBackend=="DXGI")setupDuplication(monitor.h);
-            std::cout<<"[CAPTURE] Backend="<<captureBackend<<" | Target="<<captureTargetName<<" | PollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)<<std::endl;
+            try {
+                setupDuplication(monitor.h);
+            } catch(const std::exception& e) {
+                std::cerr<<"[CAPTURE] DXGI duplication failed: "<<e.what()
+                    <<" ; falling back to GDI."<<std::endl;
+                duplication=nullptr;
+                captureBackend="GDI";
+            } catch(...) {
+                std::cerr<<"[CAPTURE] DXGI duplication failed; falling back to GDI."<<std::endl;
+                duplication=nullptr;
+                captureBackend="GDI";
+            }
+        }
+        if(captureBackend=="GDI") {
+            captureModeName="MONITOR";
+            captureTargetName=wideToUtf8(monitor.name);
+        }
+        if(captureBackend!="WGC") {
+            std::cout<<"[CAPTURE] Backend="<<captureBackend<<" | Target="<<captureTargetName
+                <<" | PollIntervalMs="<<(captureBackend=="GDI"?wgcMinUpdateMs:0)<<std::endl;
         }
         if(captureBackend!="GDI")readbackThread=std::thread([this]{readbackLoop();});
         if(captureBackend=="DXGI")desktopCaptureThread=std::thread([this,m=monitor.h]{dxgiCaptureLoop(m);});
@@ -4205,6 +4314,25 @@ int wmain(int argc,wchar_t** argv) {
                 else throw std::runtime_error("--dml-queue must be high or normal");
             }
             else throw std::runtime_error("Invalid command-line arguments");
+        }
+        // CSASSIST_CAPTURE=dxgi|gdi|monitor|window overrides --capture without
+        // touching the GUI: the desktop pins capture=monitor, so this is the
+        // opt-in way to benchmark or force the DXGI duplication backend.
+        {
+            char value[32]{};
+            const DWORD length=GetEnvironmentVariableA("CSASSIST_CAPTURE",value,32);
+            if(length>0&&length<32) {
+                std::string raw(value,length);
+                std::wstring forced;
+                for(char c:raw) {
+                    if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');
+                    forced.push_back(static_cast<wchar_t>(c));
+                }
+                if(forced==L"dxgi"||forced==L"gdi"||forced==L"monitor"||forced==L"window") {
+                    captureMode=forced;
+                    captureWindow=(forced==L"window");
+                }
+            }
         }
         if(!desktopStopName.empty()) {
             gDesktopStopEvent=OpenEventW(SYNCHRONIZE,FALSE,desktopStopName.c_str());
